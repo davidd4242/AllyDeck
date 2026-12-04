@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows.Threading;
+using HaloDeck.App.Bridge.Channels;
 using HaloDeck.App.Native;
 using HaloDeck.App.Plugins;
 using HaloDeck.Core.Analysis;
@@ -63,7 +64,8 @@ public sealed class WebUiBridge : IDisposable
     private readonly BackgroundEcoIsolator _steadyEcoIsolator = new();
     private readonly object _steadyEcoLock = new();
 
-    private readonly List<WebView2> _registeredViews = new();
+    private readonly UiChannelHub _channels = new(BridgeLog.Write);
+    private readonly Dictionary<WebView2, WebView2UiChannel> _webViewChannels = new();
     private Task<CoreWebView2Environment>? _sharedEnvTask;
     private AppSettings _settings;
     private IReadOnlyList<GameEntry> _cachedGames = Array.Empty<GameEntry>();
@@ -308,6 +310,11 @@ public sealed class WebUiBridge : IDisposable
         {
             ApplyWindowsStartup(enabled: true, runAsAdmin: true);
         }
+        else if (_settings.LaunchAtWindowsStartup && !_settings.RunAsAdministrator && PackageIdentity.IsPackaged && !IsVerifyOrCaptureCliRun)
+        {
+            // MSIX：把旧版本写入的 WindowsApps 物理路径修正为稳定的 appExecutionAlias 路径（包更新后仍有效）
+            ApplyWindowsStartup(enabled: true, runAsAdmin: false);
+        }
         _ = RefreshComponentsCatalogSilentAsync();
         _ = SyncBackButtonHardwareSilentAsync();
         _ = CheckAppUpdateSilentOnStartupAsync();
@@ -419,18 +426,23 @@ public sealed class WebUiBridge : IDisposable
         core.Settings.AreDevToolsEnabled = true;
         core.Settings.IsStatusBarEnabled = false;
 
-        lock (_registeredViews)
+        WebView2UiChannel channel;
+        bool isNewChannel;
+        lock (_webViewChannels)
         {
-            if (!_registeredViews.Contains(webView))
-            {
-                _registeredViews.Add(webView);
-            }
+            isNewChannel = !_webViewChannels.TryGetValue(webView, out var existing);
+            channel = existing ?? new WebView2UiChannel(webView, mode, _dispatcher);
+            _webViewChannels[webView] = channel;
         }
+        _channels.Register(channel);
 
-        core.WebMessageReceived += async (_, args) =>
+        if (isNewChannel)
         {
-            await HandleWebMessageAsync(webView, args.WebMessageAsJson);
-        };
+            core.WebMessageReceived += async (_, args) =>
+            {
+                await HandleChannelMessageAsync(channel, args.WebMessageAsJson);
+            };
+        }
 
         core.Navigate($"https://app.halodeck.local/index.html?mode={mode}");
     }
@@ -999,7 +1011,33 @@ public sealed class WebUiBridge : IDisposable
         return true;
     }
 
-    private async Task HandleWebMessageAsync(WebView2 sender, string json)
+    /// <summary>所有已连接的前端通道（主控台、旧 QAM、Game Bar 小组件）。</summary>
+    public UiChannelHub Channels => _channels;
+
+    /// <summary>接入一个非 WPF 的前端通道（例如 Game Bar 小组件）。</summary>
+    public void AttachChannel(IUiChannel channel) => _channels.Register(channel);
+
+    public void DetachChannel(IUiChannel channel) => _channels.Unregister(channel);
+
+    /// <summary>只给指定通道推一份最新快照（小组件重新连上 / 重新可见时用）。</summary>
+    public void PushSnapshotTo(IUiChannel channel)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new { type = "event", eventName = "stateChanged", data = BuildSnapshot() }, JsonOptions);
+            _channels.Reply(channel, payload);
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write($"push snapshot to {channel.Id} failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 处理任意通道发来的 RPC 请求 {id, method, payload}。回复只发回 <paramref name="sender"/>，
+    /// 方法分发表与改造前完全相同。
+    /// </summary>
+    public async Task HandleChannelMessageAsync(IUiChannel sender, string json)
     {
         string? requestId = null;
         try
@@ -1175,6 +1213,8 @@ public sealed class WebUiBridge : IDisposable
             isElevated = Win32Interop.IsCurrentProcessElevated(),
             appVersion = CurrentAppVersion,
             latestUpdate = _latestUpdateInfo,
+            isPackaged = PackageIdentity.IsPackaged,
+            selfUpdateSupported = _appUpdater.SelfUpdateSupported,
             memoryHealth = Win32Interop.GetSystemMemoryHealth(),
             vrrWindowedEnabled = IsWindowedVrrEnabled(),
             systemControl = sysState,
@@ -1675,7 +1715,7 @@ public sealed class WebUiBridge : IDisposable
             return new { ok = true, alreadyElevated = true, message = "HaloDeck 当前已处于管理员权限模式" };
         }
 
-        string? exePath = Environment.ProcessPath;
+        string? exePath = PackageIdentity.ResolveSelfLaunchPath(Environment.ProcessPath);
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
         {
             throw new InvalidOperationException("无法定位当前 HaloDeck 可执行文件路径。");
@@ -3732,7 +3772,9 @@ public sealed class WebUiBridge : IDisposable
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
             key?.DeleteValue("HandheldOpti", throwOnMissingValue: false);
 
-            var exePath = Environment.ProcessPath;
+            // 打包运行时用 appExecutionAlias（%LOCALAPPDATA%\Microsoft\WindowsApps\AllyDeck.exe）：
+            // 路径不随包版本变化，且经别名启动的进程带包身份；便携版仍是 exe 实际路径。
+            var exePath = PackageIdentity.ResolveSelfLaunchPath(Environment.ProcessPath);
             if (enabled && runAsAdmin && !string.IsNullOrWhiteSpace(exePath) && Win32Interop.IsCurrentProcessElevated())
             {
                 // HKCU\Run cannot launch elevated apps without UAC prompts; register an ONLOGON HIGHEST task instead.
@@ -4025,6 +4067,30 @@ public sealed class WebUiBridge : IDisposable
         bool includePrerelease = payload.TryGetProperty("includePrerelease", out var pp) &&
                                  pp.ValueKind == JsonValueKind.True;
         string mirrorPrefix = _settings.PluginDownloadMirrorPrefix;
+
+        if (!_appUpdater.SelfUpdateSupported)
+        {
+            // MSIX 打包运行：安装目录只读，不走原地替换 exe 的流程，只打开 Release 页面。
+            string url = _latestUpdateInfo?.HtmlUrl is { Length: > 0 } html && PluginRegistryClient.IsAllowedHttpsUrl(html)
+                ? html
+                : AppUpdateService.ReleasesPageUrl;
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+            }
+            catch
+            {
+                // Browser launch failure is surfaced through the message below
+            }
+            BroadcastEvent("appUpdateProgress", new { version = "", percent = 0.0, status = "idle" });
+            return new
+            {
+                ok = false,
+                packaged = true,
+                url,
+                message = "MSIX 安装版不支持一键原地更新：已打开 Release 页面，下载新的 .msix 双击覆盖安装即可（配置会保留）"
+            };
+        }
 
         return await Task.Run<object>(async () =>
         {
@@ -4908,45 +4974,16 @@ public sealed class WebUiBridge : IDisposable
         BroadcastEvent("stateChanged", BuildSnapshot());
     }
 
-    private void ReplyToSender(WebView2 sender, string id, bool ok, object? result, string? error)
+    private void ReplyToSender(IUiChannel sender, string id, bool ok, object? result, string? error)
     {
         var payload = JsonSerializer.Serialize(new { type = "response", id, ok, result, error }, JsonOptions);
-        _dispatcher.InvokeAsync(() =>
-        {
-            try
-            {
-                sender.CoreWebView2?.PostWebMessageAsJson(payload);
-            }
-            catch
-            {
-                // Ignore disposed WebView
-            }
-        });
+        _channels.Reply(sender, payload);
     }
 
     private void BroadcastEvent(string eventName, object data)
     {
         var payload = JsonSerializer.Serialize(new { type = "event", eventName, data }, JsonOptions);
-        List<WebView2> views;
-        lock (_registeredViews)
-        {
-            views = _registeredViews.ToList();
-        }
-
-        _dispatcher.InvokeAsync(() =>
-        {
-            foreach (var v in views)
-            {
-                try
-                {
-                    v.CoreWebView2?.PostWebMessageAsJson(payload);
-                }
-                catch
-                {
-                    // Ignore unready/disposed view
-                }
-            }
-        });
+        _channels.Broadcast(payload);
     }
 
     private async Task<object> RunMenuKeyDiagnosticAsync(JsonElement payload)

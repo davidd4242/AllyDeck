@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using HaloDeck.App.Bridge;
+using HaloDeck.App.Bridge.GameBar;
 using HaloDeck.App.Native;
 using HaloDeck.Core.Components;
 using HaloDeck.Core.Config;
@@ -33,6 +34,9 @@ public partial class App : System.Windows.Application
     private DispatcherTimer? _pollTimer;
     private InputHubService? _inputHub;
     private WebUiBridge? _bridge;
+    private GameBarActivationSignal? _gameBarSignal;
+    private volatile GameBarBridgeHost? _gameBarHost;
+    private volatile bool _gameBarConnectPending;
     private MainWindow? _mainWindow;
     private QamWindow? _qamWindow;
     private OverlayHudWindow? _overlayHudWindow;
@@ -75,6 +79,8 @@ public partial class App : System.Windows.Application
             : Path.Combine(Environment.CurrentDirectory, "docs", "screenshots");
         bool startMinimized = cliArgs.Any(a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
         bool startQam = cliArgs.Any(a => string.Equals(a, "--qam", StringComparison.OrdinalIgnoreCase));
+        // --gamebar：由 Game Bar 小组件通过 FullTrustProcessLauncher 拉起（见 Package.appxmanifest 的 ParameterGroup）
+        bool startGameBar = cliArgs.Any(a => string.Equals(a, "--gamebar", StringComparison.OrdinalIgnoreCase));
         bool noAutoElevate = cliArgs.Any(a => string.Equals(a, "--no-auto-elevate", StringComparison.OrdinalIgnoreCase));
         int waitPidIdx = Array.FindIndex(cliArgs, a => string.Equals(a, "--relaunch-wait-pid", StringComparison.OrdinalIgnoreCase));
         int relaunchWaitPid = (waitPidIdx >= 0 && waitPidIdx + 1 < cliArgs.Length && int.TryParse(cliArgs[waitPidIdx + 1], out int parsedWaitPid))
@@ -88,23 +94,52 @@ public partial class App : System.Windows.Application
             await WaitForPreviousInstanceExitAsync(relaunchWaitPid);
         }
 
+        if (!isVerifyMode && startGameBar && relaunchWaitPid <= 0 && GameBarActivationSignal.TrySignalExisting())
+        {
+            // 已有实例在运行（可能是提权的开机自启实例）：通知它去连接小组件，自己安静退出。
+            BridgeLog.Write("--gamebar: signaled running instance, exiting");
+            Shutdown(0);
+            return;
+        }
+
         if (!isVerifyMode)
         {
             bool acquired = false;
             for (int attempt = 0; attempt < (relaunchWaitPid > 0 ? 25 : 1); attempt++)
             {
-                _singleInstanceMutex = new Mutex(true, "AllyDeck.SingleInstance.Mutex", out bool isNew);
+                bool isNew;
+                try
+                {
+                    _singleInstanceMutex = new Mutex(true, "AllyDeck.SingleInstance.Mutex", out isNew);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // 已运行的实例是提权进程创建的互斥体，中等完整性进程无权打开：同样视为“已有实例”。
+                    _singleInstanceMutex = null;
+                    isNew = false;
+                }
                 if (isNew)
                 {
                     acquired = true;
                     break;
                 }
-                _singleInstanceMutex.Dispose();
+                _singleInstanceMutex?.Dispose();
                 _singleInstanceMutex = null;
                 if (relaunchWaitPid > 0)
                 {
                     await Task.Delay(120);
                 }
+            }
+
+            if (!acquired && startGameBar)
+            {
+                // 主实例可能还在启动、尚未创建信号事件：短暂重试后安静退出，不弹窗（FSE 下弹窗会打断游戏）。
+                for (int i = 0; i < 20 && !GameBarActivationSignal.TrySignalExisting(); i++)
+                {
+                    await Task.Delay(250);
+                }
+                Shutdown(0);
+                return;
             }
 
             if (!acquired)
@@ -119,6 +154,23 @@ public partial class App : System.Windows.Application
             }
         }
 
+        if (!isVerifyMode)
+        {
+            try
+            {
+                _gameBarSignal = GameBarActivationSignal.CreatePrimary();
+                if (_gameBarSignal.OpenedExisting)
+                {
+                    BridgeLog.Write($"game bar signal {_gameBarSignal.Name} already existed (pre-created by another process)");
+                }
+                _gameBarSignal.Signaled += OnGameBarActivationSignaled;
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Write($"game bar signal create failed: {ex.Message}");
+            }
+        }
+
         var settingsStore = (verifyStartup || verifyGui || captureDocs)
             ? new SettingsStore(Path.Combine(Path.GetTempPath(), $"HaloDeck_Verify_{Environment.ProcessId}"))
             : new SettingsStore();
@@ -126,8 +178,10 @@ public partial class App : System.Windows.Application
 
         if (!isVerifyMode && settings.RunAsAdministrator && !Win32Interop.IsCurrentProcessElevated() && !noAutoElevate)
         {
-            if (TryRelaunchElevatedForStartup(startMinimized, startQam))
+            if (TryRelaunchElevatedForStartup(startMinimized, startQam, startGameBar))
             {
+                _gameBarSignal?.Dispose();
+                _gameBarSignal = null;
                 try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
                 _singleInstanceMutex?.Dispose();
                 _singleInstanceMutex = null;
@@ -253,7 +307,8 @@ public partial class App : System.Windows.Application
             _pollCounter++;
             bool runAutoInject = _pollCounter % 19 == 0;
             bool uiVisible = (_mainWindow?.IsVisible == true && !_isConsoleClosingShieldActive) ||
-                             (_qamWindow?.IsVisible == true);
+                             (_qamWindow?.IsVisible == true) ||
+                             (_gameBarHost?.IsWidgetVisible == true);
             bool osdVisible = _bridge.Settings.OverlayLevel > 0;
 
             _ = Task.Run(() =>
@@ -273,7 +328,8 @@ public partial class App : System.Windows.Application
                             UpdateOverlayPresentation(latestSys, settingsChanged: false, checkZOrderCover: (_pollCounter & 1) == 0);
                         }
 
-                        if ((_mainWindow?.IsVisible == true) || (_qamWindow?.IsVisible == true))
+                        if ((_mainWindow?.IsVisible == true) || (_qamWindow?.IsVisible == true) ||
+                            (_gameBarHost?.IsWidgetVisible == true))
                         {
                             _bridge.BroadcastLatestTelemetry();
                         }
@@ -297,9 +353,20 @@ public partial class App : System.Windows.Application
             _mainWindow.SetFullscreenMode(true);
         }
 
+        _gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
+        if (startGameBar || _gameBarConnectPending)
+        {
+            _gameBarConnectPending = false;
+            _ = _gameBarHost.ConnectAsync(startGameBar ? "--gamebar launch" : "signal during startup");
+        }
+
         if (startQam)
         {
             await _qamWindow.ShowOverlayAsync();
+        }
+        else if (startGameBar)
+        {
+            // 由小组件拉起：只在后台提供引擎，不弹主控台窗口（FSE 下会盖住游戏）
         }
         else if (!startMinimized && !settings.StartMinimizedToTray)
         {
@@ -307,6 +374,20 @@ public partial class App : System.Windows.Application
             _mainWindow.Activate();
         }
         UpdateUiActiveFlag();
+    }
+
+    private void OnGameBarActivationSignaled()
+    {
+        var host = _gameBarHost;
+        if (host is null)
+        {
+            // 主实例还在初始化：记下来，初始化完成后连接；再查一次，避免和 OnStartup 里的赋值擦肩而过
+            _gameBarConnectPending = true;
+            host = _gameBarHost;
+            if (host is null) return;
+            _gameBarConnectPending = false;
+        }
+        _ = host.ConnectAsync("signal from new instance");
     }
 
     private static async Task WaitForPreviousInstanceExitAsync(int pid)
@@ -327,16 +408,18 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private static bool TryRelaunchElevatedForStartup(bool startMinimized, bool startQam)
+    private static bool TryRelaunchElevatedForStartup(bool startMinimized, bool startQam, bool startGameBar)
     {
         try
         {
-            string? exe = Environment.ProcessPath;
+            // 打包运行时走 appExecutionAlias，提权后的进程仍带包身份（才能连小组件的 AppService）
+            string? exe = HaloDeck.Core.Services.PackageIdentity.ResolveSelfLaunchPath(Environment.ProcessPath);
             if (string.IsNullOrWhiteSpace(exe)) return false;
 
             var args = new List<string> { "--relaunch-wait-pid", Environment.ProcessId.ToString(), "--no-auto-elevate" };
             if (startMinimized) args.Add("--minimized");
             if (startQam) args.Add("--qam");
+            if (startGameBar) args.Add("--gamebar");
 
             Process.Start(new ProcessStartInfo
             {
@@ -1140,6 +1223,8 @@ public partial class App : System.Windows.Application
         _hiddenHotkeyHost?.RemoveHook(PowerBroadcastWndProc);
         _hiddenHotkeyHost?.Dispose();
         _overlayHudWindow?.Close();
+        _gameBarSignal?.Dispose();
+        _gameBarHost?.Dispose();
         _bridge?.Dispose();
 
         if (_trayIcon is not null)

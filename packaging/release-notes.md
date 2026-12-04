@@ -1,0 +1,53 @@
+AllyDeck __VERSION__（alpha 预发布，提交 __SHA__）
+
+这是 AllyDeck 第 2 阶段的测试包：HaloDeck 的快捷面板（QAM）现在可以从 **Xbox Game Bar 小组件**里打开，Windows 桌面模式和 Xbox 全屏体验（FSE）都能用。
+
+## 附件
+
+| 文件 | 用途 |
+|---|---|
+| `AllyDeck___VERSION___x64.msix` | 安装包（固定证书 `CN=AllyDeck Dev` 签名） |
+| `AllyDeck.cer` | 签名证书公开部分，**只需导入一次** |
+| `Dependencies-x64.zip` | 小组件依赖的框架包（VCLibs / UI.Xaml / .NET Native 等），首次安装需要 |
+| `install.ps1` | 非交互安装脚本（需要管理员权限） |
+| `AllyDeck-__VERSION__-x64.zip` | 以上全部文件打包，解压后直接运行 `install.ps1` |
+
+## 首次安装（只做一次）
+
+1. 下载 `AllyDeck-__VERSION__-x64.zip` 并解压。
+2. 导入证书：双击 `AllyDeck.cer` → 安装证书 → **本地计算机** → 将所有的证书都放入下列存储 → **受信任的人** → 完成。
+3. 安装：在解压目录里右键 → 在终端中打开（需要“终端(管理员)”），执行：
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+   脚本会检查证书（已导入就跳过），连同依赖包一起安装。
+
+## 以后更新
+
+证书导入过一次后，**直接双击新的 `.msix` 覆盖安装即可**（依赖包已装过，不需要再装）。配置保存在 `%LOCALAPPDATA%\AllyDeck`，覆盖安装不会丢。
+MSIX 版不支持应用内“一键更新”，设置页的更新按钮会打开本 Release 页面。
+
+## 使用
+
+- 按 Xbox 键（或 Win+G）打开 Game Bar → 小组件菜单 → **AllyDeck**，可以固定（钉住）。
+- 第一次打开小组件时会自动在后台启动 AllyDeck 引擎；如果设置了“以管理员身份运行”，会出现一次 UAC 确认。
+- 开始菜单里的 **AllyDeck** 打开主控台大窗口。
+
+## 卸载第 0 阶段的 AllyDeck Spike 测试包
+
+AllyDeck Spike 和正式版可以共存，但建议卸载：
+
+- 设置 → 应用 → 已安装的应用 → **AllyDeck Spike** → 卸载；或者在 PowerShell 里执行：
+  ```
+  Get-AppxPackage AllyDeck.Spike | Remove-AppxPackage
+  ```
+- （可选）删除 Spike 的旧证书（管理员 PowerShell）：
+  ```
+  Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Subject -eq 'CN=AllyDeck Spike Dev' | Remove-Item
+  ```
+- 也可以在安装时直接加 `-RemoveSpike`：`powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -RemoveSpike`
+
+## 已知限制
+
+- 插件页面暂时不能在小组件里显示，会提示“请在主控台中打开”。
+- 游戏封面等来自 Steam 本地缓存的图片在小组件里可能显示不出来。

@@ -1067,6 +1067,10 @@
       "SHA-256 校验通过，正在重启原地更新...": "SHA-256 verified, restarting to apply update...",
       "点击下方「立即检查更新」即可获取最新版本；如需切换下载加速线路，可前往「设置 → 更新与诊断」配置全局镜像。": "Click \"Check Updates\" below to look for a new release, or configure a download mirror in Settings → Updates & Diagnostics.",
       "前往 Release 页面 ↗": "Open Releases ↗",
+      "请在主控台中打开": "Open in the main console",
+      "打开主控台": "Open Console",
+      "无法打开主控台": "Unable to open the console",
+      "MSIX 安装版不支持一键原地更新：已打开 Release 页面，下载新的 .msix 双击覆盖安装即可（配置会保留）": "The MSIX build cannot update in place. The Releases page has been opened: download the new .msix and double-click it to upgrade (settings are kept).",
       "当前尚未通过 AllyDeck 写入注入清单。": "No AllyDeck injection manifest found for this game.",
       "OptiScaler.ini 内容预览": "OptiScaler.ini Preview",
       "尚未生成 OptiScaler.ini（请先点击「一键注入推荐配置」）": "OptiScaler.ini not generated yet (click One-Click Inject first).",
@@ -1511,6 +1515,7 @@
       [/高效平衡/g, "Efficient"],
       [/满血积极/g, "Aggressive"],
       [/（测试版）/g, " (Beta)"],
+      [/^插件「(.+)」的页面暂时无法在 Game Bar 小组件里显示，请在 AllyDeck 主控台中使用。$/, "The page of plugin \"$1\" cannot be shown inside the Game Bar widget yet. Please use it in the AllyDeck console."],
       [/未映射/g, "Unmapped"]
     ]
   };

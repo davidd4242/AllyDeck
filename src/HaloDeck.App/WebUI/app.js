@@ -7,7 +7,10 @@
   window.addEventListener("unhandledrejection", (e) => window.__hoErrors.push(String(e.reason || e)));
 
   const IS_QAM = new URLSearchParams(window.location.search).get("mode") === "qam";
+  // Game Bar 小组件承载（AllyDeck.GameBarWidget 以 ?mode=qam&host=gamebar 加载本页）
+  const IS_GAMEBAR = new URLSearchParams(window.location.search).get("host") === "gamebar";
   document.body.classList.toggle("mode-qam", IS_QAM);
+  document.body.classList.toggle("host-gamebar", IS_GAMEBAR);
   document.body.classList.toggle("mode-console", !IS_QAM);
 
   const CONSOLE_TABS = ["handheld", "opti", "monitor", "controls", "plugins"];
@@ -438,6 +441,15 @@
         if (type === "message") mockListeners.push(fn);
       }
     };
+  }
+
+  // MSIX 打包运行时安装目录只读：不显示“一键更新”，只保留“更新日志 / 前往 Release 页面”。
+  function canSelfUpdateApp() {
+    const snap = state.snapshot;
+    if (!snap) return true;
+    if (snap.selfUpdateSupported === false) return false;
+    if (snap.latestUpdate && snap.latestUpdate.selfUpdateSupported === false) return false;
+    return true;
   }
 
   let reqSeq = 0;
@@ -4080,7 +4092,7 @@
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
               <button id="btnCheckAppUpdate" class="btn btn-sm ${hasUpd ? "" : "btn-primary"}" data-focusable="true" ${state.appUpdateChecking ? "disabled" : ""}>${state.appUpdateChecking ? "检查中..." : "立即检查更新"}</button>
-              ${hasUpd && upd.downloadUrl ? `<button id="btnApplyAppUpdate" class="btn btn-sm btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? (prog.status === "applying" ? "正在更新..." : `下载中 ${Math.round(prog.percent || 0)}%`) : `一键更新 v${esc(upd.latestVersion)}`}</button>` : ""}
+              ${hasUpd && upd.downloadUrl && canSelfUpdateApp() ? `<button id="btnApplyAppUpdate" class="btn btn-sm btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? (prog.status === "applying" ? "正在更新..." : `下载中 ${Math.round(prog.percent || 0)}%`) : `一键更新 v${esc(upd.latestVersion)}`}</button>` : ""}
               ${hasUpd && upd.htmlUrl ? `<button id="btnOpenUpdateNotes" class="btn btn-sm" data-focusable="true">更新日志 ↗</button>` : ""}
             </div>
           </div>
@@ -5825,6 +5837,7 @@
             <button id="btnPluginFrameReload" class="btn btn-sm" data-focusable="true">重载</button>
           </div>
         </div>
+        ${IS_GAMEBAR ? renderGameBarPluginFallback(plugin) : `
         <iframe
           id="activePluginFrame"
           class="plugin-iframe"
@@ -5833,10 +5846,33 @@
           sandbox="allow-scripts allow-forms"
           src="${esc(buildPluginIframeSrc(plugin))}"
           title="${esc(plugin.name)}">
-        </iframe>
+        </iframe>`}
       </div>
     `;
   }
+
+  // 小组件是 UWP 沙箱进程，读不到 %LOCALAPPDATA%\AllyDeck\plugins 里的插件页面文件，
+  // 插件 iframe 无法加载：先降级为提示，引导到主控台打开。
+  function renderGameBarPluginFallback(plugin) {
+    return `
+      <div class="hh-card gamebar-plugin-fallback" style="margin:12px;padding:16px;display:flex;flex-direction:column;gap:10px;align-items:flex-start;">
+        <strong>请在主控台中打开</strong>
+        <span class="cw-row-sub">插件「${esc(plugin.name)}」的页面暂时无法在 Game Bar 小组件里显示，请在 AllyDeck 主控台中使用。</span>
+        <button class="btn btn-sm btn-primary" data-gamebar-open-console="${esc(plugin.id)}" data-focusable="true">打开主控台</button>
+      </div>
+    `;
+  }
+
+  document.addEventListener("click", async (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-gamebar-open-console]") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    try {
+      await rpc("showConsole", { tab: "plugins" });
+    } catch (err) {
+      showToast(err.message || "无法打开主控台", "error");
+    }
+  });
 
   async function ensurePluginStoreLoaded(force = false) {
     if (state.pluginStoreLoading) return;
@@ -9572,7 +9608,7 @@
 
         <div class="update-modal-footer">
           <button id="btnModalCheckAppUpdate" class="btn" data-focusable="true" ${state.appUpdateChecking ? "disabled" : ""}>${state.appUpdateChecking ? "检查中..." : "立即检查更新"}</button>
-          ${hasUpd && upd.downloadUrl ? `<button id="btnModalApplyAppUpdate" class="btn btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? "更新中..." : `一键下载并更新 v${esc(upd.latestVersion)}`}</button>` : ""}
+          ${hasUpd && upd.downloadUrl && canSelfUpdateApp() ? `<button id="btnModalApplyAppUpdate" class="btn btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? "更新中..." : `一键下载并更新 v${esc(upd.latestVersion)}`}</button>` : ""}
           <button id="btnModalOpenReleases" class="btn" data-focusable="true">前往 Release 页面 ↗</button>
         </div>
       </div>
