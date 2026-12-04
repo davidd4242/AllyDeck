@@ -82,7 +82,7 @@
     <!-- 来自微软 XboxGameBarSamples（SDK 7.2.240903001）：Game Bar 私有接口的 MBM 代理声明 -->
     <Extension Category="windows.activatableClass.proxyStub">
       <ProxyStub ClassId="00000355-0000-0000-C000-000000000046">
-        <Path>AllyDeck.Spike.Widget\Microsoft.Gaming.XboxGameBar.winmd</Path>
+        <Path>Microsoft.Gaming.XboxGameBar.winmd</Path>
         <Interface Name="Microsoft.Gaming.XboxGameBar.Private.IXboxGameBarAppTargetHost" InterfaceId="38CDC43C-0A0E-4B3B-BBD3-A581AE220D53" />
         <Interface Name="Microsoft.Gaming.XboxGameBar.Private.IXboxGameBarAppTargetInfo" InterfaceId="D7689E93-5587-47D1-A42E-78D16B2FA807" />
         <Interface Name="Microsoft.Gaming.XboxGameBar.Private.IXboxGameBarActivityHost" InterfaceId="2B113C9B-E370-49B2-A20B-83E0F5737577" />
