@@ -491,6 +491,8 @@
       if (IS_GAMEBAR && state.qamTab === "home") msRefreshForeground();
     } else if (name === "msDisplaysChanged") {
       if (IS_GAMEBAR) { if (data) msApplyDisplays(data); msReload(true); }
+    } else if (name === "msForegroundChanged") {
+      if (IS_GAMEBAR) msOnForegroundChanged(data);
     } else if (name === "msRuleApplied") {
       handleMsRuleApplied(data);
     } else if (name === "navigateConsoleTab" && data && !IS_QAM) {
@@ -5027,6 +5029,7 @@ ${isPowerControlEnabled() ? `
       case "plugins": return `<svg ${a}><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8z"></path></svg>`;
       case "console": return `<svg ${a}><rect x="3" y="4" width="18" height="14" rx="2"></rect><path d="M8 21h8M12 18v3"></path></svg>`;
       case "power": return `<svg ${a} width="20" height="20"><path d="M12 3v8"></path><path d="M6.3 6.3a8 8 0 1 0 11.4 0"></path></svg>`;
+      case "desktop": return `<svg ${a} width="20" height="20"><rect x="2" y="4" width="20" height="13" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>`;
       case "app": return `<svg ${a} width="20" height="20"><rect x="3" y="3" width="18" height="18" rx="4"></rect><path d="M9 9h6v6H9z"></path></svg>`;
       case "back": return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>`;
       default: return "";
@@ -5065,7 +5068,11 @@ ${isPowerControlEnabled() ? `
     const gyroOn = !!(gyro && (gyro.mouseEnabled || gyro.dsuEnabled));
     const pluginCount = (snap.plugins || []).filter((p) => p.enabled && p.isValid && (p.mount || []).includes("qam")).length;
     const msInfo = msTileInfo();
-    const screenName = msForegroundLabel() || sys.foregroundScreenName || "";
+    const screenName = msForegroundLabel();
+    const fg = msState().foreground;
+    const fgFallback = gbIcon(fg && fg.kind === "desktop" ? "desktop" : "app");
+    const fgIconUrl = fg ? (fg.kind === "app" ? fg.icon : "") : (target?.coverImageUrl || "");
+    const fgName = fg ? (fg.kind === "desktop" ? "桌面" : (fg.name || "桌面")) : (running ? running.title : "桌面");
     const injected = !!target?.injection?.isInjected;
     const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
     const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
@@ -5085,8 +5092,8 @@ ${isPowerControlEnabled() ? `
         </div>
         <div class="gb-main">
           <button class="gb-row gb-fg" data-gb-go="handheld" data-focusable="true">
-            <span class="gb-fg-icon">${target?.coverImageUrl ? `<img src="${esc(target.coverImageUrl)}" alt="" onerror="this.style.display='none'" />` : gbIcon("app")}</span>
-            <span class="gb-fg-name">${running ? esc(running.title) : "桌面"}</span>
+            <span class="gb-fg-icon">${fgIconUrl ? `<img src="${esc(fgIconUrl)}" alt="" data-fb="${esc(fgFallback)}" onerror="this.outerHTML=this.dataset.fb" />` : fgFallback}</span>
+            <span class="gb-fg-name">${esc(fgName)}</span>
             ${screenName ? `<span class="gb-fg-screen">${esc(screenName)}</span>` : ""}
           </button>
 
@@ -5209,6 +5216,19 @@ ${isPowerControlEnabled() ? `
     }));
   }
 
+  // msGetForeground / msForegroundChanged：{kind:"desktop"} 或 {window|name,icon,displayId}
+  function msNormForeground(res) {
+    if (!res || res.ok === false) return null;
+    const w = res.window || ((res.name || res.title || res.processName) ? res : null);
+    if (res.kind === "desktop" || !w) return { kind: "desktop", name: "", icon: "", displayId: res.displayId != null ? String(res.displayId) : "" };
+    return {
+      kind: "app",
+      name: res.name || w.name || w.title || w.processName || "",
+      icon: res.icon || w.icon || "",
+      displayId: (res.displayId ?? w.displayId) != null ? String(res.displayId ?? w.displayId) : ""
+    };
+  }
+
   function msDisplayById(id) { return msState().displays.find((d) => d.id === String(id)) || null; }
   function msDisplayTitle(d) { return d.builtIn ? "机身" : (d.name || `屏幕 ${d.index}`); }
   function msWinName(w) { return w.title || w.process || "?"; }
@@ -5248,7 +5268,7 @@ ${isPowerControlEnabled() ? `
       ms.windows = msNormWindows(w);
       ms.selfElevated = !!w?.selfElevated;
       ms.rules = msNormRules(r);
-      ms.foreground = f?.window || null;
+      ms.foreground = msNormForeground(f);
       ms.loaded = true;
       ms.error = "";
     } catch (err) {
@@ -5266,9 +5286,9 @@ ${isPowerControlEnabled() ? `
     try {
       if (!ms.displays.length) msApplyDisplays(await rpc("msGetDisplays"));
       const f = await rpc("msGetForeground");
-      const before = msForegroundLabel();
-      ms.foreground = f?.window || null;
-      if (state.qamTab === "home" && msForegroundLabel() !== before) render();
+      const before = msForegroundSig();
+      ms.foreground = msNormForeground(f);
+      if (state.qamTab === "home" && msForegroundSig() !== before) render();
     } catch { /* 内核不支持时保持原样 */ }
   }
 
@@ -5279,8 +5299,22 @@ ${isPowerControlEnabled() ? `
 
   function msForegroundLabel() {
     const d = msForegroundDisplay();
-    if (!d) return "";
-    return msState().displays.length > 1 ? `屏幕 ${d.index}` : "";
+    if (!d || msState().displays.length < 2) return "";
+    return d.builtIn || !d.name ? `屏幕 ${d.index} · ${msDisplayTitle(d)}` : `屏幕 ${d.index} · ${d.name}`;
+  }
+
+  function msForegroundSig() {
+    const f = msState().foreground;
+    return f ? `${f.kind}|${f.name}|${f.icon}|${f.displayId}` : "";
+  }
+
+  function msOnForegroundChanged(data) {
+    const ms = msState();
+    const norm = data && (data.kind || data.window || data.name) ? msNormForeground(data) : null;
+    if (!norm) { ms.lastFgFetch = 0; msRefreshForeground(); return; }
+    const before = msForegroundSig();
+    ms.foreground = norm;
+    if (msForegroundSig() !== before && IS_GAMEBAR && (state.qamTab === "home" || state.qamTab === "screens")) render();
   }
 
   function msTileInfo() {
