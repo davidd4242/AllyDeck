@@ -488,6 +488,11 @@
   function handleHostEvent(name, data) {
     if (name === "stateChanged") {
       applySnapshot(data);
+      if (IS_GAMEBAR && state.qamTab === "home") msRefreshForeground();
+    } else if (name === "msDisplaysChanged") {
+      if (IS_GAMEBAR) { if (data) msApplyDisplays(data); msReload(true); }
+    } else if (name === "msRuleApplied") {
+      handleMsRuleApplied(data);
     } else if (name === "navigateConsoleTab" && data && !IS_QAM) {
       if (data.tab && CONSOLE_TABS.includes(data.tab)) {
         state.tab = data.tab;
@@ -5059,8 +5064,8 @@ ${isPowerControlEnabled() ? `
     const gyro = getGyroSettings();
     const gyroOn = !!(gyro && (gyro.mouseEnabled || gyro.dsuEnabled));
     const pluginCount = (snap.plugins || []).filter((p) => p.enabled && p.isValid && (p.mount || []).includes("qam")).length;
-    const displayCount = (sys.displays && sys.displays.length) || sys.displayCount || 1;
-    const screenName = sys.foregroundScreenName || "";
+    const msInfo = msTileInfo();
+    const screenName = msForegroundLabel() || sys.foregroundScreenName || "";
     const injected = !!target?.injection?.isInjected;
     const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
     const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
@@ -5105,7 +5110,9 @@ ${isPowerControlEnabled() ? `
           </div>
 
           <div class="gb-grid">
-            ${tile("screens", "screens", `<span>${displayCount}</span> <span>块屏幕</span>`, "多屏分配")}
+            ${msInfo.mirrored
+              ? tile("screens", "screens", "镜像中", "多屏分配", "is-off")
+              : tile("screens", "screens", `<span>${msInfo.count}</span> <span>块屏幕</span>`, "多屏分配")}
             ${tile("osd", "osd", osdLevel > 0 ? esc(osdNames[osdLevel] || "开启") : "关闭", "性能浮窗", osdLevel > 0 ? "is-on" : "is-off")}
             ${tile("opti", "opti", target ? (injected ? "已注入" : "未注入") : "无游戏", "超分插帧", injected ? "is-on" : "is-off")}
             ${tile("controls", "gyro", gyroOn ? "开" : "关", "陀螺仪", gyroOn ? "is-on" : "is-off")}
@@ -5126,16 +5133,548 @@ ${isPowerControlEnabled() ? `
     `;
   }
 
-  function renderGamebarScreens() {
+  // ---------------- 多屏分配（Game Bar 小组件）----------------
+  // RPC：msGetDisplays / msGetWindows / msGetForeground / msMoveWindow / msFlashWindow
+  //      msGetRules / msSaveRule / msDeleteRule / msSetTopologyExtend；事件 msDisplaysChanged / msRuleApplied
+  const MS_MODES = [
+    { v: "keep", label: "保持大小居中" },
+    { v: "maximize", label: "最大化" },
+    { v: "borderless", label: "无边框全屏" }
+  ];
+  const MS_MODE_SHORT = { keep: "居中", maximize: "最大化", borderless: "无边框全屏" };
+  const MS_ERROR_TEXT = {
+    ElevationRequired: "目标程序以管理员身份运行，请在设置中让 AllyDeck 以管理员身份运行",
+    ExclusiveFullscreen: "目标程序正在独占全屏，无法移动。请先在游戏里改为窗口化或无边框",
+    WindowGone: "该程序的窗口已经关闭",
+    DisplayGone: "目标屏幕未连接",
+    TopologyFailed: "切换失败，请到 Windows 显示设置里选择“扩展这些显示器”"
+  };
+
+  function msState() {
+    if (!state.ms) {
+      state.ms = {
+        displays: [], windows: [], rules: [], foreground: null, mirrored: false, selfElevated: false,
+        loaded: false, loading: false, error: "",
+        sheet: null, busy: false, mode: "keep", remember: false,
+        prevFocus: 0, lastFgFetch: 0
+      };
+    }
+    return state.ms;
+  }
+
+  function msNum(v, d = 0) { const n = Number(v); return Number.isFinite(n) ? n : d; }
+
+  function msNormDisplays(res) {
+    const arr = Array.isArray(res) ? res : (res?.displays || []);
+    const list = arr.map((d, i) => ({
+      id: String(d.id),
+      index: msNum(d.index, i + 1),
+      name: d.name || "",
+      builtIn: !!d.isInternal,
+      primary: !!d.isPrimary,
+      x: msNum(d.bounds?.x),
+      y: msNum(d.bounds?.y),
+      w: msNum(d.bounds?.width, 1920),
+      h: msNum(d.bounds?.height, 1080),
+      hz: msNum(d.refreshRateHz)
+    }));
+    list.sort((a, b) => a.index - b.index);
+    return list;
+  }
+
+  function msNormWindows(res) {
+    const arr = Array.isArray(res) ? res : (res?.windows || []);
+    return arr.map((w) => ({
+      hwnd: String(w.hwnd),
+      title: w.title || "",
+      process: w.processName || "",
+      icon: w.icon || "",
+      displayId: w.displayId != null ? String(w.displayId) : "",
+      locked: w.canMove === false,
+      exclusive: !!w.exclusiveFullscreen
+    }));
+  }
+
+  function msNormRules(res) {
+    const arr = Array.isArray(res) ? res : (res?.rules || []);
+    return arr.map((r) => ({
+      id: String(r.id),
+      process: r.processName || "",
+      title: r.titleContains || "",
+      displayId: r.displayId != null ? String(r.displayId) : "",
+      displayName: r.displayName || "",
+      mode: r.mode || "keep",
+      enabled: r.enabled !== false,
+      waiting: r.status === "waitingDisplay"
+    }));
+  }
+
+  function msDisplayById(id) { return msState().displays.find((d) => d.id === String(id)) || null; }
+  function msDisplayTitle(d) { return d.builtIn ? "机身" : (d.name || `屏幕 ${d.index}`); }
+  function msWinName(w) { return w.title || w.process || "?"; }
+
+  // 业务错误以 resolve({ok:false, errorCode, message}) 返回；调用层错误是 reject(Error)
+  function msErrorCode(err) {
+    if (err && typeof err === "object" && err.errorCode) return String(err.errorCode);
+    return "";
+  }
+
+  function msErrorText(err) {
+    const code = msErrorCode(err);
+    if (code && MS_ERROR_TEXT[code]) return MS_ERROR_TEXT[code];
+    const raw = typeof err === "string" ? err : (err?.message || "");
+    return raw || "操作失败";
+  }
+
+  function msApplyDisplays(res) {
+    const ms = msState();
+    ms.displays = msNormDisplays(res);
+    ms.mirrored = !!res?.mirrored;
+  }
+
+  async function msReload(silent) {
+    const ms = msState();
+    if (ms.loading) return;
+    ms.loading = true;
+    if (!silent) ms.error = "";
+    try {
+      const [d, w, r, f] = await Promise.all([
+        rpc("msGetDisplays"),
+        rpc("msGetWindows", { includeIcons: true }).catch(() => ({ windows: [] })),
+        rpc("msGetRules").catch(() => ({ rules: [] })),
+        rpc("msGetForeground").catch(() => null)
+      ]);
+      msApplyDisplays(d);
+      ms.windows = msNormWindows(w);
+      ms.selfElevated = !!w?.selfElevated;
+      ms.rules = msNormRules(r);
+      ms.foreground = f?.window || null;
+      ms.loaded = true;
+      ms.error = "";
+    } catch (err) {
+      ms.error = msErrorText(err);
+    }
+    ms.loading = false;
+    if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
+  }
+
+  // 首页“当前程序”右侧的屏幕名：节流，仅在变化时重绘
+  async function msRefreshForeground() {
+    const ms = msState();
+    if (Date.now() - ms.lastFgFetch < 4000) return;
+    ms.lastFgFetch = Date.now();
+    try {
+      if (!ms.displays.length) msApplyDisplays(await rpc("msGetDisplays"));
+      const f = await rpc("msGetForeground");
+      const before = msForegroundLabel();
+      ms.foreground = f?.window || null;
+      if (state.qamTab === "home" && msForegroundLabel() !== before) render();
+    } catch { /* 内核不支持时保持原样 */ }
+  }
+
+  function msForegroundDisplay() {
+    const f = msState().foreground;
+    return f && f.displayId != null ? msDisplayById(f.displayId) : null;
+  }
+
+  function msForegroundLabel() {
+    const d = msForegroundDisplay();
+    if (!d) return "";
+    return msState().displays.length > 1 ? `屏幕 ${d.index}` : "";
+  }
+
+  function msTileInfo() {
+    const mu = state.snapshot?.multiScreen;
+    return { count: mu?.displayCount ?? (msState().displays.length || 1), mirrored: !!(mu?.mirrored || msState().mirrored) };
+  }
+
+  function msOpenSheet(sheet) {
+    const ms = msState();
+    ms.prevFocus = state.focusIndex;
+    ms.sheet = sheet;
+    state.focusIndex = 0;
+    render();
+  }
+
+  function msCloseSheet() {
+    const ms = msState();
+    if (!ms.sheet) return false;
+    ms.sheet = null;
+    state.focusIndex = ms.prevFocus || 0;
+    render();
+    return true;
+  }
+
+  function msUniqueProcesses() {
+    const seen = new Set();
+    return msState().windows.filter((w) => {
+      const k = (w.process || w.title).toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }
+
+  function msIcon(kind) {
+    const a = `viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`;
+    if (kind === "lock") return `<svg ${a}><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>`;
+    if (kind === "warn") return `<svg ${a}><path d="M12 3l10 18H2L12 3z"></path><path d="M12 10v5M12 18v.5"></path></svg>`;
+    if (kind === "trash") return `<svg ${a}><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"></path></svg>`;
+    return "";
+  }
+
+  function renderMsLayout() {
+    const ms = msState();
+    const ds = ms.displays;
+    const minX = Math.min(...ds.map((d) => d.x));
+    const minY = Math.min(...ds.map((d) => d.y));
+    const maxX = Math.max(...ds.map((d) => d.x + d.w));
+    const maxY = Math.max(...ds.map((d) => d.y + d.h));
+    const W = Math.max(1, maxX - minX);
+    const H = Math.max(1, maxY - minY);
+    const fg = msForegroundDisplay();
+    const boxes = ds.map((d) => {
+      const l = ((d.x - minX) / W) * 100;
+      const t = ((d.y - minY) / H) * 100;
+      const w = (d.w / W) * 100;
+      const h = (d.h / H) * 100;
+      const spec = `${d.w}×${d.h}${d.hz ? ` · ${Math.round(d.hz)}Hz` : ""}`;
+      return `
+        <div class="gb-ms-screen ${fg && fg.id === d.id ? "is-fg" : ""}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%;">
+          <div class="gb-ms-screen-in">
+            <span class="gb-ms-num">${d.index}</span>
+            <span class="gb-ms-name">${esc(msDisplayTitle(d))}</span>
+            <span class="gb-ms-spec">${esc(spec)}</span>
+          </div>
+        </div>`;
+    }).join("");
     return `
-      <div class="qam-body">
-        <div class="gb-soon">
-          <span class="gb-soon-icon">${gbIcon("screens")}</span>
-          <strong>即将推出</strong>
-          <span>多屏分配功能还在开发中</span>
+      <div class="gb-card gb-ms-layout">
+        <div class="gb-card-title"><span>屏幕布局</span><span class="gb-card-sub">${esc(fg ? `当前焦点在屏幕 ${fg.index}` : "")}</span></div>
+        <div class="gb-ms-map" style="width:min(100%, calc(130px * ${W} / ${H}));aspect-ratio:${W} / ${H};">${boxes}</div>
+      </div>`;
+  }
+
+  function renderMsWindowRow(w) {
+    const d = msDisplayById(w.displayId);
+    const target = d ? `→ 屏幕 ${d.index}` : "→ ?";
+    const hint = w.exclusive ? `<span class="gb-ms-hint is-warn">疑似独占全屏，可能无法移动</span>`
+      : (w.locked ? `<span class="gb-ms-hint">管理员程序，需要提权</span>` : "");
+    const mark = w.exclusive ? `<span class="gb-ms-mark is-warn" title="疑似独占全屏">${msIcon("warn")}</span>`
+      : (w.locked ? `<span class="gb-ms-mark" title="需要提权">${msIcon("lock")}</span>` : "");
+    return `
+      <button class="gb-ms-row" data-ms-win="${esc(w.hwnd)}" data-focusable="true">
+        <span class="gb-row-icon">${w.icon ? `<img src="${esc(w.icon)}" alt="" onerror="this.style.display='none'" />` : gbIcon("app")}</span>
+        <span class="gb-ms-rowtext">
+          <span class="gb-row-title">${esc(msWinName(w))}</span>
+          ${hint}
+        </span>
+        ${mark}
+        <span class="gb-row-status">${esc(target)}</span>
+      </button>`;
+  }
+
+  function renderMsRuleRow(r) {
+    const d = msDisplayById(r.displayId);
+    const waiting = !d || r.waiting;
+    const where = waiting ? "等待屏幕" : `屏幕 ${d.index}`;
+    const titlePart = r.title ? `「${r.title}」` : "";
+    const name = d && !waiting ? msDisplayTitle(d) : (r.displayName || "");
+    return `
+      <div class="gb-ms-rule ${r.enabled ? "" : "is-off"}">
+        <span class="gb-ms-rowtext">
+          <span class="gb-row-title">${esc(r.process)}${titlePart ? ` ${esc(titlePart)}` : ""}</span>
+          <span class="gb-ms-hint ${waiting ? "is-warn" : ""}">${esc(where)}${name && name !== where ? ` · ${esc(name)}` : ""} · ${MS_MODE_SHORT[r.mode] || r.mode}</span>
+        </span>
+        <button class="cw-switch ${r.enabled ? "on" : ""}" role="switch" aria-checked="${r.enabled}" aria-label="启用规则" data-ms-rule-toggle="${esc(r.id)}" data-focusable="true"><span class="cw-switch-thumb"></span></button>
+        <button class="gb-ms-icon-btn" aria-label="删除规则" data-ms-rule-del="${esc(r.id)}" data-focusable="true">${msIcon("trash")}</button>
+      </div>`;
+  }
+
+  function renderMsSheet() {
+    const ms = msState();
+    const s = ms.sheet;
+    if (!s) return "";
+    let inner = "";
+    if (s.type === "move") {
+      const w = s.win;
+      const cur = w ? w.displayId : "";
+      const title = s.rule ? `新建规则 · ${s.process}` : msWinName(w);
+      inner = `
+        <div class="gb-sheet-title">${esc(title)}</div>
+        <div class="gb-sheet-label">${s.rule ? "总是放到" : "移到"}</div>
+        <div class="gb-sheet-list">
+          ${ms.displays.map((d) => `
+            <button class="gb-sheet-opt ${s.target === d.id ? "is-sel" : ""}" data-ms-target="${esc(d.id)}" data-focusable="true" ${!s.rule && d.id === cur ? "disabled" : ""}>
+              <span>${s.rule ? "" : "移到 "}屏幕 ${d.index} · ${esc(msDisplayTitle(d))}</span>
+              ${!s.rule && d.id === cur ? `<span class="gb-ms-hint">当前</span>` : ""}
+            </button>`).join("")}
         </div>
-      </div>
-    `;
+        <div class="gb-sheet-label">放置方式</div>
+        <div class="gb-sheet-seg">
+          ${MS_MODES.map((m) => `<button class="seg-btn ${ms.mode === m.v ? "active" : ""}" data-ms-mode="${m.v}" data-focusable="true">${m.label}</button>`).join("")}
+        </div>
+        ${s.rule ? "" : `
+        <div class="gb-sheet-switch">
+          <span>记住：以后自动放到这块屏幕</span>
+          <button class="cw-switch ${ms.remember ? "on" : ""}" role="switch" aria-checked="${ms.remember}" aria-label="记住：以后自动放到这块屏幕" data-ms-remember="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
+        </div>`}
+        <div class="gb-sheet-actions">
+          <button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button>
+          <button class="btn btn-primary" data-ms-confirm="true" data-focusable="true" ${s.target ? "" : "disabled"}>${s.rule ? "保存规则" : "确认移动"}</button>
+        </div>`;
+    } else if (s.type === "pick") {
+      const procs = msUniqueProcesses();
+      inner = `
+        <div class="gb-sheet-title">新建规则：选择程序</div>
+        <div class="gb-sheet-list gb-sheet-scroll">
+          ${procs.length ? procs.map((w) => `
+            <button class="gb-sheet-opt" data-ms-pick="${esc(w.hwnd)}" data-focusable="true"><span>${esc(msWinName(w))}</span><span class="gb-ms-hint">${esc(w.process)}</span></button>`).join("")
+            : `<div class="gb-ms-hint">没有正在运行的程序</div>`}
+        </div>
+        <div class="gb-sheet-actions"><button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button></div>`;
+    } else if (s.type === "confirm") {
+      inner = `
+        <div class="gb-sheet-title">${esc(s.title)}</div>
+        <div class="gb-sheet-text">${esc(s.text)}</div>
+        <div class="gb-sheet-actions">
+          <button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button>
+          <button class="btn btn-primary" data-ms-confirm="true" data-focusable="true">${esc(s.confirm)}</button>
+        </div>`;
+    } else if (s.type === "elevation") {
+      inner = `
+        <div class="gb-sheet-title">无法移动该程序</div>
+        <div class="gb-sheet-text">${esc(MS_ERROR_TEXT.ElevationRequired)}</div>
+        <div class="gb-sheet-actions">
+          <button class="btn" data-ms-cancel="true" data-focusable="true">知道了 [B]</button>
+          <button class="btn btn-primary" data-ms-settings="true" data-focusable="true">前往设置</button>
+        </div>`;
+    }
+    return `<div class="gb-sheet-backdrop" id="gbSheet"><div class="gb-sheet" role="dialog" aria-modal="true">${inner}</div></div>`;
+  }
+
+  function renderGamebarScreens() {
+    const ms = msState();
+    if (!ms.loaded && !ms.error) {
+      if (!ms.loading) msReload();
+      return `<div class="qam-body"><div class="gb-soon"><span class="gb-soon-icon">${gbIcon("screens")}</span><span>正在读取屏幕…</span></div></div>`;
+    }
+    if (ms.error && !ms.loaded) {
+      return `<div class="qam-body"><div class="gb-soon">
+        <span class="gb-soon-icon">${gbIcon("screens")}</span><strong>无法读取屏幕</strong><span>${esc(ms.error)}</span>
+        <button class="btn" data-ms-refresh="true" data-focusable="true">重试</button></div></div>`;
+    }
+    const mirrored = !!(state.snapshot?.multiScreen?.mirrored || ms.mirrored);
+    const count = ms.displays.length;
+    let body = "";
+    if (mirrored) {
+      body = `
+        <div class="gb-soon gb-ms-empty">
+          <span class="gb-soon-icon">${gbIcon("screens")}</span>
+          <strong>当前是镜像模式</strong>
+          <span>镜像时两块屏幕显示同样的内容，需要先切换为扩展才能分别放置程序。</span>
+          <button class="btn btn-primary" data-ms-extend="true" data-focusable="true">切换为扩展</button>
+        </div>`;
+    } else if (count < 2) {
+      body = `
+        <div class="gb-soon gb-ms-empty">
+          <span class="gb-soon-icon gb-ms-illus"><svg viewBox="0 0 64 40" width="96" height="60" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="26" height="18" rx="2.5"></rect><path d="M11 30h10M16 24v6"></path><rect x="36" y="12" width="26" height="18" rx="2.5" stroke-dasharray="3 3" opacity=".55"></rect><path d="M49 18v6M46 21h6" opacity=".55"></path></svg></span>
+          <strong>只检测到一块屏幕</strong>
+          <span>接上第二块屏幕后，就可以在这里分配程序</span>
+        </div>`;
+    } else {
+      body = `
+        ${renderMsLayout()}
+        <div class="gb-card gb-ms-programs">
+          <div class="gb-card-title"><span>正在运行的程序</span><span class="gb-card-sub">${ms.windows.length}</span></div>
+          <div class="gb-ms-list">
+            ${ms.windows.length ? ms.windows.map(renderMsWindowRow).join("") : `<div class="gb-ms-hint gb-ms-none">没有可分配的程序窗口</div>`}
+          </div>
+        </div>
+        <div class="gb-card gb-ms-rules">
+          <div class="gb-card-title"><span>自动规则</span><span class="gb-card-sub">程序打开时自动放到指定屏幕</span></div>
+          ${ms.rules.length ? ms.rules.map(renderMsRuleRow).join("") : `<div class="gb-ms-hint gb-ms-none">还没有规则</div>`}
+          <button class="btn gb-ms-newrule" data-ms-newrule="true" data-focusable="true">＋ 新建规则</button>
+        </div>`;
+    }
+    return `<div class="qam-body gb-ms">${body}</div>${renderMsSheet()}`;
+  }
+
+  function msToastError(err) {
+    showToast(msErrorText(err), "error");
+    if (msErrorCode(err) === "ElevationRequired") {
+      msState().sheet = { type: "elevation" };
+      state.focusIndex = 0;
+      render();
+    }
+  }
+
+  function msFailed(res) { return !res || res.ok === false; }
+
+  async function msDoMove() {
+    const ms = msState();
+    const s = ms.sheet;
+    if (!s || ms.busy || !s.target) return;
+    ms.busy = true;
+    const failOut = (err) => {
+      ms.busy = false;
+      ms.sheet = null;
+      state.focusIndex = ms.prevFocus || 0;
+      msToastError(err);
+      if (!ms.sheet) render();
+      msReload(true);
+    };
+    try {
+      if (s.rule) {
+        const d = msDisplayById(s.target);
+        const res = await rpc("msSaveRule", { rule: { id: null, processName: s.process, titleContains: null, displayId: s.target, displayName: d ? msDisplayTitle(d) : "", mode: ms.mode, enabled: true } });
+        if (msFailed(res)) return failOut(res || "");
+        showToast("规则已保存", "success");
+      } else {
+        const res = await rpc("msMoveWindow", { hwnd: s.win.hwnd, displayId: s.target, mode: ms.mode, remember: ms.remember, titleContains: null });
+        if (msFailed(res)) return failOut(res || "");
+        const d = msDisplayById(s.target);
+        showToast(`已移到屏幕 ${d ? d.index : ""}`.trim(), "success");
+      }
+      ms.sheet = null;
+      state.focusIndex = ms.prevFocus || 0;
+      ms.busy = false;
+      render();
+      await msReload(true);
+    } catch (err) {
+      failOut(err);
+    }
+  }
+
+  async function msDoConfirm() {
+    const s = msState().sheet;
+    if (!s || s.type !== "confirm") return;
+    const run = s.run;
+    msState().sheet = null;
+    state.focusIndex = msState().prevFocus || 0;
+    render();
+    try {
+      const res = await run();
+      if (msFailed(res)) msToastError(res || "");
+    } catch (err) {
+      msToastError(err);
+    }
+  }
+
+  function msFlashFocused() {
+    const el = getFocusableItems()[state.focusIndex];
+    const hwnd = el?.dataset?.msWin;
+    if (!hwnd) return;
+    rpc("msFlashWindow", { hwnd })
+      .then((res) => { if (msFailed(res)) { showToast(msErrorText(res || ""), "error"); if (msErrorCode(res) === "WindowGone") msReload(true); } })
+      .catch((err) => showToast(msErrorText(err), "error"));
+  }
+
+  function msRefreshNow() {
+    msReload(false);
+    showToast("已刷新", "info");
+  }
+
+  // 返回 true 表示已消费 B
+  function msHandleBack() {
+    return IS_GAMEBAR && state.qamTab === "screens" && msCloseSheet();
+  }
+
+  function bindGamebarScreensEvents() {
+    const ms = msState();
+    const on = (sel, fn) => document.querySelectorAll(sel).forEach((el) => el.addEventListener("click", () => fn(el)));
+    on("[data-ms-refresh]", () => { ms.loaded = false; ms.error = ""; render(); });
+    on("[data-ms-win]", (el) => {
+      const w = ms.windows.find((x) => x.hwnd === el.dataset.msWin);
+      if (!w) return;
+      ms.mode = "keep";
+      ms.remember = false;
+      msOpenSheet({ type: "move", win: w, target: (ms.displays.find((d) => d.id !== w.displayId) || {}).id || "", rule: false });
+    });
+    on("[data-ms-target]", (el) => {
+      ms.sheet.target = el.dataset.msTarget;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-mode]", (el) => {
+      ms.mode = el.dataset.msMode;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-remember]", () => {
+      ms.remember = !ms.remember;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-cancel]", () => msCloseSheet());
+    on("[data-ms-settings]", () => { msCloseSheet(); rpc("showConsole", { tab: "controls" }).catch(() => {}); });
+    on("[data-ms-confirm]", () => {
+      if (ms.sheet?.type === "move") msDoMove();
+      else msDoConfirm();
+    });
+    on("[data-ms-newrule]", () => msOpenSheet({ type: "pick" }));
+    on("[data-ms-pick]", (el) => {
+      const w = ms.windows.find((x) => x.hwnd === el.dataset.msPick);
+      if (!w) return;
+      ms.mode = "keep";
+      ms.sheet = { type: "move", win: w, process: w.process || w.title, target: "", rule: true };
+      state.focusIndex = 0;
+      render();
+    });
+    on("[data-ms-rule-toggle]", async (el) => {
+      const r = ms.rules.find((x) => x.id === el.dataset.msRuleToggle);
+      if (!r) return;
+      try {
+        const res = await rpc("msSaveRule", { rule: { id: r.id, processName: r.process, titleContains: r.title || null, displayId: r.displayId, displayName: r.displayName, mode: r.mode, enabled: !r.enabled } });
+        if (msFailed(res)) { msToastError(res || ""); return; }
+        r.enabled = !r.enabled;
+        const idx = state.focusIndex;
+        render();
+        state.focusIndex = idx;
+        applySpatialFocus();
+      } catch (err) {
+        msToastError(err);
+      }
+    });
+    on("[data-ms-rule-del]", (el) => {
+      const r = ms.rules.find((x) => x.id === el.dataset.msRuleDel);
+      if (!r) return;
+      msOpenSheet({
+        type: "confirm", title: "删除规则", text: `删除「${r.process}」的自动放置规则？`, confirm: "删除",
+        run: async () => {
+          const res = await rpc("msDeleteRule", { id: r.id });
+          if (msFailed(res)) return res;
+          showToast("规则已删除", "success");
+          await msReload(true);
+        }
+      });
+    });
+    on("[data-ms-extend]", () => msOpenSheet({
+      type: "confirm", title: "切换为扩展模式", text: "屏幕可能会闪烁几秒，窗口位置也可能变化。要继续吗？", confirm: "切换为扩展",
+      run: async () => {
+        const res = await rpc("msSetTopologyExtend");
+        if (msFailed(res)) return res;
+        showToast("正在切换为扩展模式…", "info");
+      }
+    }));
+  }
+
+  function handleMsRuleApplied(data) {
+    if (!data) return;
+    const name = data.processName || "";
+    if (data.ok === false) {
+      showToast(`自动规则未能生效${name ? `（${name}）` : ""}：${msErrorText(data)}`, "error");
+    } else {
+      const d = msDisplayById(data.displayId);
+      showToast(`已按规则把 ${name} 放到${d ? `屏幕 ${d.index}` : "指定屏幕"}`, "success");
+    }
+    if (IS_GAMEBAR && state.qamTab === "screens") msReload(true);
   }
 
   function renderQamView() {
@@ -5162,11 +5701,13 @@ ${isPowerControlEnabled() ? `
         state.qamOptiSubView = "tune";
         state.focusIndex = 0;
         render();
+        if (state.qamTab === "screens") msReload(true);
       });
     });
     document.querySelectorAll("[data-gb-back]").forEach((el) => {
       el.addEventListener("click", () => gamebarGoHome());
     });
+    if (state.qamTab === "screens") bindGamebarScreensEvents();
     document.querySelector("[data-gb-console]")?.addEventListener("click", () => rpc("showConsole").catch(() => {}));
     document.querySelector("[data-gb-acc]")?.addEventListener("click", async () => {
       try {
@@ -5810,6 +6351,16 @@ ${powerCtl ? `
       const sys = state.snapshot?.systemControl || {};
       const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
       const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
+      if (state.qamTab === "screens") {
+        legend.innerHTML = `
+        <div class="legend-group">
+          <span class="legend-item"><span class="gp-btn-glyph a">A</span>${msState().sheet ? "确认" : "分配"}</span>
+          <span class="legend-item"><span class="gp-btn-glyph x">X</span>定位</span>
+          <span class="legend-item"><span class="gp-btn-glyph y">Y</span>刷新</span>
+          <span class="legend-item"><span class="gp-btn-glyph b">B</span>${msState().sheet ? "关闭" : "返回"}</span>
+        </div>`;
+        return;
+      }
       legend.innerHTML = state.qamTab === "home" ? "" : `
         <div class="legend-group"><span id="gbLegendStat">APU ${apu} · ${temp}</span></div>
         <div class="legend-group">
@@ -9682,7 +10233,8 @@ ${powerCtl ? `
   // ---------------- Spatial Controller & Keyboard Navigation ----------------
   function getFocusableItems() {
     const modal = document.getElementById("modalBackdrop");
-    const root = modal && !modal.classList.contains("hidden") ? modal : document;
+    const gbSheet = IS_GAMEBAR ? document.getElementById("gbSheet") : null;
+    const root = gbSheet || (modal && !modal.classList.contains("hidden") ? modal : document);
     return Array.from(root.querySelectorAll('[data-focusable="true"]')).filter((el) => {
       if (el.disabled || el.offsetParent === null) return false;
       const rect = el.getBoundingClientRect();
@@ -9814,6 +10366,7 @@ ${powerCtl ? `
         break;
       }
       case "B":
+        if (msHandleBack()) break;
         if (modalOpen) {
           if (state.backModal.open) {
             cleanupBackModal();
@@ -9850,16 +10403,18 @@ ${powerCtl ? `
         }
         break;
       case "X":
+        if (IS_GAMEBAR && state.qamTab === "screens") { if (!msState().sheet) msFlashFocused(); break; }
         if (!modalOpen && ((state.tab === "opti" && state.optiSubTab === "tune") || (IS_QAM && state.qamTab === "opti"))) {
           executeInject(false);
         }
         break;
       case "Y":
+        if (IS_GAMEBAR && state.qamTab === "screens") { if (!msState().sheet) msRefreshNow(); break; }
         if (!modalOpen) rpc("sendInsertKey");
         break;
       case "LB":
       case "RB":
-        if (!modalOpen) {
+        if (!modalOpen && !(IS_GAMEBAR && msState().sheet)) {
           const step = action === "RB" ? 1 : -1;
           if (IS_GAMEBAR) {
             if (!QAM_TABS.includes(state.qamTab)) break;
@@ -10504,6 +11059,7 @@ ${powerCtl ? `
       rpc("armouryCrate", { action: "probe" })
         .then((r) => { state.accAvailable = !!r?.available; if (state.qamTab === "home") render(); })
         .catch(() => {});
+      msRefreshForeground();
     }
     try {
       const snap = await rpc("getSnapshot");
