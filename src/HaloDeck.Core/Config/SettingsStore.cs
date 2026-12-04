@@ -16,6 +16,12 @@ public sealed class SettingsStore
 
     public string SettingsFilePath => _settingsPath;
 
+    /// <summary>
+    /// 最近一次 <see cref="Load"/> 时 settings.json 不存在（全新安装）。
+    /// 文件存在但损坏时不算全新安装，仍按 AppSettings 默认值兜底，不改动开机自启。
+    /// </summary>
+    public bool LastLoadWasFreshInstall { get; private set; }
+
     public SettingsStore(string? appDataRoot = null)
     {
         var root = HaloDeckPaths.ResolveAppDataRoot(appDataRoot);
@@ -24,10 +30,15 @@ public sealed class SettingsStore
 
     public AppSettings Load()
     {
+        LastLoadWasFreshInstall = false;
         if (!File.Exists(_settingsPath))
         {
             var fresh = new AppSettings();
+            // AllyDeck：全新安装默认开机自启（掌机开机直接进 FSE 时后台就绪）。
+            // 只作用于“没有 settings.json”的情况；已保存过的设置（包括显式关闭）一律尊重原值。
+            fresh.LaunchAtWindowsStartup = true;
             Normalize(fresh, hasCustomTdpPresets: false);
+            LastLoadWasFreshInstall = true;
             return fresh;
         }
 

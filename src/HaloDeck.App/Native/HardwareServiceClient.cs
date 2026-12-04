@@ -88,6 +88,11 @@ public sealed class HardwareServiceClient
 
     public (bool Ok, string Error, HardwareDaemonStatus Status) SetTdp(int stapmWatts, int? slowWatts = null, int? fastWatts = null)
     {
+        if (!HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
+        {
+            // AllyDeck：TDP 交给 Armoury Crate，任何调用方都不会真正写入 SMU
+            return (false, HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, _cachedStatus);
+        }
         bool v1Daemon = _cachedStatus.ServiceRunning && _cachedStatus.DaemonVersion < 2;
         int w = v1Daemon ? Math.Clamp(stapmWatts, 12, 85) : Math.Clamp(stapmWatts, 8, 120);
         int slow = Math.Clamp(slowWatts ?? w, 8, 130);
@@ -104,6 +109,11 @@ public sealed class HardwareServiceClient
         int tempC,
         IEnumerable<FanCurvePoint>? curvePoints = null)
     {
+        if (!HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
+        {
+            // AllyDeck：风扇 / EC 交给 Armoury Crate
+            return (false, HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, _cachedStatus);
+        }
         bool v1Daemon = _cachedStatus.ServiceRunning && _cachedStatus.DaemonVersion < 2;
         string normalized = (mode ?? "auto").Trim().ToLowerInvariant();
         if (v1Daemon && normalized == "curve")

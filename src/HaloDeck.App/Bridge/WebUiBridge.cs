@@ -280,7 +280,7 @@ public sealed class WebUiBridge : IDisposable
                 _powerOptimizer.Dispose();
             }
 
-            if (!SuppressHardwareCleanupOnDispose && _settings.FanMode != "auto")
+            if (AllyDeckFeatureScope.PowerAndFanControlEnabled && !SuppressHardwareCleanupOnDispose && _settings.FanMode != "auto")
             {
                 var st = _systemControl.HardwareClient.GetStatus();
                 if (st.ServiceRunning && st.EcReady)
@@ -306,7 +306,21 @@ public sealed class WebUiBridge : IDisposable
         {
             _ = Task.Run(() => _gyroService.InitializeProbe());
         }
-        if (_settings.LaunchAtWindowsStartup && _settings.RunAsAdministrator && Win32Interop.IsCurrentProcessElevated())
+        if (_settingsStore.LastLoadWasFreshInstall && _settings.LaunchAtWindowsStartup && !IsVerifyOrCaptureCliRun)
+        {
+            // 全新安装（settings.json 不存在）：默认开启开机自启并立即注册（打包时走 appExecutionAlias），
+            // 然后落盘，之后的启动按已保存的值处理。
+            ApplyWindowsStartup(enabled: true, runAsAdmin: _settings.RunAsAdministrator);
+            try
+            {
+                _settingsStore.Save(_settings);
+            }
+            catch
+            {
+                // 配置目录不可写时下次启动会再次按全新安装处理，不影响本次运行。
+            }
+        }
+        else if (_settings.LaunchAtWindowsStartup && _settings.RunAsAdministrator && Win32Interop.IsCurrentProcessElevated())
         {
             ApplyWindowsStartup(enabled: true, runAsAdmin: true);
         }
@@ -517,7 +531,7 @@ public sealed class WebUiBridge : IDisposable
         // Fan heartbeat when daemon is online:
         // - Curve mode: push temperature every >=3.5s or >=2°C delta
         // - Manual mode: sync on startup/mode drift (e.g. after app restart) and refresh temp every >=5s so thermal floor never stays stale
-        if (sys.HardwareService.ServiceRunning && sys.HardwareService.EcReady)
+        if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning && sys.HardwareService.EcReady)
         {
             int peakTemp = Math.Max(sys.GpuTempC, sys.CpuTempC);
             if (_settings.FanMode is "curve" or "silent" or "balanced")
@@ -553,7 +567,8 @@ public sealed class WebUiBridge : IDisposable
         ApplyDynamicPowerAutomation(sys, updatedRunning);
 
         // Ensure hardware SMU TDP lock stays active on startup, after sleep/hibernate resume, and on SMU drift
-        if (!IsVerifyOrCaptureCliRun)
+        // AllyDeck：TDP 交给 Armoury Crate，不再自动锁回 / 重新套用
+        if (!IsVerifyOrCaptureCliRun && AllyDeckFeatureScope.PowerAndFanControlEnabled)
         {
             ReconcileHardwareTdpLock(sys, updatedRunning, nowUtc);
         }
@@ -655,7 +670,7 @@ public sealed class WebUiBridge : IDisposable
                 int fallbackWatts = _settings.PowerLinkageEnabled
                     ? (sys.IsAcOnline ? _settings.AcTdpWatts : _settings.BatteryTdpWatts)
                     : _settings.CurrentTdpWatts;
-                if (sys.HardwareService.ServiceRunning)
+                if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning)
                 {
                     var fallbackTarget = TdpLockPolicy.ComputeStageLimits(
                         fallbackWatts,
@@ -689,7 +704,7 @@ public sealed class WebUiBridge : IDisposable
                 {
                     try { _systemControl.SetRefreshRate(prof.RefreshRateHz, false); } catch { }
                 }
-                if (sys.HardwareService.ServiceRunning && prof.TdpWatts is >= 8 and <= 120)
+                if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning && prof.TdpWatts is >= 8 and <= 120)
                 {
                     var profTarget = TdpLockPolicy.ComputeStageLimits(
                         prof.TdpWatts,
@@ -712,7 +727,9 @@ public sealed class WebUiBridge : IDisposable
                 BroadcastEvent("toast", new
                 {
                     kind = "info",
-                    message = $"已应用《{running!.Title}》专属档：{prof.TdpWatts}W{hzTag}{gyroTag}"
+                    message = AllyDeckFeatureScope.PowerAndFanControlEnabled
+                        ? $"已应用《{running!.Title}》专属档：{prof.TdpWatts}W{hzTag}{gyroTag}"
+                        : $"已应用《{running!.Title}》专属档{hzTag}{gyroTag}"
                 });
             }
             else
@@ -720,6 +737,12 @@ public sealed class WebUiBridge : IDisposable
                 _appliedProfileGameId = runningId;
                 SyncGyroEffectiveProfile(running);
             }
+        }
+
+        if (!AllyDeckFeatureScope.PowerAndFanControlEnabled)
+        {
+            // AllyDeck：插拔电自动切换 TDP 交给 Armoury Crate
+            return;
         }
 
         // 2. AC/Battery Power Linkage when not overridden by an active per-game TDP profile.
@@ -1099,11 +1122,11 @@ public sealed class WebUiBridge : IDisposable
                 "setMute" => BroadcastSystemState(_systemControl.SetMute(payload.GetProperty("muted").GetBoolean())),
                 "setCpuBoost" => BroadcastSystemState(_systemControl.SetCpuBoostMode(payload.GetProperty("mode").GetString() ?? "aggressive")),
                 "setCpuMaxFreq" => SetCpuMaxFreq(payload),
-                "setTdp" => await SetTdpAsync(payload),
-                "savePowerConfig" => SavePowerConfig(payload),
-                "setPowerLinkage" => SetPowerLinkage(payload),
-                "setFanMode" => SetFanMode(payload),
-                "saveFanCurves" => SaveFanCurves(payload),
+                "setTdp" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? await SetTdpAsync(payload) : PowerManagedExternallyResult(),
+                "savePowerConfig" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SavePowerConfig(payload) : PowerManagedExternallyResult(),
+                "setPowerLinkage" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetPowerLinkage(payload) : PowerManagedExternallyResult(),
+                "setFanMode" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetFanMode(payload) : PowerManagedExternallyResult(),
+                "saveFanCurves" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SaveFanCurves(payload) : PowerManagedExternallyResult(),
                 "openSettingsJson" => OpenSettingsJson(),
                 "reloadSettingsJson" => ReloadSettingsJson(),
                 "setOverlayHud" => await SetOverlayHudAsync(payload),
@@ -1124,7 +1147,7 @@ public sealed class WebUiBridge : IDisposable
                 "getGpdController" => await ReadGpdControllerAsync(payload),
                 "saveGpdController" => await SaveGpdControllerAsync(payload),
                 "saveGamePerfProfile" => SaveGamePerfProfile(payload),
-                "setSteadyEco" => await SetSteadyEcoAsync(payload),
+                "setSteadyEco" => AllyDeckFeatureScope.SteadyEcoEnabled ? await SetSteadyEcoAsync(payload) : PowerManagedExternallyResult(),
                 "toggleOfflineWifi" => await ToggleOfflineWifiAsync(payload),
                 "setUiTheme" => SetUiTheme(payload),
                 "setUiLayout" => SetUiLayout(payload),
@@ -1214,6 +1237,8 @@ public sealed class WebUiBridge : IDisposable
             appVersion = CurrentAppVersion,
             latestUpdate = _latestUpdateInfo,
             isPackaged = PackageIdentity.IsPackaged,
+            powerControlEnabled = AllyDeckFeatureScope.PowerAndFanControlEnabled,
+            steadyEcoEnabled = AllyDeckFeatureScope.SteadyEcoEnabled,
             selfUpdateSupported = _appUpdater.SelfUpdateSupported,
             memoryHealth = Win32Interop.GetSystemMemoryHealth(),
             vrrWindowedEnabled = IsWindowedVrrEnabled(),
@@ -2147,6 +2172,10 @@ public sealed class WebUiBridge : IDisposable
 
     private void UpdateSteadyEcoAutomation(GameEntry? running, bool allowAutoToast, bool forceImmediate = false)
     {
+        if (!AllyDeckFeatureScope.SteadyEcoEnabled)
+        {
+            return;
+        }
         lock (_steadyEcoLock)
         {
             string mode = (_settings.SteadyEcoMode ?? "off").Trim().ToLowerInvariant();
@@ -3353,7 +3382,7 @@ public sealed class WebUiBridge : IDisposable
             GameId = gameId,
             GameName = payload.TryGetProperty("gameName", out var np) ? (np.GetString() ?? gameId) : gameId,
             Enabled = payload.TryGetProperty("enabled", out var ep) && ep.GetBoolean(),
-            TdpWatts = payload.TryGetProperty("tdpWatts", out var tp) ? Math.Clamp(tp.GetInt32(), 8, 120) : 25,
+            TdpWatts = payload.TryGetProperty("tdpWatts", out var tp) ? Math.Clamp(tp.GetInt32(), 8, 120) : (prevProfile?.TdpWatts ?? 25),
             RefreshRateHz = payload.TryGetProperty("refreshRateHz", out var hp) ? hp.GetInt32() : 0,
             CpuMaxFreqMhz = payload.TryGetProperty("cpuMaxFreqMhz", out var cp) ? (cp.GetInt32() <= 0 ? 0 : Math.Clamp(cp.GetInt32(), 1600, 5500)) : 0,
             GyroModeOverride = gyroModeOverride,
@@ -3378,7 +3407,7 @@ public sealed class WebUiBridge : IDisposable
                 try { _systemControl.SetRefreshRate(profile.RefreshRateHz, false); } catch { }
             }
             var hw = _systemControl.HardwareClient.GetStatus();
-            if (hw.ServiceRunning)
+            if (AllyDeckFeatureScope.PowerAndFanControlEnabled && hw.ServiceRunning)
             {
                 int fastW = _settings.FlatPowerLock ? profile.TdpWatts : Math.Min(140, profile.TdpWatts + 2);
                 _systemControl.HardwareClient.SetTdp(profile.TdpWatts, profile.TdpWatts, fastW);
@@ -4973,6 +5002,14 @@ public sealed class WebUiBridge : IDisposable
     {
         BroadcastEvent("stateChanged", BuildSnapshot());
     }
+
+    /// <summary>TDP / 风扇 / 稳帧省电相关 RPC 在 AllyDeck 中的统一回复：不写任何设置，也不报错。</summary>
+    private static object PowerManagedExternallyResult() => new
+    {
+        ok = false,
+        managedExternally = true,
+        message = AllyDeckFeatureScope.PowerManagedExternallyMessage
+    };
 
     private void ReplyToSender(IUiChannel sender, string id, bool ok, object? result, string? error)
     {

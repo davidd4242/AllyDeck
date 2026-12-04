@@ -135,7 +135,7 @@ public static class RtssOsdFormatter
             string body = string.Concat(
                 " <C2><FR> <C7>FPS",
                 " <C8>| ",
-                $"<C7>APU <C3>{m.ApuPowerWatts}<C7>/{m.TargetTdpWatts}W",
+                $"<C7>APU <C3>{m.ApuPowerWatts}<C7>{TargetSuffix(m.TargetTdpWatts)}",
                 " <C8>| ",
                 $"<C4>GPU <C3>{m.GpuUsagePercent}% {m.GpuTempC}<C7>C <C3>{vramUsedGb.ToString("F1", ic)}<C7>G",
                 " <C8>| ",
@@ -157,7 +157,7 @@ public static class RtssOsdFormatter
         string fanLine = m.FanRpm > 0 ? $"  <C7>FAN <C3>{m.FanRpm}" : string.Empty;
 
         var lines = new StringBuilder(380);
-        lines.Append($" <C2><FR> <C7>FPS (<FT>ms)   <C7>APU <C3>{m.ApuPowerWatts}<C7>/{m.TargetTdpWatts}W   <C6>{powerTag}\n");
+        lines.Append($" <C2><FR> <C7>FPS (<FT>ms)   <C7>APU <C3>{m.ApuPowerWatts}<C7>{TargetSuffix(m.TargetTdpWatts)}   <C6>{powerTag}\n");
         lines.Append($" <C4>GPU <C3>{m.GpuUsagePercent,3}%  {m.GfxClockMhz,4}<C7>MHz  <C3>{m.GpuTempC,2}<C7>C   {vramStr}\n");
         lines.Append($" <C5>CPU <C3>{m.CpuUsagePercent,3}%  {m.CpuClockMhz,4}<C7>MHz  <C3>{m.CpuTempC,2}<C7>C   <C7>RAM <C3>{m.UsedRamGb.ToString("F1", ic)}G{fanLine}");
 
@@ -305,4 +305,8 @@ public static class RtssOsdFormatter
 
         return $"BAT {m.BatteryPercent}% -{sysW}W";
     }
+
+    /// <summary>“/xW” 目标功耗后缀；目标未知（≤0，例如功耗交给 Armoury Crate 且读不到 SPL）时只显示 “W”。</summary>
+    internal static string TargetSuffix(int targetTdpWatts) =>
+        targetTdpWatts > 0 ? $"/{targetTdpWatts}W" : "W";
 }

@@ -1232,7 +1232,9 @@
     setEl("kpiFps", fpsText);
     setEl("kpiFpsSub", frameTimeText);
     setEl("kpiApuW", sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)} W` : "-- W");
-    setEl("kpiApuSub", `设定 ${state.snapshot?.settings?.currentTdpWatts || 40}W · ${sys.adlAvailable ? "ADL2 采样" : "待命"}`);
+    setEl("kpiApuSub", isPowerControlEnabled()
+      ? `设定 ${state.snapshot?.settings?.currentTdpWatts || 40}W · ${sys.adlAvailable ? "ADL2 采样" : "待命"}`
+      : (hw.hwStapmLimitWatts != null ? `PM ${hw.hwStapmLimitWatts.toFixed(0)}W` : (sys.adlAvailable ? "ADL2 采样" : "待命")));
     setEl("kpiGpuLoad", `${sys.gpuUsagePercent || 0}%`);
     setEl("kpiGpuSub", `${sys.gfxClockMhz || 0} MHz · 显存频率 ${sys.memClockMhz || 0} MHz`);
     setEl("kpiVram", `${vramUsedGb} / ${vramTotalGb} GB`);
@@ -1252,7 +1254,11 @@
     setEl("bentoLiveFan", hw.ecReady && hw.fanRpm > 0 ? `${hw.fanRpm} RPM` : (biosAutoFan ? "BIOS 自动温控" : (hw.serviceRunning ? "自动温控" : "待授权")));
 
     // QAM live tiles & monitor grid
-    setEl("qamStripApu", sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W / ${state.snapshot?.settings?.currentTdpWatts || 40}W` : "--W");
+    setEl("qamStripApu", sys.apuPowerWatts != null
+      ? (isPowerControlEnabled()
+        ? `${sys.apuPowerWatts.toFixed(1)}W / ${state.snapshot?.settings?.currentTdpWatts || 40}W`
+        : `${sys.apuPowerWatts.toFixed(1)}W${hw.hwStapmLimitWatts != null ? ` / ${hw.hwStapmLimitWatts.toFixed(0)}W` : ""}`)
+      : "--W");
     setEl("qamStripBat", formatPowerBadge(sys));
     setEl("qamStripTherm", `C${sys.cpuTempC || "--"}° G${sys.gpuTempC || "--"}° · ${hw.fanRpm || 0}R`);
     if (state.activeSliderDrag !== "bright" && typeof sys.brightnessPercent === "number" && sys.brightnessSupported) {
@@ -1296,7 +1302,11 @@
     const qamRibbonLeft = document.getElementById("qamRibbonLeft");
     if (qamRibbonLeft) {
       const fpsBadge = sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : "";
-      qamRibbonLeft.textContent = `${fpsBadge}APU ${apuText} / ${curTdp}W`;
+      const hwSpl = state.snapshot?.systemControl?.hardwareService?.hwStapmLimitWatts;
+      const targetText = isPowerControlEnabled()
+        ? ` / ${curTdp}W`
+        : (hwSpl != null ? ` / ${Math.round(hwSpl)}W` : "");
+      qamRibbonLeft.textContent = `${fpsBadge}APU ${apuText}${targetText}`;
     }
     const qamRibbonRight = document.getElementById("qamRibbonRight");
     if (qamRibbonRight) {
@@ -1902,6 +1912,15 @@
     `;
   }
 
+  // AllyDeck：TDP / 风扇交给 Armoury Crate，后端快照里 powerControlEnabled=false。
+  function isPowerControlEnabled() {
+    return state.snapshot?.powerControlEnabled !== false;
+  }
+
+  function renderPowerManagedNote(extraClass = "") {
+    return `<div class="power-managed-note ${extraClass}">功耗与风扇请在 Armoury Crate 中设置</div>`;
+  }
+
   function renderSwitch(id, checked) {
     return `
       <button id="${id}" class="cw-switch ${checked ? "on" : ""}" role="switch" aria-checked="${checked}" data-focusable="true">
@@ -1942,6 +1961,8 @@
     const frozen = snap.frozenGames || [];
     const active = getRunningGame();
     const layoutMode = settings.uiLayout === "cockpit" ? "cockpit" : "bento";
+    const powerCtl = isPowerControlEnabled();
+    const hwSplWatts = hw.hwStapmLimitWatts != null ? Math.round(hw.hwStapmLimitWatts) : 0;
 
     const curTdp = settings.currentTdpWatts || 40;
     const customPresets = (settings.customTdpPresets && settings.customTdpPresets.length)
@@ -1982,16 +2003,16 @@
     const hwDriverMissing = hw.serviceRunning && !hw.smuReady;
     const showSvcAlert = !hw.serviceRunning || hwDriverMissing || daemonVer < 5;
     const svcAlertText = !hw.serviceRunning
-      ? "当前普通用户态运行（开启硬件服务可免 UAC 直控 8–120W 功耗与双风扇）"
+      ? (powerCtl ? "当前普通用户态运行（开启硬件服务可免 UAC 直控 8–120W 功耗与双风扇）" : "当前普通用户态运行（开启硬件服务可读取 APU 功耗与风扇转速）")
       : hwDriverMissing
         ? (hw.lastError || "PawnIO 内核驱动未就绪，请先安装或启动官方 PawnIO 驱动后重试")
-        : "检测到新版 PawnIO 硬件协议 v5（支持休眠唤醒自动锁功耗），点击右侧可热升级";
+        : (powerCtl ? "检测到新版 PawnIO 硬件协议 v5（支持休眠唤醒自动锁功耗），点击右侧可热升级" : "检测到新版 PawnIO 硬件协议 v5，点击右侧可热升级");
     const svcAlertHtml = !showSvcAlert ? "" : `
       <div class="bento-svc-strip">
         <span>${esc(svcAlertText)}</span>
         <div style="display:flex;gap:6px;flex-shrink:0;">
           ${hwDriverMissing ? `<button id="btnOpenPawnIo" class="btn btn-sm" data-focusable="true">下载 PawnIO</button>` : ""}
-          <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" data-focusable="true">${!hw.serviceRunning ? "一键启用直控" : (hwDriverMissing ? "重试启动驱动" : "热升级 v5")}</button>
+          <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" data-focusable="true">${!hw.serviceRunning ? (powerCtl ? "一键启用直控" : "启用硬件读数") : (hwDriverMissing ? "重试启动驱动" : "热升级 v5")}</button>
         </div>
       </div>
     `;
@@ -2022,7 +2043,7 @@
       const curveEvalPct = evaluateFanCurvePct(curTempEval, activeCurve.points);
       const vramUsedGb = ((sys.vramUsedMb || 0) / 1024).toFixed(1);
       const vramTotalGb = sys.vramTotalMb > 0 ? (sys.vramTotalMb / 1024).toFixed(0) : "16";
-      const apuBarPct = Math.max(5, Math.min(100, ((sys.apuPowerWatts || 0) / Math.max(15, curTdp)) * 100));
+      const apuBarPct = Math.max(5, Math.min(100, ((sys.apuPowerWatts || 0) / Math.max(15, powerCtl ? curTdp : (hwSplWatts || 30))) * 100));
       const sysBarPct = Math.max(6, Math.min(100, ((pfUi.sysDrawNow || 0) / 110) * 100));
       const gpuBarPct = Math.max(5, Math.min(100, sys.gpuUsagePercent || 0));
       const tempBarPct = Math.max(8, Math.min(100, ((maxTemp || 35) / 95) * 100));
@@ -2045,7 +2066,7 @@
             <div class="ck-cell">
               <div class="ck-cell-top">
                 <span class="ck-label">APU 封装功耗</span>
-                <span class="ck-mini-sub">上限 ${curTdp}W</span>
+                <span class="ck-mini-sub">${powerCtl ? `上限 ${curTdp}W` : (hwSplWatts > 0 ? `SPL ${hwSplWatts}W` : "Armoury Crate")}</span>
               </div>
               <strong id="pfApuVal" class="ck-val">${esc(pfUi.apuPowerText || "-- W")}</strong>
               <div class="ck-meter"><div id="ckApuBar" class="ck-meter-fill teal" style="width:${apuBarPct.toFixed(0)}%;"></div></div>
@@ -2095,9 +2116,10 @@
             <section class="hh-card ck-panel">
               <div class="hh-card-head" style="margin-bottom:0;">
                 <span class="hh-card-title">功耗与睿频</span>
-                <span id="consoleTdpBadge" class="hh-card-badge live">${hw.hwStapmLimitWatts != null ? `PM实读 ${hw.hwStapmLimitWatts.toFixed(0)}W` : `目标 ${curTdp}W`}</span>
+                <span id="consoleTdpBadge" class="hh-card-badge live">${hw.hwStapmLimitWatts != null ? `PM实读 ${hw.hwStapmLimitWatts.toFixed(0)}W` : (powerCtl ? `目标 ${curTdp}W` : "Armoury Crate")}</span>
               </div>
 
+${powerCtl ? `
               <div class="tdp-chip-grid compact">
                 ${customPresets.map((w) => `
                   <button class="tdp-chip-btn ${curTdp === w ? "active" : ""}" data-tdp-watt="${w}" data-focusable="true">${w}W</button>
@@ -2114,6 +2136,7 @@
                 <input id="tdpNumberInput" class="num-mini-input ck-num-h" type="number" min="8" max="120" value="${curTdp}" aria-label="目标瓦数" />
                 <button id="btnTdpInc" class="step-btn ck-step-h" data-focusable="true">+1W</button>
               </div>
+` : renderPowerManagedNote("ck-note")}
 
               <div class="ck-group-box">
                 <div class="ck-group-row">
@@ -2124,6 +2147,7 @@
                     { value: "aggressive", label: "满血" }
                   ], boostMode, "compact")}
                 </div>
+${powerCtl ? `
                 <div class="ck-group-row">
                   <div>
                     <span class="ck-seg-label">插拔电自动切功耗</span>
@@ -2138,12 +2162,13 @@
                   </div>
                   ${renderSwitch("swFlatLock", flatLock)}
                 </div>
+` : ""}
               </div>
 
               <div class="ck-chart-widget">
                 <div class="ck-widget-head">
                   <span>60s APU 功耗与核心温度趋势</span>
-                  <span id="pmReadbackLine" class="ck-muted">${hw.hwStapmLimitWatts != null ? `SPL ${hw.hwStapmLimitWatts.toFixed(0)}W · fPPT ${(hw.hwFastLimitWatts ?? curTdp).toFixed(0)}W` : `目标 ${curTdp}W`}</span>
+                  <span id="pmReadbackLine" class="ck-muted">${hw.hwStapmLimitWatts != null ? `SPL ${hw.hwStapmLimitWatts.toFixed(0)}W · fPPT ${(hw.hwFastLimitWatts ?? curTdp).toFixed(0)}W` : (powerCtl ? `目标 ${curTdp}W` : "SPL --")}</span>
                 </div>
                 <div id="ckChartPowerTemp" class="ck-spark-wrap">
                   ${buildSvgChart(sys.apuWattsHistory || [], sys.tempHistory || [], 100, 95, "#2dd4bf", "#fbbf24", "APU W", "Temp °C")}
@@ -2154,7 +2179,7 @@
             <!-- Col 2: Display, Audio, OSD & Live Dual-Fan Curve Preview -->
             <section class="hh-card ck-panel">
               <div class="hh-card-head" style="margin-bottom:0;">
-                <span class="hh-card-title">显示、音量与风扇</span>
+                <span class="hh-card-title">${powerCtl ? "显示、音量与风扇" : "显示与音量"}</span>
                 <span id="dispRefreshSub" class="ck-muted">${esc(formatRefreshTag(sys))}</span>
               </div>
 
@@ -2222,6 +2247,7 @@
                 })}
               </div>
 
+${powerCtl ? `
               <div class="ck-fan-widget">
                 <div class="ck-widget-head">
                   <div style="display:flex;align-items:center;gap:6px;">
@@ -2272,6 +2298,7 @@
                   </div>
                 `)}
               </div>
+` : ""}
             </section>
 
             <!-- Col 3: Running Game Status & 2x4 Quick Actions -->
@@ -2297,11 +2324,13 @@
                     </div>
                   </div>
                   <div class="ck-game-hero-ctrl">
+                    ${powerCtl ? `
                     <div class="bento-inline-stepper">
                       <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                       <span>${gamePerf.tdpWatts || curTdp}W</span>
                       <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                     </div>
+                    ` : ""}
                     ${renderSegmented("data-game-perf-hz", [
                       { value: "0", label: "跟随全局" },
                       { value: "60", label: "60Hz" },
@@ -2366,11 +2395,11 @@
             <section class="hh-card bento-power-card">
               <div class="bento-power-top">
                 <div class="bento-tdp-hero">
-                  <span class="bento-eyebrow">TDP 目标封装功耗</span>
+                  <span class="bento-eyebrow">${powerCtl ? "TDP 目标封装功耗" : "当前功耗上限"}</span>
                   <div class="bento-tdp-hero-line">
-                    <strong id="bentoTdpHeroVal" class="bento-big-watts">${curTdp}</strong>
+                    <strong id="bentoTdpHeroVal" class="bento-big-watts">${powerCtl ? curTdp : (hwSplWatts > 0 ? hwSplWatts : "--")}</strong>
                     <span class="bento-big-unit">W</span>
-                    <span id="consoleTdpBadge" class="hh-card-badge live">${esc(resolveTdpSceneLabel(curTdp))}</span>
+                    <span id="consoleTdpBadge" class="hh-card-badge live">${powerCtl ? esc(resolveTdpSceneLabel(curTdp)) : "Armoury Crate"}</span>
                   </div>
                 </div>
 
@@ -2392,6 +2421,7 @@
                 </div>
               </div>
 
+${powerCtl ? `
               <div class="bento-watt-row">
                 ${customPresets.map((w) => `
                   <button class="bento-watt-chip tdp-chip-btn ${curTdp === w ? "active" : ""}" data-tdp-watt="${w}" data-focusable="true">${w}W</button>
@@ -2419,6 +2449,7 @@
                   ${renderSwitch("swFlatLock", flatLock)}
                 </div>
               </div>
+` : renderPowerManagedNote("bento-note")}
 
               <div class="bento-telemetry-strip">
                 <div class="bento-tele-cell">
@@ -2455,7 +2486,7 @@
                       ? `已启用超分：${formatConfigSummary(active.injection.appliedConfig || state.config, true)}`
                       : `${active.platform} · ${active.engine || "原生渲染"}`}</span>
                     <span class="bento-game-desc">${gamePerf.enabled
-                      ? `专属硬件档已开启（${gamePerf.tdpWatts}W${gamePerf.refreshRateHz === -1 ? " · 动态刷新率" : (gamePerf.refreshRateHz > 0 ? ` · ${gamePerf.refreshRateHz}Hz` : "")}），退出自动恢复全局`
+                      ? `专属硬件档已开启（${powerCtl ? `${gamePerf.tdpWatts}W` : ""}${gamePerf.refreshRateHz === -1 ? " · 动态刷新率" : (gamePerf.refreshRateHz > 0 ? ` · ${gamePerf.refreshRateHz}Hz` : "")}），退出自动恢复全局`
                       : "开启右侧开关或调整瓦数，即可自动保存当前游戏专属性能档"}</span>
                   </div>
                   <div class="bento-game-top-actions">
@@ -2467,11 +2498,13 @@
                 <div class="bento-game-card-controls">
                   <div class="bento-game-ctrl-left">
                     <span class="bento-ctrl-tag">专属档位</span>
+                    ${powerCtl ? `
                     <div class="bento-inline-stepper">
                       <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                       <span>${gamePerf.tdpWatts || curTdp}W</span>
                       <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                     </div>
+                    ` : ""}
                     ${renderSegmented("data-game-perf-hz", [
                       { value: "0", label: "跟随全局" },
                       { value: "60", label: "60Hz" },
@@ -2603,6 +2636,7 @@
                 ], boostMode, "compact")}
               </div>
 
+${powerCtl ? `
               <div class="bento-ctrl-row ${biosAutoFan || fanMode === "manual" ? "has-subnote" : ""}">
                 <div class="bento-ctrl-meta">
                   <span class="bento-ctrl-title">风扇控制</span>
@@ -2632,6 +2666,7 @@
                   </div>
                 ` : "")}
               </div>
+` : ""}
             </section>
 
             <section class="hh-card bento-toolbox-card">
@@ -2696,6 +2731,7 @@
     const biosFanNoteText = dmiBoard
       ? `当前主板（${dmiBoard}）已安全保持 BIOS 自动温控，可复制诊断提交适配`
       : "当前主板已安全保持 BIOS 自动温控，可复制诊断提交适配";
+    const powerCtl = isPowerControlEnabled();
     const curTdp = settings.currentTdpWatts || 40;
     const fanMode = normalizeFanModeUi(settings.fanMode);
     const manualFanPct = settings.manualFanPercent || 55;
@@ -2731,6 +2767,7 @@
       <div class="page-scroll">
         <!-- Top Row: Fan 5-Point Curve Studio + CPU Sub-Base & 3-Stage Power Precision -->
         <div class="mon-top-grid">
+${powerCtl ? `
           <div class="hh-card">
             <div class="hh-card-head">
               <span class="hh-card-title">风扇温控曲线</span>
@@ -2811,9 +2848,10 @@
             `}
           </div>
 
-          <div class="hh-card mon-cpu-card">
+` : ""}
+          <div class="hh-card mon-cpu-card" ${powerCtl ? "" : `style="grid-column:1 / -1;"`}>
             <div class="hh-card-head">
-              <span class="hh-card-title">CPU 睿频与功耗上限</span>
+              <span class="hh-card-title">${powerCtl ? "CPU 睿频与功耗上限" : "CPU 睿频与功耗读数"}</span>
               <span class="hh-card-badge">${esc(sys.cpuTopologyBadge || "单CCD 8核 · 32MB L3")}</span>
             </div>
 
@@ -2830,6 +2868,7 @@
                 ], sys.cpuBoostMode || "off", "compact")}
               </div>
 
+${powerCtl ? `
               <div class="cw-row" style="min-height:46px;padding:9px 12px;">
                 <div class="cw-row-copy">
                   <span class="cw-row-title">独立三段功耗调节 (SPL / sPPT / fPPT)</span>
@@ -2862,20 +2901,21 @@
                   </div>
                 </div>
               ` : ""}
+` : `<div class="cw-row" style="min-height:40px;padding:9px 12px;">${renderPowerManagedNote("cw-note")}</div>`}
             </div>
 
             <div class="mon-smu-readback">
               <div class="mon-smu-pill">
                 <span>PM 实读 SPL</span>
-                <strong>${hw.hwStapmLimitWatts != null ? `${hw.hwStapmLimitWatts.toFixed(0)}W` : `${curTdp}W`}</strong>
+                <strong>${hw.hwStapmLimitWatts != null ? `${hw.hwStapmLimitWatts.toFixed(0)}W` : (powerCtl ? `${curTdp}W` : "--")}</strong>
               </div>
               <div class="mon-smu-pill">
                 <span>慢速 sPPT</span>
-                <strong>${hw.hwSlowLimitWatts != null ? `${hw.hwSlowLimitWatts.toFixed(0)}W` : `${slowPpt}W`}</strong>
+                <strong>${hw.hwSlowLimitWatts != null ? `${hw.hwSlowLimitWatts.toFixed(0)}W` : (powerCtl ? `${slowPpt}W` : "--")}</strong>
               </div>
               <div class="mon-smu-pill">
                 <span>瞬时 fPPT</span>
-                <strong>${hw.hwFastLimitWatts != null ? `${hw.hwFastLimitWatts.toFixed(0)}W` : `${fastPpt}W`}</strong>
+                <strong>${hw.hwFastLimitWatts != null ? `${hw.hwFastLimitWatts.toFixed(0)}W` : (powerCtl ? `${fastPpt}W` : "--")}</strong>
               </div>
               <div class="mon-smu-pill">
                 <span>硬件通道</span>
@@ -2895,7 +2935,7 @@
           <div class="mon-kpi-card">
             <span class="pf-label">APU 封装功耗</span>
             <span id="kpiApuW" class="mon-kpi-val">${sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)} W` : "-- W"}</span>
-            <span id="kpiApuSub" class="mon-kpi-sub">设定 ${curTdp}W · ${hw.hwStapmLimitWatts != null ? `PM ${hw.hwStapmLimitWatts.toFixed(0)}W` : "ADL2"}</span>
+            <span id="kpiApuSub" class="mon-kpi-sub">${powerCtl ? `设定 ${curTdp}W · ` : ""}${hw.hwStapmLimitWatts != null ? `PM ${hw.hwStapmLimitWatts.toFixed(0)}W` : "ADL2"}</span>
           </div>
           <div class="mon-kpi-card">
             <span class="pf-label">${esc(shortGpu)} 负载与频率</span>
@@ -3820,6 +3860,7 @@
             <span class="hh-card-title">电源与系统偏好</span>
           </div>
           <div class="cw-group">
+${isPowerControlEnabled() ? `
             <div class="cw-row" style="min-height:46px;padding:9px 12px;">
               <div class="cw-row-copy">
                 <span class="cw-row-title">插拔电自动切换 TDP</span>
@@ -3845,6 +3886,8 @@
                   : (customPresets.length > 1 ? `<button id="btnDelTdpPreset" class="pill-btn small" data-focusable="true">− 移除 ${curTdp}W</button>` : `<span class="hh-card-badge">已收藏</span>`)}
               </div>
             </div>
+
+` : `<div class="cw-row" style="min-height:40px;padding:8px 12px;">${renderPowerManagedNote("cw-note")}</div>`}
 
             <div class="cw-row" style="min-height:42px;padding:8px 12px;">
               <div class="cw-row-copy">
@@ -4377,6 +4420,7 @@
   function renderTuneView() {
     const snap = state.snapshot;
     const settings = snap?.settings || {};
+    const powerCtl = isPowerControlEnabled();
     const games = snap?.games || [];
     const active = getActiveGame();
     const presets = snap?.presets || [];
@@ -4444,23 +4488,25 @@
           ${active && gamePerf ? `
             <div class="hh-card" style="padding:9px 11px;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                <span class="hh-card-title">游戏专属功耗、刷新率与陀螺仪</span>
+                <span class="hh-card-title">${powerCtl ? "游戏专属功耗、刷新率与陀螺仪" : "游戏专属刷新率与陀螺仪"}</span>
                 <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                  <button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
-                  <button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="act" data-focusable="true">25W 动作</button>
+                  ${powerCtl ? `<button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
+                  <button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="act" data-focusable="true">25W 动作</button>` : ""}
                   ${renderSwitch("swGamePerfEnabled", !!gamePerf.enabled)}
                 </div>
               </div>
 
               <div class="game-perf-tune-stack">
                 <div class="game-perf-cell">
-                  <span>功耗与刷新率</span>
+                  <span>${powerCtl ? "功耗与刷新率" : "刷新率"}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                    ${powerCtl ? `
                     <div class="bento-inline-stepper">
                       <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                       <span>${gamePerf.tdpWatts || curTdp}W</span>
                       <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                     </div>
+                    ` : ""}
                     ${renderSegmented("data-game-perf-hz", [
                       { value: "0", label: "跟随全局" },
                       { value: "60", label: "60Hz" },
@@ -4936,7 +4982,11 @@
     const volSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`;
 
     if (state.qamTab === "handheld") {
+      const powerCtl = isPowerControlEnabled();
       const curTdp = settings.currentTdpWatts || 40;
+      const qamTargetText = powerCtl
+        ? ` / ${curTdp}W`
+        : (hw.hwStapmLimitWatts != null ? ` / ${Math.round(hw.hwStapmLimitWatts)}W` : "");
       const customPresets = (settings.customTdpPresets && settings.customTdpPresets.length)
         ? settings.customTdpPresets
         : [10, 15, 20, 25, 30, 45, 60];
@@ -4966,12 +5016,12 @@
       return `
         <div class="qam-body qam-zero-scroll">
           <div class="qam-live-ribbon">
-            <span id="qamRibbonLeft" style="color:var(--text-primary);">${sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : ""}APU ${apuStr} / ${curTdp}W</span>
+            <span id="qamRibbonLeft" style="color:var(--text-primary);">${sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : ""}APU ${apuStr}${qamTargetText}</span>
             <span id="qamRibbonRight" style="color:var(--text-secondary);">C${sys.cpuTempC || "--"}°/G${sys.gpuTempC || "--"}° · ${rpm}R</span>
           </div>
 
           ${!hw.serviceRunning ? `
-            <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" style="width:100%;" data-focusable="true">一键启用 TDP / 风扇直控</button>
+            <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" style="width:100%;" data-focusable="true">${powerCtl ? "一键启用 TDP / 风扇直控" : "启用硬件读数"}</button>
           ` : !hw.smuReady ? `
             <div style="display:flex;gap:6px;width:100%;">
               <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" style="flex:1;" data-focusable="true">重试启动 PawnIO 驱动</button>
@@ -4979,6 +5029,7 @@
             </div>
           ` : ""}
 
+${powerCtl ? `
           <!-- 1. TDP Power Slider -->
           <div class="qam-section compact-pad">
             <div class="qam-section-title">
@@ -4996,6 +5047,7 @@
               <button id="btnTdpInc" class="step-btn qam-step" data-focusable="true">+1W</button>
             </div>
           </div>
+` : ""}
 
           <!-- 2. Active Running Game Instant Binding -->
           ${runningNow && gamePerf ? `
@@ -5005,11 +5057,13 @@
                 ${renderSwitch("swGamePerfEnabled", !!gamePerf.enabled)}
               </div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;">
+                ${powerCtl ? `
                 <div class="bento-inline-stepper">
                   <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                   <span>${gamePerf.tdpWatts || curTdp}W</span>
                   <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                 </div>
+                ` : ""}
                 ${renderSegmented("data-game-perf-hz", [
                   { value: "0", label: "跟随全局" },
                   { value: "60", label: "60Hz" },
@@ -5074,6 +5128,7 @@
               ], boostMode, "compact")}
             </div>
 
+${powerCtl ? `
             <div class="qam-labeled-row">
               <div style="display:flex;align-items:center;gap:6px;">
                 <span class="qam-row-label">风扇控制</span>
@@ -5102,6 +5157,7 @@
                 <button id="btnFanPctInc" class="step-btn qam-step" data-focusable="true">+5%</button>
               </div>
             ` : ""}
+` : `<div class="qam-labeled-row">${renderPowerManagedNote("qam-note")}</div>`}
           </div>
 
           <!-- 5. Handheld Quick Actions (Game Fridge + Task Manager + Custom Apps) -->
@@ -5168,14 +5224,14 @@
           </div>
 
           <div class="qam-section">
-            <div class="qam-section-title"><span>CPU 睿频与定速风扇</span></div>
+            <div class="qam-section-title"><span>${isPowerControlEnabled() ? "CPU 睿频与定速风扇" : "CPU 睿频"}</span></div>
             <div style="display:flex;flex-direction:column;gap:7px;">
               ${renderSegmented("data-cpu-boost", [
                 { value: "off", label: "关闭睿频" },
                 { value: "efficient", label: "智能平衡" },
                 { value: "aggressive", label: "积极满血" }
               ], sys.cpuBoostMode || "off", "compact full")}
-              ${fanMode === "manual" ? `
+              ${isPowerControlEnabled() && fanMode === "manual" ? `
                 <div style="display:flex;align-items:center;gap:6px;">
                   <button id="btnFanPctDec" class="step-btn qam-step" data-focusable="true">−5%</button>
                   <input id="fanManualRange" class="hh-range" type="range" min="20" max="100" step="1" value="${manualFanPct}" style="flex:1;" />
@@ -5351,10 +5407,11 @@
               <span class="cw-row-title">机身键盘键呼出屏幕键盘</span>
               ${renderSwitch("swInterceptOsk", interceptOsk)}
             </div>
+            ${isPowerControlEnabled() ? `
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">插拔电自动切功耗 (${settings.batteryTdpWatts || 25}W / ${settings.acTdpWatts || 55}W)</span>
               ${renderSwitch("swPowerLinkage", !!settings.powerLinkageEnabled)}
-            </div>
+            </div>` : ""}
             ${!snap.isElevated ? `
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">管理员权限运行</span>
@@ -5446,8 +5503,8 @@
           </div>
           <span style="font-size:11px;color:var(--text-secondary);">${esc(statusText)}</span>
           <div style="display:flex;gap:6px;margin-top:4px;">
-            <button class="pill-btn small" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
-            <button class="pill-btn small" data-quick-game-scene="act" data-focusable="true">25W 动作</button>
+            ${isPowerControlEnabled() ? `<button class="pill-btn small" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
+            <button class="pill-btn small" data-quick-game-scene="act" data-focusable="true">25W 动作</button>` : ""}
             <button id="btnQamOpenGamePicker" class="btn btn-sm" style="flex:1;justify-content:space-between;" data-focusable="true">
               <span>切换 (${games.length})</span>
               <span>▸</span>
@@ -5559,7 +5616,7 @@
         <span class="legend-item"><span class="keycap-pill" style="height:18px;font-size:10px;">LB/RB</span>切换分页</span>
       </div>
       <div class="legend-group" style="color:var(--text-muted);font-size:11px;">
-        <span>TDP 设定: ${settings.currentTdpWatts || 45}W · 风扇: ${esc(formatFanModeLabel(settings.fanMode))}</span>
+        ${isPowerControlEnabled() ? `<span>TDP 设定: ${settings.currentTdpWatts || 45}W · 风扇: ${esc(formatFanModeLabel(settings.fanMode))}</span>` : ""}
         <span>${inspectTarget ? (runningNow ? `正在运行: ${esc(runningNow.title)}` : `超分目标: ${esc(inspectTarget.title)}`) : "状态: 桌面待命"}</span>
       </div>
     `;
@@ -6911,6 +6968,7 @@
   }
 
   function updateTdpUiImmediate(watts) {
+    if (!isPowerControlEnabled()) return;
     const w = Math.max(8, Math.min(120, Math.round(Number(watts) || 40)));
     if (state.snapshot?.settings) {
       state.snapshot.settings.currentTdpWatts = w;

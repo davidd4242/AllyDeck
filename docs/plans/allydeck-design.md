@@ -8,6 +8,36 @@
 
 ---
 
+## 0. 功能范围（2026-12-04 定）
+
+Ally X 自带的 **Armoury Crate** 已经管功耗和风扇，而且它会在切换模式、插拔电、休眠唤醒时重新写入自己的值。两个程序同时写同一组 SMU / EC 寄存器会互相覆盖，用户看到的现象是“设置一会儿就被改回去”。所以 AllyDeck 只**读**这部分硬件，**写**交给 Armoury Crate。
+
+**去掉的（不再写入硬件，界面入口一并移除）：**
+
+| 功能 | 原 HaloDeck 行为 | AllyDeck 处理 |
+|---|---|---|
+| TDP 调节 | 滑条、1W 步进、瓦数档位收藏、独立三段（SPL / sPPT / fPPT） | 主控台、小组件（QAM 布局）、硬件页、设置页里的控件全部移除，原位置换成一行“功耗与风扇请在 Armoury Crate 中设置” |
+| 插拔电自动切换 TDP | 插电 / 离电自动套用两档瓦数 | 开关移除，后台联动逻辑停用 |
+| 单游戏专属 TDP | 游戏启动时套用、退出时恢复全局瓦数 | 瓦数步进移除；专属档里的**刷新率**和**陀螺仪**照常生效 |
+| 稳态功耗锁 / 自动锁回 | SPL = sPPT = fPPT；休眠唤醒或 SMU 漂移后自动重新写入（TdpResumeReconciler） | 停用，硬件服务的看门狗不再重写 SPL |
+| 风扇与 EC 控制 | 自动静音、手动定速、5 点温控曲线、心跳续写 | 控件移除，硬件服务的 `set_fan` 拒绝写入，退出时也不再“恢复风扇” |
+| 稳帧省电（Steady Eco） | CPU EPP / 核心净空 / 外设省电，游戏中自动套用 | 停用（同属功耗调节，会和 Armoury Crate 的模式叠加，效果不可预期） |
+
+**保留的：**
+
+- **读数**：APU 功耗、SMU 实读 SPL / sPPT / fPPT、CPU / GPU 温度、风扇转速、整机功耗与电池估算，照常提供给性能浮窗（原生 / RTSS）、顶部状态条、总控页和硬件页。浮窗里的“APU 实际/目标”改为显示 SMU 实读的 SPL（即 Armoury Crate 当前设定），读不到时只显示实际功耗。
+- **HaloDeckHardwareSvc + PawnIO**：保留，用来读 SMU PM 表和 EC 风扇转速；没有硬件服务时只剩 ADL2 的 APU 功耗。服务里的写入操作（`set_tdp` / `set_fan`）直接返回“请在 Armoury Crate 中设置”。
+- **CPU 睿频模式、CPU 最高频率**：这两项改的是 Windows 电源计划（处理器性能提升模式 / 最大频率），不碰 SMU / EC，也不在 Armoury Crate 的管辖范围，保留。
+- 刷新率、分辨率、亮度、音量、悬浮窗、RTSS 锁帧、超分注入、手柄映射、陀螺仪、插件等其余功能不变。
+
+**实现方式**：唯一开关是 `HaloDeck.Core.Services.AllyDeckFeatureScope`（`PowerAndFanControlEnabled = false`、`SteadyEcoEnabled = false`）。硬件服务客户端、硬件服务进程（`--hw-service`）、WebUiBridge 的 RPC 和后台自动套用逻辑都检查它；前端按快照里的 `powerControlEnabled` 决定是否渲染相关控件。以后如果要恢复，只改这一处即可，代码没有删除。
+
+**旧设置的兼容**：`settings.json` 里旧的 TDP / 风扇 / 稳帧省电字段照常读入并原样写回（不删除、不报错），但不会触发任何写入。
+
+**开机自启**：全新安装（没有 `settings.json`）时默认开启，首次运行就注册到 `HKCU\...\Run`（打包运行时走 `AllyDeck.exe` appExecutionAlias，包更新后路径不变）；已经保存过设置的，尊重原来的值。“管理员权限运行”默认仍为关闭，理由见第 2 阶段后续报告：去掉 TDP 写入后，读数靠 SYSTEM 级硬件服务，主进程不需要提权；以后移动其他提权程序的窗口（多屏）确实需要管理员权限，到第 4 阶段再按需求决定是否开启（开启后自启改走计划任务，而且提权进程能否连上小组件的 AppService 还要实机验证）。
+
+---
+
 ## 1. 总体架构
 
 ```

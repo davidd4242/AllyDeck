@@ -573,7 +573,7 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
                         });
                     }
 
-                    if (_tdpLockActive)
+                    if (_tdpLockActive && HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
                     {
                         TryEnsurePawnIoReadyLocked();
                         if (_smuReady && _smuHandle != 0)
@@ -658,6 +658,15 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
 
             case "set_tdp":
             {
+                if (!HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
+                {
+                    // 服务端同样拒绝写 SMU：即使旧版客户端发来 set_tdp 也不会和 Armoury Crate 抢设置
+                    var fpsBlocked = _fpsTracker?.GetCurrentFps(_lastTargetPid) ?? (0, 0.0, 0);
+                    lock (_hwLock)
+                    {
+                        return new { ok = false, error = HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, status = BuildStatusSnapshotLocked(fpsBlocked.Fps, fpsBlocked.FrameTimeMs, fpsBlocked.SourcePid) };
+                    }
+                }
                 int watts = Math.Clamp(root.GetProperty("watts").GetInt32(), MinTdpWatts, MaxTdpWatts);
                 int slowWatts = root.TryGetProperty("slowWatts", out var sp) && sp.ValueKind == JsonValueKind.Number
                     ? Math.Clamp(sp.GetInt32(), MinTdpWatts, MaxSlowWatts)
@@ -684,6 +693,14 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
 
             case "set_fan":
             {
+                if (!HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
+                {
+                    var fpsBlocked = _fpsTracker?.GetCurrentFps(_lastTargetPid) ?? (0, 0.0, 0);
+                    lock (_hwLock)
+                    {
+                        return new { ok = false, error = HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, status = BuildStatusSnapshotLocked(fpsBlocked.Fps, fpsBlocked.FrameTimeMs, fpsBlocked.SourcePid) };
+                    }
+                }
                 string mode = (root.TryGetProperty("mode", out var mp) ? mp.GetString() : "auto") ?? "auto";
                 int pct = Math.Clamp(root.TryGetProperty("percent", out var pp) ? pp.GetInt32() : 55, 20, 100);
                 int tempC = root.TryGetProperty("tempC", out var tp) ? Math.Clamp(tp.GetInt32(), 0, 115) : _lastTempC;

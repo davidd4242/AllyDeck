@@ -1069,9 +1069,11 @@ public partial class App : System.Windows.Application
         if (backend == RtssOsdFormatter.ModeRtss)
         {
             _overlayHudWindow.HideTemporarilyForExternalRenderer();
-            int shownTargetWatts = sys.HardwareService.ServiceRunning && sys.HardwareService.AppliedTdpWatts > 0
-                ? sys.HardwareService.AppliedTdpWatts
-                : s.CurrentTdpWatts;
+            int shownTargetWatts = AllyDeckFeatureScope.ResolveOsdTargetWatts(
+                sys.HardwareService.ServiceRunning,
+                sys.HardwareService.AppliedTdpWatts,
+                sys.HardwareService.HwStapmLimitWatts,
+                s.CurrentTdpWatts);
             var metrics = new RtssOsdMetrics(
                 CurrentFps: sys.CurrentFps,
                 FrameTimeMs: sys.FrameTimeMs,
@@ -1385,7 +1387,7 @@ public partial class App : System.Windows.Application
 
             bool handheldReady = await WaitUntilAsync(
                 mainCore,
-                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && document.querySelectorAll('[data-tdp-watt]').length >= 3 && Boolean(document.getElementById('pfSysVal')?.textContent?.trim())");
+                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && Boolean(document.querySelector('.power-managed-note')) && Boolean(document.getElementById('pfSysVal')?.textContent?.trim())");
             if (!handheldReady)
             {
                 File.WriteAllText(errLog, "console-handheld did not become ready in time.");
@@ -1457,7 +1459,7 @@ public partial class App : System.Windows.Application
             await CapturePngAsync(mainCore, outputDir, "console-library.png");
 
             await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=\"handheld\"]').click()");
-            await WaitUntilAsync(mainCore, "document.querySelectorAll('[data-tdp-watt]').length >= 3");
+            await WaitUntilAsync(mainCore, "Boolean(document.querySelector('.power-managed-note'))");
             await mainCore.ExecuteScriptAsync("document.getElementById('btnOpenQam').click()");
 
             var qamDeadline = DateTime.UtcNow.AddSeconds(8);
@@ -1473,7 +1475,7 @@ public partial class App : System.Windows.Application
 
             bool qamHandheldReady = await WaitUntilAsync(
                 qamCore,
-                "document.body.classList.contains('mode-qam') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && Boolean(document.getElementById('tdpRangeInput'))");
+                "document.body.classList.contains('mode-qam') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && Boolean(document.querySelector('.power-managed-note'))");
             if (!qamHandheldReady)
             {
                 File.WriteAllText(errLog, "qam-handheld timeout");
@@ -1571,7 +1573,7 @@ public partial class App : System.Windows.Application
             string origUiLayout = bridge.Settings.UiLayout;
             bool handheldReady = await WaitUntilAsync(
                 mainCore,
-                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && document.querySelectorAll('[data-tdp-watt]').length >= 3 && document.querySelectorAll('[data-fan-mode]').length === 3 && document.querySelectorAll('[data-osd-level]').length === 5");
+                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && Boolean(document.querySelector('.power-managed-note')) && document.querySelectorAll('[data-fan-mode]').length === 0 && document.querySelectorAll('[data-osd-level]').length === 5");
             await Task.Delay(350);
 
             var workArea = SystemParameters.WorkArea;
@@ -1621,6 +1623,7 @@ public partial class App : System.Windows.Application
                     tdpChips: document.querySelectorAll('[data-tdp-watt]').length,
                     legacyTdpPresets: document.querySelectorAll('[data-tdp-preset]').length,
                     fanModes: document.querySelectorAll('[data-fan-mode]').length,
+                    powerManagedNote: Boolean(document.querySelector('.power-managed-note')),
                     osdLevelsOnHome: document.querySelectorAll('[data-osd-level]').length,
                     closeBtnFits: Boolean(document.getElementById('btnCloseApp')) && document.getElementById('btnCloseApp').getBoundingClientRect().right <= window.innerWidth + 2,
                     hasPfSys: Boolean(document.getElementById('pfSysVal')?.textContent?.trim()),
@@ -1663,9 +1666,10 @@ public partial class App : System.Windows.Application
                                 (homeRoot.GetProperty("hasDrrPill").GetBoolean() &&
                                  (!initSys.IsDynamicRefreshRate || homeRoot.GetProperty("activeRefreshVal").GetString() == "drr"));
             bool homeOk = handheldReady &&
-                          homeRoot.GetProperty("tdpChips").GetInt32() >= 3 &&
+                          // AllyDeck：TDP / 风扇控件已移除，改为一行 Armoury Crate 说明。
+                          homeRoot.GetProperty("tdpChips").GetInt32() == 0 &&
                           homeRoot.GetProperty("legacyTdpPresets").GetInt32() == 0 &&
-                          homeRoot.GetProperty("fanModes").GetInt32() == 3 &&
+                          homeRoot.GetProperty("fanModes").GetInt32() == 0 &&
                           homeRoot.GetProperty("osdLevelsOnHome").GetInt32() == 5 &&
                           homeRoot.GetProperty("closeBtnFits").GetBoolean() &&
                           homeRoot.GetProperty("hasPfSys").GetBoolean() &&
@@ -1673,9 +1677,10 @@ public partial class App : System.Windows.Application
                           drrUiMatches &&
                           homeRoot.GetProperty("hasBrightRange").GetBoolean() &&
                           homeRoot.GetProperty("hasVolRange").GetBoolean() &&
-                          homeRoot.GetProperty("tdpRangeStep").GetString() == "1" &&
-                          homeRoot.GetProperty("tdpDecText").GetString() == "−1W" &&
-                          homeRoot.GetProperty("tdpIncText").GetString() == "+1W" &&
+                          homeRoot.GetProperty("tdpRangeStep").GetString() == "" &&
+                          homeRoot.GetProperty("tdpDecText").GetString() == "" &&
+                          homeRoot.GetProperty("tdpIncText").GetString() == "" &&
+                          homeRoot.GetProperty("powerManagedNote").GetBoolean() &&
                           homeRoot.GetProperty("toolboxTiles").GetInt32() >= 8 &&
                           homeRoot.GetProperty("cpuBoostPills").GetInt32() == 3 &&
                           homeRoot.GetProperty("hasOfflineWifiBtn").GetBoolean() &&
@@ -1909,7 +1914,7 @@ public partial class App : System.Windows.Application
 
             // Return to Handheld Home & open QAM Overlay
             await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=\"handheld\"]').click()");
-            await WaitUntilAsync(mainCore, "document.querySelectorAll('[data-tdp-watt]').length >= 3");
+            await WaitUntilAsync(mainCore, "Boolean(document.querySelector('.power-managed-note'))");
             await mainCore.ExecuteScriptAsync("document.getElementById('btnOpenQam').click()");
 
             var qamDeadline = DateTime.UtcNow.AddSeconds(8);
@@ -1931,12 +1936,13 @@ public partial class App : System.Windows.Application
             {
                 qamHandheldReady = await WaitUntilAsync(
                     qamCore,
-                    "document.body.classList.contains('mode-qam') && !document.getElementById('qamRail').classList.contains('hidden') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && document.querySelectorAll('.qam-rail-btn').length === 4 && document.querySelectorAll('select').length === 0 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2 && document.querySelectorAll('.gp-focused').length === 1 && document.getElementById('btnTdpDec')?.textContent?.trim() === '−1W' && document.getElementById('btnTdpInc')?.textContent?.trim() === '+1W' && Boolean(document.getElementById('brightRange')) && Boolean(document.getElementById('volRange')) && document.querySelectorAll('[data-refresh-hz]').length >= 2 && document.querySelectorAll('[data-osd-level]').length === 5 && document.querySelectorAll('[data-cpu-boost]').length === 3 && document.querySelectorAll('[data-fan-mode]').length === 3 && document.querySelectorAll('.toolbox-tile').length === 8 && Boolean(document.querySelector('[data-toolbox=\"toggle_fridge\"]'))");
+                    "document.body.classList.contains('mode-qam') && !document.getElementById('qamRail').classList.contains('hidden') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && document.querySelectorAll('.qam-rail-btn').length === 4 && document.querySelectorAll('select').length === 0 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2 && document.querySelectorAll('.gp-focused').length === 1 && !document.getElementById('btnTdpDec') && !document.getElementById('btnTdpInc') && Boolean(document.querySelector('.power-managed-note')) && Boolean(document.getElementById('brightRange')) && Boolean(document.getElementById('volRange')) && document.querySelectorAll('[data-refresh-hz]').length >= 2 && document.querySelectorAll('[data-osd-level]').length === 5 && document.querySelectorAll('[data-cpu-boost]').length === 3 && document.querySelectorAll('[data-fan-mode]').length === 0 && document.querySelectorAll('.toolbox-tile').length === 8 && Boolean(document.querySelector('[data-toolbox=\"toggle_fridge\"]'))");
 
                 var qamLiveSlideOkStr = await qamCore.ExecuteScriptAsync("""
                     (() => {
                       const r = document.getElementById('tdpRangeInput');
                       const ro = document.getElementById('qamTdpReadout');
+                      if (!r && !ro) return true; // AllyDeck：QAM 不再有 TDP 滑条
                       if (!r || !ro) return false;
                       const orig = r.value;
                       const probe = orig === '47' ? '48' : '47';
