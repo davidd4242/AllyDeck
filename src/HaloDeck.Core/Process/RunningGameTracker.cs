@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using HaloDeck.Core.Analysis;
+using HaloDeck.Core.Config;
 using HaloDeck.Core.Discovery;
 using HaloDeck.Core.Injection;
 using HaloDeck.Core.Models;
@@ -179,6 +180,12 @@ public sealed class RunningGameTracker
         bool allowAntiCheatOverride = false,
         CancellationToken ct = default)
     {
+        // Refuse before closing the running game: there is nothing to inject.
+        if (PresetCatalog.IsNothingToInject(config))
+        {
+            return InjectionEngine.NothingToInject();
+        }
+
         int pid = game.RunningPid ?? (_lastActiveGame?.Id == game.Id ? _lastActivePid : 0);
         string? exeToLaunch = game.MainExecutablePath;
         string? launchUri = game.LaunchUri;

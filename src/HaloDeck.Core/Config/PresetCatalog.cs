@@ -154,10 +154,38 @@ public static class PresetCatalog
         };
     }
 
+    /// <summary>
+    /// SR mode meaning "super resolution off": FSR stays in the pipeline (OptiScaler frame generation
+    /// depends on the upscaler path) but the upscale ratio is locked to 1.0 via
+    /// [UpscaleRatio] UpscaleRatioOverrideEnabled/UpscaleRatioOverrideValue, i.e. native resolution + AA.
+    /// Keys verified in OptiScaler.ini of v0.9.4 and master (v10 Nightly).
+    /// </summary>
+    public const string NativeSrMode = "native";
+
+    /// <summary>Error code returned when both SR (native) and FG (nofg) are off.</summary>
+    public const string NothingToInjectErrorCode = "nothing_to_inject";
+
+    /// <summary>
+    /// True when the config turns off both super resolution (srMode=native) and frame generation (fgType=nofg),
+    /// in which case injecting OptiScaler would do nothing useful and must be refused.
+    /// </summary>
+    public static bool IsNothingToInject(OptiScalerConfig config)
+    {
+        var sr = (config.SrMode ?? string.Empty).Trim().ToLowerInvariant();
+        var fg = (config.FgType ?? "xefg").Trim().ToLowerInvariant();
+        return sr == NativeSrMode && fg == "nofg";
+    }
+
+    private static void SetUpscaleRatioOverride(IniDocument ini, bool lockNative)
+    {
+        ini.Set("UpscaleRatio", "UpscaleRatioOverrideEnabled", lockNative ? "true" : "false");
+        ini.Set("UpscaleRatio", "UpscaleRatioOverrideValue", lockNative ? "1.0" : "auto");
+    }
+
     private static string ResolveEffectiveSrMode(OptiScalerConfig config)
     {
         var sr = (config.SrMode ?? string.Empty).Trim().ToLowerInvariant();
-        if (sr is "fsr4_int8" or "fsr4_int8_lite" or "xess" or "fsr31")
+        if (sr is "fsr4_int8" or "fsr4_int8_lite" or "xess" or "fsr31" or NativeSrMode)
         {
             return sr;
         }
@@ -234,6 +262,7 @@ public static class PresetCatalog
                 }
                 break;
 
+            case NativeSrMode:
             case "fsr31":
                 ini.Set("Upscalers", "Dx12Upscaler", isV10 ? "ffx" : "fsr31");
                 ini.Set("Upscalers", "Dx11Upscaler", isV10 ? "ffx_12" : "fsr31_12");
@@ -256,6 +285,9 @@ public static class PresetCatalog
                 ini.Set("Upscalers", "VulkanUpscaler", NormalizeUpscaler(config.VulkanUpscaler, isV10));
                 break;
         }
+
+        // Every SR mode writes the ratio override explicitly so switching away from "native" never leaves it on.
+        SetUpscaleRatioOverride(ini, srMode == NativeSrMode);
 
         if (isV10)
         {
@@ -402,6 +434,19 @@ public static class PresetCatalog
         }
     }
 
+    private static bool IsNativeRatioOverride(IniDocument ini)
+    {
+        if (!TryParseIniBool(ini.Get("UpscaleRatio", "UpscaleRatioOverrideEnabled"), out var enabled) || !enabled)
+        {
+            return false;
+        }
+
+        var raw = ini.Get("UpscaleRatio", "UpscaleRatioOverrideValue")?.Trim();
+        return float.TryParse(raw, System.Globalization.NumberStyles.Float,
+                   System.Globalization.CultureInfo.InvariantCulture, out var value) &&
+               Math.Abs(value - 1.0f) < 0.001f;
+    }
+
     public static OptiScalerConfig ReadConfigFromIni(IniDocument ini, OptiScalerConfig? seed = null)
     {
         var cfg = seed?.Clone() ?? new OptiScalerConfig();
@@ -463,6 +508,20 @@ public static class PresetCatalog
         else
         {
             cfg.SrMode = dx12Lower;
+        }
+
+        if (cfg.SrMode is "fsr31" or "fsr4_int8" or "fsr4_int8_lite" &&
+            IsNativeRatioOverride(ini))
+        {
+            // FSR path with the upscale ratio locked to 1.0 is how "native" (SR off) is written.
+            cfg.SrMode = NativeSrMode;
+            cfg.EnableFsr4Int8Hint = false;
+        }
+        else if (string.Equals(cfg.SrMode, NativeSrMode, StringComparison.OrdinalIgnoreCase) &&
+                 !IsNativeRatioOverride(ini))
+        {
+            // Seed said native but the ini no longer locks the ratio: fall back to what the FSR keys say.
+            cfg.SrMode = dx12Lower is "xess" or "xess_12" ? "xess" : "fsr31";
         }
 
         if (TryParseIniBool(ini.Get("FSR", "Fsr4EnableWatermark"), out var watermark))

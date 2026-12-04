@@ -28,6 +28,8 @@ public sealed class InjectionResult
 {
     public bool Success { get; set; }
     public string Message { get; set; } = string.Empty;
+    /// <summary>Machine-readable failure reason (e.g. "nothing_to_inject"); null on success or legacy failures.</summary>
+    public string? ErrorCode { get; set; }
     public string? SelectedProxyDll { get; set; }
     public bool ConflictAvoided { get; set; }
     public string? ConflictNote { get; set; }

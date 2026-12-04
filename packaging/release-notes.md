@@ -19,41 +19,30 @@ AllyDeck __VERSION__（alpha 预发布，提交 __SHA__）
 
 ## 安装方式（按推荐顺序）
 
-> **关于智能应用控制（Smart App Control）**：Ally X 出厂开着它。它只认微软信任的签名，AllyDeck 用的是自签名证书，所以**未被系统信任的 exe 会被直接拦截，而且没有“仍要运行”的选项**。MSIX / .appinstaller 走的是系统自带的“应用安装程序”，只要导入过一次 `AllyDeck.cer` 就能正常安装，不受这个限制。
+> **关于智能应用控制（Smart App Control）**：Ally X 出厂开着它。它只认微软信任的签名，AllyDeck 用的是自签名证书，所以**未被系统信任的 exe 可能被直接拦截，而且没有“仍要运行”的选项**。被拦时请改用方式 ②：导入过一次 `AllyDeck.cer` 后，双击 `.msix` 走系统自带的“应用安装程序”，不受这个限制。
 
-### ① 推荐：.appinstaller（以后自动检查更新）
-
-1. **只做一次**：下载 `AllyDeck.cer`，双击 → 安装证书 → **本地计算机** → 将所有的证书都放入下列存储 → **受信任的人** → 完成。
-2. 下载 `AllyDeck.appinstaller`，**双击这个文件**，在“应用安装程序”里点“安装”（或“更新”）。依赖包会自动下载。
-3. 以后每次打开 AllyDeck 都会到固定地址检查新版本，有新版时会提示更新（不会阻止你先用旧版）。
-
-注意：要下载文件后双击打开。浏览器里的 `ms-appinstaller:` 链接 Windows 默认是禁用的，这里不提供。
-
-### ② 双击 `AllyDeck-Setup-__VERSION__-x64.exe`
+### ① 推荐：双击 `AllyDeck-Setup-__VERSION__-x64.exe`
 
 一键安装：自动导入证书（已导入就跳过）→ 补装缺少的依赖包 → 覆盖安装 AllyDeck（会先关掉正在运行的 AllyDeck，设置不会丢）。需要管理员权限（会弹 UAC）。失败时会弹出错误信息，日志在 `%LOCALAPPDATA%\AllyDeck\setup.log`。
-它不会在“已安装的应用”里留下单独的安装程序条目，卸载 AllyDeck 本身即可。
+它不会在“已安装的应用”里留下单独的安装程序条目，卸载 AllyDeck 本身即可。以后更新也是下载新版 exe 再双击一次，覆盖安装。
 
-**如果智能应用控制拦截了这个 exe，请改用 ①。**
+### ② 手动：.msix 或 install.ps1
 
-### ③ 手动：.msix 或 install.ps1
-
-- 导入过证书后，直接双击 `AllyDeck___VERSION___x64.msix` 覆盖安装；首次安装还需要先装 `Dependencies-x64.zip` 里的依赖包。
-- 或者下载 `AllyDeck-__VERSION__-x64.zip` 解压，在“终端(管理员)”里执行：
-  ```
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-  ```
+1. **只做一次**：下载 `AllyDeck.cer`，双击 → 安装证书 → **本地计算机** → 将所有的证书都放入下列存储 → **受信任的人** → 完成。
+2. 双击 `AllyDeck___VERSION___x64.msix` 覆盖安装；首次安装还需要先装 `Dependencies-x64.zip` 里的依赖包。
+3. 或者下载 `AllyDeck-__VERSION__-x64.zip` 解压，在“终端(管理员)”里执行：
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   ```
 
 ## 附件
 
 | 文件 | 用途 |
 |---|---|
-| `AllyDeck.appinstaller` | 应用安装程序描述文件（方式 ①），始终从固定地址检查更新 |
-| `AllyDeck-Setup-__VERSION__-x64.exe` | 一键安装程序（方式 ②），固定证书签名 |
+| `AllyDeck-Setup-__VERSION__-x64.exe` | 一键安装程序（方式 ①），固定证书签名 |
 | `AllyDeck___VERSION___x64.msix` | 应用包（固定证书 `CN=AllyDeck Dev` 签名） |
 | `AllyDeck.cer` | 签名证书公开部分，**只需导入一次** |
-| `Microsoft.*.appx` | 依赖的框架包（VCLibs / UI.Xaml / .NET Native），.appinstaller 直接引用它们 |
-| `Dependencies-x64.zip` | 同上依赖包的打包 |
+| `Dependencies-x64.zip` | 依赖的框架包（VCLibs / UI.Xaml / .NET Native） |
 | `install.ps1` | 非交互安装脚本（需要管理员权限） |
 | `AllyDeck-__VERSION__-x64.zip` | msix + 证书 + 依赖 + install.ps1 的合集 |
 
