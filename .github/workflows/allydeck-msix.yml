@@ -209,8 +209,150 @@ jobs:
           Copy-Item (Join-Path $stage 'AllyDeck.cer') $release
           Copy-Item (Join-Path $stage 'install.ps1') $release
           Compress-Archive -Path (Join-Path $stage 'Dependencies') -DestinationPath (Join-Path $release 'Dependencies-x64.zip') -Force
+          # 依赖包也作为单独附件上传（.appinstaller 的 Dependencies 直接引用它们）
+          Copy-Item (Join-Path $stage 'Dependencies\x64\*') $release
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $release "AllyDeck-$version-x64.zip") -Force
           Get-ChildItem $release | ForEach-Object { Write-Host ("  {0} ({1:N0} bytes)" -f $_.Name, $_.Length) }
+
+      - name: Build Setup exe (Inno Setup) and sign it
+        shell: pwsh
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 not found, installing via choco'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
+            $iscc = @(
+              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) { throw 'ISCC.exe still not found' }
+          }
+          Write-Host "ISCC: $iscc"
+
+          # 简体中文语言文件：优先用 Inno 自带的 Languages 目录，没有就取官方仓库 Files/Languages；都失败则英文界面
+          $installerDir = 'packaging/installer'
+          $isl = Join-Path $installerDir 'ChineseSimplified.isl'
+          $bundled = Join-Path (Split-Path -Parent $iscc) 'Languages\ChineseSimplified.isl'
+          try {
+            if (Test-Path $bundled) {
+              Copy-Item $bundled $isl -Force
+              Write-Host 'Chinese language file: bundled with Inno Setup'
+            } else {
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl' -OutFile $isl -UseBasicParsing
+              Write-Host "Chinese language file: downloaded, $((Get-Item $isl).Length) bytes"
+            }
+          } catch {
+            Write-Host "::warning::ChineseSimplified.isl unavailable, installer UI falls back to English: $($_.Exception.Message)"
+            Remove-Item $isl -ErrorAction SilentlyContinue
+          }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          & $iscc "/DAppVersion=$version" "/DPayloadDir=$stage" "/O$release" (Join-Path $installerDir 'AllyDeckSetup.iss')
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = Join-Path $release "AllyDeck-Setup-$version-x64.exe"
+          if (-not (Test-Path $setup)) { throw "Setup exe not produced: $setup" }
+
+          # 用固定证书（已在 CurrentUser\My，只按指纹引用，不接触私钥文件和密码）签名，SHA256；时间戳可用就加
+          $signtool = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\bin\\10\.[\d\.]+\\x64\\signtool\.exe$' } |
+            Sort-Object { [version]($_.FullName -replace '^.*\\bin\\(10\.[\d\.]+)\\.*$', '$1') } -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found' }
+          Write-Host "signtool: $($signtool.FullName)"
+          $thumb = '${{ steps.cert.outputs.thumbprint }}'
+          $signed = $false
+          foreach ($ts in @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')) {
+            & $signtool.FullName sign /fd SHA256 /sha1 $thumb /s My /tr $ts /td SHA256 /d 'AllyDeck Setup' $setup
+            if ($LASTEXITCODE -eq 0) { $signed = $true; Write-Host "signed with timestamp $ts"; break }
+            Write-Host "::warning::signing with timestamp server $ts failed ($LASTEXITCODE), trying next"
+          }
+          if (-not $signed) {
+            & $signtool.FullName sign /fd SHA256 /sha1 $thumb /s My /d 'AllyDeck Setup' $setup
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+            Write-Host '::warning::Setup exe signed without timestamp'
+          }
+          $sig = Get-AuthenticodeSignature $setup
+          Write-Host "Setup signature: $($sig.Status) $($sig.SignerCertificate.Subject) $($sig.SignerCertificate.Thumbprint)"
+          if ($sig.SignerCertificate.Thumbprint -ne $thumb) { throw 'Setup exe is not signed with the fixed AllyDeck certificate' }
+          Write-Host ("Setup: {0} ({1:N0} bytes)" -f (Split-Path -Leaf $setup), (Get-Item $setup).Length)
+
+      - name: Generate App Installer file
+        id: appinstaller
+        shell: pwsh
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $tag = '${{ steps.ver.outputs.tag }}'
+          $base = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download"
+          # 固定地址：每次发布都把同一份文件覆盖上传到 tag alpha-latest 的 Release，OnLaunch 检查更新就查这里
+          $latestUri = "$base/alpha-latest/AllyDeck.appinstaller"
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          function Get-Identity([string]$path) {
+            $zip = [IO.Compression.ZipFile]::OpenRead($path)
+            try {
+              $entry = $zip.Entries | Where-Object { $_.FullName -ieq 'AppxManifest.xml' } | Select-Object -First 1
+              $reader = New-Object IO.StreamReader($entry.Open())
+              try { [xml]$m = $reader.ReadToEnd() } finally { $reader.Dispose() }
+              return $m.Package.Identity
+            } finally { $zip.Dispose() }
+          }
+
+          $msixName = "AllyDeck_${version}_x64.msix"
+          $main = Get-Identity (Join-Path $release $msixName)
+          if ($main.Version -ne $version) { throw "msix version $($main.Version) != $version" }
+
+          $settings = New-Object Xml.XmlWriterSettings
+          $settings.Indent = $true
+          $settings.Encoding = New-Object Text.UTF8Encoding($false)
+          $out = Join-Path $release 'AllyDeck.appinstaller'
+          $w = [Xml.XmlWriter]::Create($out, $settings)
+          $ns = 'http://schemas.microsoft.com/appx/appinstaller/2018'
+          $w.WriteStartDocument()
+          $w.WriteStartElement('AppInstaller', $ns)
+          $w.WriteAttributeString('Version', $version)
+          $w.WriteAttributeString('Uri', $latestUri)
+          $w.WriteStartElement('MainPackage', $ns)
+          $w.WriteAttributeString('Name', $main.Name)
+          $w.WriteAttributeString('Publisher', $main.Publisher)
+          $w.WriteAttributeString('Version', $main.Version)
+          $w.WriteAttributeString('ProcessorArchitecture', $main.ProcessorArchitecture)
+          $w.WriteAttributeString('Uri', "$base/$tag/$msixName")
+          $w.WriteEndElement()
+          $w.WriteStartElement('Dependencies', $ns)
+          foreach ($dep in Get-ChildItem $release -File | Where-Object { $_.Extension -eq '.appx' } | Sort-Object Name) {
+            $id = Get-Identity $dep.FullName
+            $arch = if ($id.ProcessorArchitecture) { $id.ProcessorArchitecture } else { 'neutral' }
+            $w.WriteStartElement('Package', $ns)
+            $w.WriteAttributeString('Name', $id.Name)
+            $w.WriteAttributeString('Publisher', $id.Publisher)
+            $w.WriteAttributeString('Version', $id.Version)
+            $w.WriteAttributeString('ProcessorArchitecture', $arch)
+            $w.WriteAttributeString('Uri', "$base/$tag/$($dep.Name)")
+            $w.WriteEndElement()
+          }
+          $w.WriteEndElement()
+          $w.WriteStartElement('UpdateSettings', $ns)
+          $w.WriteStartElement('OnLaunch', $ns)
+          $w.WriteAttributeString('HoursBetweenUpdateChecks', '0')
+          $w.WriteAttributeString('ShowPrompt', 'true')
+          $w.WriteAttributeString('UpdateBlocksActivation', 'false')
+          $w.WriteEndElement()
+          $w.WriteEndElement()
+          $w.WriteEndElement()
+          $w.WriteEndDocument()
+          $w.Flush(); $w.Dispose()
+
+          [xml]$check = Get-Content -Raw $out
+          if ($check.AppInstaller.Dependencies.Package.Count -lt 1) { throw 'appinstaller has no dependencies' }
+          Get-Content $out | Write-Host
+          "latest_uri=$latestUri" >> $env:GITHUB_OUTPUT
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -239,6 +381,32 @@ jobs:
             --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease `
             --title "AllyDeck $version（alpha：Game Bar 小组件）" --notes-file $notes
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }
+
+          # 固定地址 alpha-latest：始终放最新 alpha 的 AllyDeck.appinstaller（覆盖上传），供 App Installer 启动时检查更新
+          $appinstaller = Join-Path $release 'AllyDeck.appinstaller'
+          $latestNotes = Join-Path $env:RUNNER_TEMP 'alpha-latest-notes.md'
+          $latestText = @"
+          这是 AllyDeck alpha 的**固定更新地址**（App Installer 用），安装请到下面链接的版本页面。
+
+          这里的 ``AllyDeck.appinstaller`` 每次发布都会被覆盖，始终指向最新的 alpha：**$tag**（$version）。
+          已经用 .appinstaller 安装过的 AllyDeck 每次启动时会到这里检查更新。
+
+          安装说明见 [$tag](https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$tag)。
+          "@
+          [IO.File]::WriteAllText($latestNotes, ($latestText -replace '(?m)^ {10}', ''), (New-Object Text.UTF8Encoding($false)))
+          gh release view alpha-latest --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create alpha-latest $appinstaller `
+              --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease `
+              --title 'AllyDeck alpha 更新通道（固定地址）' --notes-file $latestNotes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create alpha-latest failed: $LASTEXITCODE" }
+          } else {
+            gh release upload alpha-latest $appinstaller --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload alpha-latest failed: $LASTEXITCODE" }
+            gh release edit alpha-latest --repo $env:GITHUB_REPOSITORY --notes-file $latestNotes
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit alpha-latest failed: $LASTEXITCODE" }
+          }
+          Write-Host "alpha-latest now points to ${tag}: ${{ steps.appinstaller.outputs.latest_uri }}"
 
       - name: Remove signing certificate from runner store
         if: always()
