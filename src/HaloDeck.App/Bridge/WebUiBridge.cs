@@ -1117,6 +1117,7 @@ public sealed class WebUiBridge : IDisposable
                 "hideQam" => InvokeUiAction(() => RequestHideQam?.Invoke()),
                 "toggleQam" => InvokeUiAction(() => RequestToggleQam?.Invoke()),
                 "showConsole" => ShowConsoleAndNavigate(payload),
+                "armouryCrate" => await ArmouryCrateAsync(payload),
                 "toggleFullscreen" => InvokeUiAction(() => RequestToggleFullscreen?.Invoke()),
                 "minimizeToTray" => InvokeUiAction(() => RequestMinimizeToTray?.Invoke()),
                 "runAutoInjectNow" => await RunBackgroundAutoInjectAsync(),
@@ -4065,6 +4066,55 @@ public sealed class WebUiBridge : IDisposable
         _pluginHost.StopPlugin(plugin.Id);
         BroadcastStateSnapshot();
         return new { ok = true, message = $"已重启插件「{plugin.Name}」的独立后端进程（下次调用自动拉起）" };
+    }
+
+    // Game Bar 小组件首页的“开启 Armoury Crate SE”入口。
+    // 用 Get-StartApps 按名称找开始菜单里的 Armoury Crate（拿到 AppUserModelID），再用 explorer.exe shell:AppsFolder\<AUMID> 启动；
+    // 找不到时 available=false，前端隐藏这一行。探测结果缓存（装/卸 Armoury Crate 后重启 AllyDeck 生效）。
+    private string? _armouryCrateAppId;
+    private bool _armouryCrateProbed;
+
+    private async Task<object> ArmouryCrateAsync(JsonElement payload)
+    {
+        if (!_armouryCrateProbed)
+        {
+            _armouryCrateProbed = true;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -Command \"(Get-StartApps | Where-Object { $_.Name -like '*Armoury Crate*' } | Select-Object -First 1).AppID\"",
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using var proc = Process.Start(psi);
+                if (proc != null)
+                {
+                    string output = await proc.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
+                    await proc.WaitForExitAsync().ConfigureAwait(false);
+                    string id = output.Trim();
+                    if (id.Length > 0 && !id.Contains('\n')) _armouryCrateAppId = id;
+                }
+            }
+            catch
+            {
+                // 探测失败视为未安装
+            }
+        }
+
+        string action = (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("action", out var ap) ? ap.GetString() : null) ?? "probe";
+        if (action == "launch" && _armouryCrateAppId != null)
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = "shell:AppsFolder\\" + _armouryCrateAppId,
+                UseShellExecute = true
+            });
+        }
+        return new { available = _armouryCrateAppId != null, launched = action == "launch" && _armouryCrateAppId != null };
     }
 
     private object OpenExternalUrl(JsonElement payload)

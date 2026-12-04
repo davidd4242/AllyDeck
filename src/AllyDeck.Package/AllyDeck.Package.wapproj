@@ -39,11 +39,10 @@
     </AppxManifest>
   </ItemGroup>
   <ItemGroup>
-    <Content Include="Images\SplashScreen.png" />
-    <Content Include="Images\Square150x150Logo.png" />
-    <Content Include="Images\Square44x44Logo.png" />
-    <Content Include="Images\StoreLogo.png" />
-    <Content Include="Images\Wide310x150Logo.png" />
+    <!-- 图标由 packaging/icon/generate-icons.mjs 生成：Images 含 scale / targetsize / altform-unplated 变体；
+         GameBar\Icons 是 manifest 里 PublicFolder="GameBar" 下的 Game Bar 工具栏图标（icon[.light].targetsize-N.png） -->
+    <Content Include="Images\*.png" />
+    <Content Include="GameBar\Icons\*.png" />
   </ItemGroup>
   <!--
     HaloDeck.exe 的自包含发布输出（含 WebUI）。不直接 ProjectReference HaloDeck.App.csproj，

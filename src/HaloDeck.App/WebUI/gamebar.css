@@ -1,0 +1,351 @@
+/* AllyDeck · Game Bar 小组件宿主样式（仅 body.host-gamebar 生效）
+ * 目标：与华硕 Armoury Crate“控制中心”小组件放在一起不违和——半透明灰卡片、白色线条图标、ROG 红强调，
+ * 去掉霓虹蓝 / 渐变 / 发光。主控台大窗口、旧的侧滑 QAM 不受影响。 */
+
+html.host-gamebar,
+body.host-gamebar {
+  --gb-card: rgba(255, 255, 255, 0.06);
+  --gb-card-hover: rgba(255, 255, 255, 0.10);
+  --gb-line: rgba(255, 255, 255, 0.28);
+  --gb-red: #ff3b4f;
+  --gb-red-soft: rgba(255, 59, 79, 0.22);
+  --gb-text: #ffffff;
+  --gb-text2: #c9ced8;
+  --gb-font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  background: transparent !important;
+}
+
+/* 兜底：页面地址带 &solid=1 时用纯色（透明背景在实机上效果不好时用） */
+html.host-gamebar.gb-solid,
+html.host-gamebar.gb-solid body.host-gamebar { background: #3d4452 !important; }
+
+/* ---- 变量重定向：把所有主题（aurora / frost / glass…）的色板压成灰卡片 + ROG 红 ---- */
+body.host-gamebar.mode-qam,
+body.host-gamebar.mode-qam[data-theme] {
+  --bg-base: transparent;
+  --bg-elevated: var(--gb-card);
+  --bg-card: var(--gb-card);
+  --bg-card-solid: #3d4452;
+  --bg-row: var(--gb-card);
+  --bg-well: rgba(255, 255, 255, 0.06);
+  --bg-subtile: var(--gb-card);
+  --surface-subtle: var(--gb-card);
+  --accent: var(--gb-red);
+  --accent-hover: #ff5a6a;
+  --accent-soft: var(--gb-red-soft);
+  --accent-glow: transparent;
+  --accent-grad: var(--gb-red-soft);
+  --accent-secondary: var(--gb-red);
+  --border: var(--gb-line);
+  --border-strong: var(--gb-line);
+  --card-shadow: none;
+  --text-primary: var(--gb-text);
+  --text-secondary: var(--gb-text2);
+  --text-muted: #9aa1ae;
+  --success: #ffffff;
+  --success-soft: var(--gb-card);
+  --warning: var(--gb-red);
+  --warning-soft: var(--gb-red-soft);
+  --danger: var(--gb-red);
+  --danger-soft: var(--gb-red-soft);
+  --radius-md: 10px;
+  --radius-lg: 10px;
+  --radius-card: 10px;
+  --radius-inner: 10px;
+  --radius-pill: 10px;
+  --font-sans: var(--gb-font);
+  --toast-bg: rgba(61, 68, 82, 0.96);
+}
+
+body.host-gamebar { font-family: var(--gb-font) !important; color: var(--gb-text); }
+body.host-gamebar * { font-weight: 400 !important; box-shadow: none !important; text-shadow: none !important; }
+body.host-gamebar [class] { background-image: none !important; }
+body.host-gamebar strong,
+body.host-gamebar b,
+body.host-gamebar h1, body.host-gamebar h2, body.host-gamebar h3, body.host-gamebar h4,
+body.host-gamebar .qam-section-title,
+body.host-gamebar .btn,
+body.host-gamebar .seg-btn,
+body.host-gamebar .gb-tile-name,
+body.host-gamebar .gb-card-title,
+body.host-gamebar .gb-fg-name,
+body.host-gamebar .gb-row-title,
+body.host-gamebar .gb-back,
+body.host-gamebar .gb-soon strong { font-weight: 600 !important; }
+
+body.host-gamebar .ambient-backdrop,
+body.host-gamebar .ambient-vignette { display: none !important; }
+body.host-gamebar .app-shell { background: transparent !important; grid-template-columns: minmax(0, 1fr) !important; }
+body.host-gamebar .main-view { background: transparent !important; padding: 10px !important; }
+body.host-gamebar .qam-rail { display: none !important; }
+body.host-gamebar .bottom-legend {
+  background: transparent !important;
+  border-top: 0 !important;
+  color: var(--gb-text2);
+  font-size: 11px;
+  padding: 0 12px !important;
+}
+body.host-gamebar .bottom-legend:empty { display: none; }
+body.host-gamebar .app-shell:has(.bottom-legend:empty) { grid-template-rows: minmax(0, 1fr) !important; }
+
+/* ---- 通用控件：卡片 / 按钮 / 分段 / 开关 / 滑条 / 徽标 ---- */
+body.host-gamebar .qam-section,
+body.host-gamebar .qam-game-pill,
+body.host-gamebar .qam-target-card,
+body.host-gamebar .modal-panel,
+body.host-gamebar .power-managed-note,
+body.host-gamebar .qam-live-ribbon,
+body.host-gamebar .cw-row,
+body.host-gamebar .plugin-card,
+body.host-gamebar .qam-compat-pill {
+  background: var(--gb-card) !important;
+  border: 1px solid var(--gb-line) !important;
+  border-radius: 10px !important;
+  backdrop-filter: none !important;
+}
+
+body.host-gamebar .btn,
+body.host-gamebar .pill-btn,
+body.host-gamebar .toolbox-tile,
+body.host-gamebar .step-btn,
+body.host-gamebar .custom-app-chip,
+body.host-gamebar .bento-link-pill,
+body.host-gamebar .backkey-slot-row {
+  background: var(--gb-card) !important;
+  border: 1px solid var(--gb-line) !important;
+  border-radius: 10px !important;
+  color: var(--gb-text) !important;
+}
+body.host-gamebar .btn:hover:not(:disabled),
+body.host-gamebar .pill-btn:hover,
+body.host-gamebar .toolbox-tile:hover,
+body.host-gamebar .step-btn:hover:not(:disabled) { background: var(--gb-card-hover) !important; }
+
+body.host-gamebar .btn-primary,
+body.host-gamebar .pill-btn.active,
+body.host-gamebar .toolbox-tile.active,
+body.host-gamebar .custom-app-chip.active {
+  background: var(--gb-red-soft) !important;
+  border: 2px solid var(--gb-red) !important;
+  color: var(--gb-text) !important;
+}
+body.host-gamebar .btn-danger-soft,
+body.host-gamebar .toolbox-tile.armed { color: var(--gb-red) !important; border-color: var(--gb-red) !important; background: var(--gb-red-soft) !important; }
+body.host-gamebar .toolbox-tile svg { color: var(--gb-text); }
+
+body.host-gamebar .seg-group {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  gap: 6px !important;
+  border-radius: 10px !important;
+}
+body.host-gamebar .seg-group.full,
+body.host-gamebar .seg-group.compact.full { display: flex; width: 100%; }
+body.host-gamebar .seg-btn {
+  flex: 1;
+  min-height: 34px;
+  background: var(--gb-card) !important;
+  border: 1px solid var(--gb-line) !important;
+  border-radius: 10px !important;
+  color: var(--gb-text) !important;
+  text-align: center;
+}
+body.host-gamebar .seg-btn.active {
+  background: var(--gb-red-soft) !important;
+  border: 2px solid var(--gb-red) !important;
+  color: var(--gb-text) !important;
+}
+
+body.host-gamebar .cw-switch { background: var(--gb-card) !important; border: 1px solid var(--gb-line) !important; }
+body.host-gamebar .cw-switch-thumb { background: var(--gb-text2) !important; }
+body.host-gamebar .cw-switch.on { background: var(--gb-red-soft) !important; border: 1px solid var(--gb-red) !important; }
+body.host-gamebar .cw-switch.on .cw-switch-thumb { background: #fff !important; }
+
+body.host-gamebar .step-fill,
+body.host-gamebar .cc-fill { background: var(--gb-red) !important; opacity: 1; }
+body.host-gamebar .cc-track,
+body.host-gamebar .step-track { background: var(--gb-card) !important; border: 1px solid var(--gb-line) !important; }
+body.host-gamebar .hh-range,
+body.host-gamebar input[type="range"] { accent-color: var(--gb-red); }
+
+body.host-gamebar .hh-card-badge,
+body.host-gamebar .pill-badge {
+  background: transparent !important;
+  border: 0 !important;
+  color: var(--gb-text2) !important;
+  font-size: 11px;
+}
+body.host-gamebar .hh-card-badge.live,
+body.host-gamebar .pill-badge.live { color: var(--gb-text) !important; }
+body.host-gamebar .hh-card-badge.warn,
+body.host-gamebar .pill-badge.warn,
+body.host-gamebar .qam-target-card.uninjected .hh-card-badge { color: var(--gb-red) !important; }
+
+body.host-gamebar input[type="text"],
+body.host-gamebar input[type="number"],
+body.host-gamebar select,
+body.host-gamebar textarea {
+  background: var(--gb-card) !important;
+  border: 1px solid var(--gb-line) !important;
+  border-radius: 10px !important;
+  color: var(--gb-text) !important;
+}
+
+/* 次要文字 */
+body.host-gamebar .cw-row-sub,
+body.host-gamebar .qam-row-label,
+body.host-gamebar .xefg-mfg-note,
+body.host-gamebar .power-managed-note-text { color: var(--gb-text2) !important; }
+
+/* 焦点框：白色 2px 描边（手柄 / 键盘） */
+body.host-gamebar .gp-focused {
+  outline: 2px solid #ffffff !important;
+  outline-offset: 1px !important;
+  box-shadow: none !important;
+}
+
+body.host-gamebar .gp-btn-glyph,
+body.host-gamebar .gp-btn-glyph.a,
+body.host-gamebar .gp-btn-glyph.b,
+body.host-gamebar .gp-btn-glyph.x,
+body.host-gamebar .gp-btn-glyph.y,
+body.host-gamebar .keycap-pill {
+  background: transparent !important;
+  border: 1px solid var(--gb-line) !important;
+  color: var(--gb-text) !important;
+}
+
+/* Toast 不发光 */
+body.host-gamebar .toast-stack .toast { background: rgba(61, 68, 82, 0.96) !important; border: 1px solid var(--gb-line) !important; }
+
+/* ================== 首页 ================== */
+body.host-gamebar .gb-home {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+body.host-gamebar .gb-sliders { display: flex; flex-direction: column; gap: 10px; }
+
+/* 竖向滑条：横向的 step-slider 逆时针转 90°，沿用 #brightFill/#brightRange 等 id，亮度/音量逻辑不用改 */
+body.host-gamebar .gb-vslider {
+  --gb-vh: 176px;
+  position: relative;
+  width: 52px;
+  height: var(--gb-vh);
+  border-radius: 10px;
+  border: 1px solid var(--gb-line);
+  background: var(--gb-card);
+  overflow: hidden;
+  cursor: pointer;
+}
+body.host-gamebar .gb-vslider.is-disabled { opacity: 0.5; }
+body.host-gamebar .gb-vtrack {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  width: var(--gb-vh);
+  height: 52px;
+  transform-origin: 0 0;
+  transform: rotate(-90deg);
+}
+body.host-gamebar .gb-vfill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--gb-red); pointer-events: none; }
+body.host-gamebar .gb-vrange { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+body.host-gamebar .gb-vicon {
+  position: absolute;
+  left: 0; right: 0; bottom: 8px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  pointer-events: none;
+}
+body.host-gamebar .gb-vval { display: none; }
+
+body.host-gamebar .gb-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+
+body.host-gamebar .gb-row,
+body.host-gamebar .gb-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  background: var(--gb-card);
+  border: 1px solid var(--gb-line);
+  border-radius: 10px;
+  color: var(--gb-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+body.host-gamebar .gb-row:hover,
+body.host-gamebar .gb-tile:hover { background: var(--gb-card-hover); }
+
+body.host-gamebar .gb-fg-icon,
+body.host-gamebar .gb-row-icon { display: grid; place-items: center; width: 26px; height: 26px; flex-shrink: 0; color: #fff; }
+body.host-gamebar .gb-fg-icon img { width: 26px; height: 26px; border-radius: 6px; object-fit: cover; }
+body.host-gamebar .gb-fg-name,
+body.host-gamebar .gb-row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+body.host-gamebar .gb-fg-screen,
+body.host-gamebar .gb-row-status { font-size: 11px; color: var(--gb-text2); white-space: nowrap; }
+body.host-gamebar .gb-row-status.is-link { color: var(--gb-red); }
+body.host-gamebar .gb-row-status.is-link::after { content: " ›"; }
+
+body.host-gamebar .gb-card { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; padding: 8px 10px 10px; }
+body.host-gamebar .gb-card-title { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; }
+body.host-gamebar .gb-card-sub { font-size: 11px; color: var(--gb-text2); }
+
+body.host-gamebar .gb-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+body.host-gamebar .gb-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 84px;
+  padding: 8px 4px;
+  background: var(--gb-card);
+  border: 1px solid var(--gb-line);
+  border-radius: 10px;
+  color: var(--gb-text);
+  font: inherit;
+  cursor: pointer;
+}
+body.host-gamebar .gb-tile-icon { display: grid; place-items: center; color: #fff; }
+body.host-gamebar .gb-tile-status { font-size: 11px; line-height: 1.3; color: var(--gb-text2); min-height: 14px; }
+body.host-gamebar .gb-tile.is-off .gb-tile-status { color: var(--gb-red); }
+body.host-gamebar .gb-tile.is-on { background: var(--gb-red-soft); border: 2px solid var(--gb-red); }
+body.host-gamebar .gb-tile.is-on .gb-tile-status { color: var(--gb-text); }
+body.host-gamebar .gb-tile-name { font-size: 12px; }
+
+body.host-gamebar .gb-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 2px 0; font-size: 11px; color: var(--gb-text2); }
+body.host-gamebar .gb-key {
+  display: inline-grid; place-items: center; width: 16px; height: 16px;
+  border: 1px solid var(--gb-line); border-radius: 50%; font-size: 10px; color: var(--gb-text);
+}
+
+/* ================== 详细页外壳 ================== */
+body.host-gamebar .gb-detail { display: flex; flex-direction: column; gap: 8px; }
+body.host-gamebar .gb-detail-head { display: flex; align-items: center; gap: 10px; }
+body.host-gamebar .gb-back {
+  display: inline-flex; align-items: center; gap: 2px;
+  min-height: 32px; padding: 0 12px 0 6px;
+  background: var(--gb-card); border: 1px solid var(--gb-line); border-radius: 10px;
+  color: var(--gb-text); font: inherit; font-size: 12px; cursor: pointer;
+}
+body.host-gamebar .gb-detail-title { font-size: 14px; }
+body.host-gamebar .gb-detail-body .qam-body { padding: 0; }
+
+body.host-gamebar .gb-soon {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 40px 12px; color: var(--gb-text2); text-align: center;
+  background: var(--gb-card); border: 1px solid var(--gb-line); border-radius: 10px;
+}
+body.host-gamebar .gb-soon-icon { color: #fff; }
+body.host-gamebar .gb-soon strong { color: var(--gb-text); font-size: 14px; }
+
+/* ================== 浅色主题 ==================
+ * 目前只做深色：Game Bar 浅色主题下文字为白色但背景半透明偏亮，可读性靠 1px 白边 + 灰卡片底保证。 */

@@ -11,6 +11,8 @@
   const IS_GAMEBAR = new URLSearchParams(window.location.search).get("host") === "gamebar";
   document.body.classList.toggle("mode-qam", IS_QAM);
   document.body.classList.toggle("host-gamebar", IS_GAMEBAR);
+  document.documentElement.classList.toggle("host-gamebar", IS_GAMEBAR);
+  document.documentElement.classList.toggle("gb-solid", IS_GAMEBAR && new URLSearchParams(window.location.search).get("solid") === "1");
   document.body.classList.toggle("mode-console", !IS_QAM);
 
   const CONSOLE_TABS = ["handheld", "opti", "monitor", "controls", "plugins"];
@@ -343,7 +345,8 @@
     tab: "handheld",
     optiSubTab: "tune",
     settingsSubTab: "gamepad",
-    qamTab: "handheld",
+    qamTab: IS_GAMEBAR ? "home" : "handheld",
+    accAvailable: null,
     qamOptiSubView: "tune",
     libraryLayout: "posters",
     snapshot: null,
@@ -4997,7 +5000,193 @@ ${isPowerControlEnabled() ? `
   }
 
   // ---------------- QAM Overlay Views (Strictly <= 440px total width, Tab 1 Zero-Scroll) ----------------
+  // ---------------- Game Bar 小组件（host-gamebar）：Armoury Crate 风格首页 + 详细页外壳 ----------------
+  const GB_PAGE_TITLES = {
+    handheld: "总控",
+    opti: "超分插帧",
+    osd: "性能浮窗",
+    controls: "陀螺仪与设置",
+    plugins: "插件",
+    screens: "多屏分配"
+  };
+
+  function gbIcon(kind) {
+    const a = `viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"`;
+    switch (kind) {
+      case "sun": return `<svg ${a} width="20" height="20"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>`;
+      case "vol": return `<svg ${a} width="20" height="20"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`;
+      case "screens": return `<svg ${a}><rect x="2" y="5" width="12" height="9" rx="1.5"></rect><rect x="10" y="10" width="12" height="9" rx="1.5"></rect></svg>`;
+      case "osd": return `<svg ${a}><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M7 12l3-3 3 2 4-4M8 20h8"></path></svg>`;
+      case "opti": return `<svg ${a}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>`;
+      case "gyro": return `<svg ${a}><circle cx="12" cy="12" r="3"></circle><path d="M12 3a9 9 0 0 1 9 9M12 21a9 9 0 0 1-9-9"></path></svg>`;
+      case "plugins": return `<svg ${a}><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8z"></path></svg>`;
+      case "console": return `<svg ${a}><rect x="3" y="4" width="18" height="14" rx="2"></rect><path d="M8 21h8M12 18v3"></path></svg>`;
+      case "power": return `<svg ${a} width="20" height="20"><path d="M12 3v8"></path><path d="M6.3 6.3a8 8 0 1 0 11.4 0"></path></svg>`;
+      case "app": return `<svg ${a} width="20" height="20"><rect x="3" y="3" width="18" height="18" rx="4"></rect><path d="M9 9h6v6H9z"></path></svg>`;
+      case "back": return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>`;
+      default: return "";
+    }
+  }
+
+  function gbVSlider(idPrefix, value, min, icon, label, disabled) {
+    const pct = Math.max(min, Math.min(100, Number(value) || 0));
+    return `
+      <div class="gb-vslider ${disabled ? "is-disabled" : ""}" data-vslider="${idPrefix}" data-focusable="true" aria-label="${esc(label)}">
+        <div class="gb-vtrack">
+          <div id="${idPrefix}Fill" class="gb-vfill" style="width:${pct}%;"></div>
+          <input id="${idPrefix}Range" class="gb-vrange" type="range" min="${min}" max="100" step="1" value="${pct}" ${disabled ? "disabled" : ""} aria-label="${esc(label)}" />
+        </div>
+        <span class="gb-vicon" aria-hidden="true">${icon}</span>
+        <span id="${idPrefix}Val" class="gb-vval">${pct}</span>
+      </div>
+    `;
+  }
+
+  function renderGamebarHome() {
+    const snap = state.snapshot || {};
+    const sys = snap.systemControl || {};
+    const hw = sys.hardwareService || {};
+    const settings = snap.settings || {};
+    const powerCtl = isPowerControlEnabled();
+    const running = getRunningGame();
+    const target = running || getActiveGame();
+    const curTdp = settings.currentTdpWatts || 25;
+    const hzOptions = buildRefreshOptions(sys);
+    const activeRefreshVal = sys.isDynamicRefreshRate ? "drr" : String(sys.refreshRateHz || 120);
+    const resText = sys.screenWidth && sys.screenHeight ? formatResShort(`${sys.screenWidth}x${sys.screenHeight}`) : "";
+    const osdNames = ["关闭", "极简", "紧凑", "详细", "图表"];
+    const osdLevel = settings.overlayLevel ?? 0;
+    const gyro = getGyroSettings();
+    const gyroOn = !!(gyro && (gyro.mouseEnabled || gyro.dsuEnabled));
+    const pluginCount = (snap.plugins || []).filter((p) => p.enabled && p.isValid && (p.mount || []).includes("qam")).length;
+    const displayCount = (sys.displays && sys.displays.length) || sys.displayCount || 1;
+    const screenName = sys.foregroundScreenName || "";
+    const injected = !!target?.injection?.isInjected;
+    const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
+    const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
+
+    const tile = (go, icon, status, name, extra = "") => `
+      <button class="gb-tile ${extra}" data-gb-go="${go}" data-focusable="true">
+        <span class="gb-tile-icon">${gbIcon(icon)}</span>
+        <span class="gb-tile-status">${status}</span>
+        <span class="gb-tile-name">${name}</span>
+      </button>`;
+
+    return `
+      <div class="gb-home">
+        <div class="gb-sliders">
+          ${gbVSlider("bright", sys.brightnessPercent ?? 70, 5, gbIcon("sun"), "亮度", sys.brightnessSupported === false)}
+          ${gbVSlider("vol", sys.volumePercent ?? 50, 0, gbIcon("vol"), "音量", false)}
+        </div>
+        <div class="gb-main">
+          <button class="gb-row gb-fg" data-gb-go="handheld" data-focusable="true">
+            <span class="gb-fg-icon">${target?.coverImageUrl ? `<img src="${esc(target.coverImageUrl)}" alt="" onerror="this.style.display='none'" />` : gbIcon("app")}</span>
+            <span class="gb-fg-name">${running ? esc(running.title) : "桌面"}</span>
+            ${screenName ? `<span class="gb-fg-screen">${esc(screenName)}</span>` : ""}
+          </button>
+
+          ${powerCtl ? `
+            <button class="gb-row gb-power" data-gb-go="handheld" data-focusable="true">
+              <span class="gb-row-icon">${gbIcon("power")}</span>
+              <span class="gb-row-title">TDP</span>
+              <span class="gb-row-status">${curTdp}W · ${esc(resolveTdpSceneLabel(curTdp))}</span>
+            </button>
+          ` : (state.accAvailable ? `
+            <button class="gb-row gb-power" data-gb-acc="true" data-focusable="true">
+              <span class="gb-row-icon">${gbIcon("power")}</span>
+              <span class="gb-row-title">功耗与风扇</span>
+              <span class="gb-row-status is-link">开启 Armoury Crate SE</span>
+            </button>
+          ` : "")}
+
+          <div class="gb-card gb-refresh">
+            <div class="gb-card-title"><span>刷新率</span>${resText ? `<span class="gb-card-sub">${esc(resText)}</span>` : ""}</div>
+            ${renderSegmented("data-refresh-hz", hzOptions, activeRefreshVal, "compact full")}
+          </div>
+
+          <div class="gb-grid">
+            ${tile("screens", "screens", `<span>${displayCount}</span> <span>块屏幕</span>`, "多屏分配")}
+            ${tile("osd", "osd", osdLevel > 0 ? esc(osdNames[osdLevel] || "开启") : "关闭", "性能浮窗", osdLevel > 0 ? "is-on" : "is-off")}
+            ${tile("opti", "opti", target ? (injected ? "已注入" : "未注入") : "无游戏", "超分插帧", injected ? "is-on" : "is-off")}
+            ${tile("controls", "gyro", gyroOn ? "开" : "关", "陀螺仪", gyroOn ? "is-on" : "is-off")}
+            ${tile("plugins", "plugins", `<span>${pluginCount}</span>`, "插件")}
+            <button class="gb-tile" data-gb-console="true" data-focusable="true">
+              <span class="gb-tile-icon">${gbIcon("console")}</span>
+              <span class="gb-tile-status">&nbsp;</span>
+              <span class="gb-tile-name">主控台</span>
+            </button>
+          </div>
+
+          <div class="gb-foot">
+            <span class="gb-foot-stat">APU ${apu} · ${temp}</span>
+            <span class="gb-foot-keys"><span class="gb-key">A</span> <span>进入</span> · <span class="gb-key">B</span> <span>返回</span></span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderGamebarScreens() {
+    return `
+      <div class="qam-body">
+        <div class="gb-soon">
+          <span class="gb-soon-icon">${gbIcon("screens")}</span>
+          <strong>即将推出</strong>
+          <span>多屏分配功能还在开发中</span>
+        </div>
+      </div>
+    `;
+  }
+
   function renderQamView() {
+    if (!IS_GAMEBAR) return renderQamViewInner();
+    if (state.qamTab === "home") return renderGamebarHome();
+    const title = GB_PAGE_TITLES[state.qamTab] || "";
+    const body = state.qamTab === "screens" ? renderGamebarScreens() : renderQamViewInner();
+    return `
+      <div class="gb-detail">
+        <div class="gb-detail-head">
+          <button class="gb-back" data-gb-back="true" data-focusable="true">${gbIcon("back")}<span>首页</span></button>
+          <strong class="gb-detail-title">${title}</strong>
+        </div>
+        <div class="gb-detail-body">${body}</div>
+      </div>
+    `;
+  }
+
+  function bindGamebarEvents() {
+    document.querySelectorAll("[data-gb-go]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.qamTab = el.dataset.gbGo;
+        state.activePluginId = null;
+        state.qamOptiSubView = "tune";
+        state.focusIndex = 0;
+        render();
+      });
+    });
+    document.querySelectorAll("[data-gb-back]").forEach((el) => {
+      el.addEventListener("click", () => gamebarGoHome());
+    });
+    document.querySelector("[data-gb-console]")?.addEventListener("click", () => rpc("showConsole").catch(() => {}));
+    document.querySelector("[data-gb-acc]")?.addEventListener("click", async () => {
+      try {
+        const res = await rpc("armouryCrate", { action: "launch" });
+        if (!res?.launched) showToast("未找到 Armoury Crate SE", "error");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  function gamebarGoHome() {
+    state.qamTab = "home";
+    state.activePluginId = null;
+    state.qamOptiSubView = "tune";
+    state.focusIndex = 0;
+    render();
+  }
+
+  function renderQamViewInner() {
     const snap = state.snapshot || {};
     const sys = snap.systemControl || {};
     const hw = sys.hardwareService || {};
@@ -5617,6 +5806,21 @@ ${powerCtl ? `
     const legend = document.getElementById("gamepadLegend");
     if (!legend) return;
 
+    if (IS_GAMEBAR) {
+      const sys = state.snapshot?.systemControl || {};
+      const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
+      const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
+      legend.innerHTML = state.qamTab === "home" ? "" : `
+        <div class="legend-group"><span id="gbLegendStat">APU ${apu} · ${temp}</span></div>
+        <div class="legend-group">
+          <span class="legend-item"><span class="gp-btn-glyph a">A</span>进入</span>
+          <span class="legend-item"><span class="gp-btn-glyph b">B</span>返回</span>
+          <span class="legend-item"><span class="keycap-pill">LB/RB</span>切换</span>
+        </div>
+      `;
+      return;
+    }
+
     if (IS_QAM) {
       const inGamePicker = state.qamTab === "opti" && state.qamOptiSubView === "games";
       const showXInject = state.qamTab === "opti" && !inGamePicker;
@@ -5668,7 +5872,7 @@ ${powerCtl ? `
 
     const rail = document.getElementById("qamRail");
     if (rail) {
-      rail.classList.toggle("hidden", !IS_QAM);
+      rail.classList.toggle("hidden", !IS_QAM || IS_GAMEBAR);
       rail.querySelectorAll(".qam-rail-btn").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.qamTab === state.qamTab);
       });
@@ -5773,6 +5977,7 @@ ${powerCtl ? `
     localizeSubtree(document.getElementById("gamepadLegend"));
     window.HD_I18N?.localizeChrome();
     bindViewEvents();
+    if (IS_GAMEBAR) bindGamebarEvents();
     bindPluginViewEvents();
     syncGyroLivePolling();
     applySpatialFocus(false);
@@ -9504,12 +9709,24 @@ ${powerCtl ? `
     if (!items.length) return;
 
     const curr = items[state.focusIndex] || items[0];
+    if (curr.dataset?.vslider && (dir === "UP" || dir === "DOWN")) {
+      // 竖向滑条：上/下调节数值，左右才离开
+      const range = curr.querySelector("input[type=range]");
+      if (range && !range.disabled) {
+        const next = Number(range.value) + (dir === "UP" ? 5 : -5);
+        const v = Math.max(Number(range.min), Math.min(100, next));
+        range.value = String(v);
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+        range.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return;
+    }
     const cr = curr.getBoundingClientRect();
     const cx = cr.left + cr.width / 2;
     const cy = cr.top + cr.height / 2;
 
     if (dir === "UP" || dir === "DOWN") {
-      const inQamBody = IS_QAM && cx > 52;
+      const inQamBody = IS_QAM && !IS_GAMEBAR && cx > 52;
       const candidates = [];
       items.forEach((cand, idx) => {
         if (idx === state.focusIndex) return;
@@ -9626,6 +9843,8 @@ ${powerCtl ? `
           state.qamOptiSubView = "tune";
           state.focusIndex = 0;
           render();
+        } else if (IS_GAMEBAR) {
+          if (state.qamTab !== "home") gamebarGoHome();
         } else if (IS_QAM) {
           rpc("hideQam");
         }
@@ -9642,7 +9861,12 @@ ${powerCtl ? `
       case "RB":
         if (!modalOpen) {
           const step = action === "RB" ? 1 : -1;
-          if (IS_QAM) {
+          if (IS_GAMEBAR) {
+            if (!QAM_TABS.includes(state.qamTab)) break;
+            state.activePluginId = null;
+            state.qamTab = QAM_TABS[(QAM_TABS.indexOf(state.qamTab) + step + QAM_TABS.length) % QAM_TABS.length];
+            state.focusIndex = 0;
+          } else if (IS_QAM) {
             state.qamTab = QAM_TABS[(QAM_TABS.indexOf(state.qamTab) + step + QAM_TABS.length) % QAM_TABS.length];
             state.focusIndex = Math.max(0, QAM_TABS.indexOf(state.qamTab));
           } else {
@@ -10276,6 +10500,11 @@ ${powerCtl ? `
   document.addEventListener("visibilitychange", () => syncGyroLivePolling());
 
   (async function boot() {
+    if (IS_GAMEBAR) {
+      rpc("armouryCrate", { action: "probe" })
+        .then((r) => { state.accAvailable = !!r?.available; if (state.qamTab === "home") render(); })
+        .catch(() => {});
+    }
     try {
       const snap = await rpc("getSnapshot");
       applySnapshot(snap);
