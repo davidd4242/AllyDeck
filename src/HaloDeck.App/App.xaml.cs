@@ -93,7 +93,7 @@ public partial class App : System.Windows.Application
             bool acquired = false;
             for (int attempt = 0; attempt < (relaunchWaitPid > 0 ? 25 : 1); attempt++)
             {
-                _singleInstanceMutex = new Mutex(true, "HaloDeck.SingleInstance.Mutex", out bool isNew);
+                _singleInstanceMutex = new Mutex(true, "AllyDeck.SingleInstance.Mutex", out bool isNew);
                 if (isNew)
                 {
                     acquired = true;
@@ -110,8 +110,8 @@ public partial class App : System.Windows.Application
             if (!acquired)
             {
                 System.Windows.MessageBox.Show(
-                    "HaloDeck 已在后台运行，可通过右下角托盘图标或组合键 (Select + RB / Ctrl+Alt+O) 呼出。",
-                    "HaloDeck",
+                    "AllyDeck 已在后台运行，可通过右下角托盘图标或组合键 (Select + RB / Ctrl+Alt+O) 呼出。",
+                    "AllyDeck",
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
                 Shutdown(0);
@@ -172,7 +172,7 @@ public partial class App : System.Windows.Application
         _overlayHudWindow = new OverlayHudWindow();
 
         // Hidden HWND host ensures global RegisterHotKey works even while both windows are hidden in tray
-        var hostParams = new HwndSourceParameters("HaloDeckHotkeyHost")
+        var hostParams = new HwndSourceParameters("AllyDeckHotkeyHost")
         {
             Width = 0,
             Height = 0,
@@ -1064,7 +1064,7 @@ public partial class App : System.Windows.Application
         {
             if (_bridge is not null) _ = _bridge.SendInsertKeyToGameAsync();
         });
-        _trayExitItem = new System.Windows.Forms.ToolStripMenuItem("退出 HaloDeck", null, (_, _) => Dispatcher.Invoke(ShutdownApplication));
+        _trayExitItem = new System.Windows.Forms.ToolStripMenuItem("退出 AllyDeck", null, (_, _) => Dispatcher.Invoke(ShutdownApplication));
 
         menu.Items.Add(_trayOpenConsoleItem);
         menu.Items.Add(_trayToggleQamItem);
@@ -1082,7 +1082,7 @@ public partial class App : System.Windows.Application
         _trayIcon = new System.Windows.Forms.NotifyIcon
         {
             Icon = appTrayIcon,
-            Text = "HaloDeck · GPD Win 5 掌机全能中控",
+            Text = "AllyDeck · 掌机全能中控",
             Visible = true,
             ContextMenuStrip = menu
         };
@@ -1099,8 +1099,8 @@ public partial class App : System.Windows.Application
         if (_trayToggleMouseItem is not null) _trayToggleMouseItem.Text = isEn ? "Toggle Gamepad Mouse Mode" : "切换手柄桌面鼠标模式";
         if (_trayResumeFrozenItem is not null) _trayResumeFrozenItem.Text = isEn ? "Resume Frozen Games" : "解冻恢复游戏冰箱进程";
         if (_traySendInsertItem is not null) _traySendInsertItem.Text = isEn ? "Send Insert to Game" : "向当前游戏发送 Insert 键";
-        if (_trayExitItem is not null) _trayExitItem.Text = isEn ? "Exit HaloDeck" : "退出 HaloDeck";
-        if (_trayIcon is not null) _trayIcon.Text = isEn ? "HaloDeck · Handheld Control Center" : "HaloDeck · GPD Win 5 掌机全能中控";
+        if (_trayExitItem is not null) _trayExitItem.Text = isEn ? "Exit AllyDeck" : "退出 AllyDeck";
+        if (_trayIcon is not null) _trayIcon.Text = isEn ? "AllyDeck · Handheld Control Center" : "AllyDeck · 掌机全能中控";
     }
 
     private void ShutdownApplication() => ShutdownApplicationWithCode(0);

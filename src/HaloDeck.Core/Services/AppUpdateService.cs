@@ -42,11 +42,11 @@ public sealed class StagedAppUpdate
 /// </summary>
 public sealed class AppUpdateService : IDisposable
 {
-    public const string ReleasesAtomUrl = "https://github.com/Lokilankaaa/HaloDeck/releases.atom";
-    public const string LatestReleaseWebUrl = "https://github.com/Lokilankaaa/HaloDeck/releases/latest";
-    public const string LatestReleaseApiUrl = "https://api.github.com/repos/Lokilankaaa/HaloDeck/releases/latest";
-    public const string ReleasesListApiUrl = "https://api.github.com/repos/Lokilankaaa/HaloDeck/releases?per_page=10";
-    public const string ReleasesPageUrl = "https://github.com/Lokilankaaa/HaloDeck/releases";
+    public const string ReleasesAtomUrl = "https://github.com/davidd4242/AllyDeck/releases.atom";
+    public const string LatestReleaseWebUrl = "https://github.com/davidd4242/AllyDeck/releases/latest";
+    public const string LatestReleaseApiUrl = "https://api.github.com/repos/davidd4242/AllyDeck/releases/latest";
+    public const string ReleasesListApiUrl = "https://api.github.com/repos/davidd4242/AllyDeck/releases?per_page=10";
+    public const string ReleasesPageUrl = "https://github.com/davidd4242/AllyDeck/releases";
 
     private const long MaxUpdateZipBytes = 350L * 1024L * 1024L;
     private static readonly Regex Sha256HexRegex = new(@"\b[a-fA-F0-9]{64}\b", RegexOptions.Compiled);
@@ -181,7 +181,7 @@ public sealed class AppUpdateService : IDisposable
             string notes = StripHtmlToPlainText(rawHtml);
             string htmlUrl = PluginRegistryClient.IsAllowedHttpsUrl(linkHref)
                 ? linkHref
-                : $"https://github.com/Lokilankaaa/HaloDeck/releases/tag/{Uri.EscapeDataString(tag)}";
+                : $"https://github.com/davidd4242/AllyDeck/releases/tag/{Uri.EscapeDataString(tag)}";
 
             var candidate = BuildInfoFromTag(normalizedCurrent, tag, title, notes, htmlUrl, updated, isPre);
             if (best is null || CompareVersions(candidate.LatestVersion, best.LatestVersion) > 0)
@@ -204,7 +204,7 @@ public sealed class AppUpdateService : IDisposable
     {
         string latestVer = NormalizeVersionTag(tagName);
         string escapedTag = Uri.EscapeDataString(tagName);
-        string dlBase = $"https://github.com/Lokilankaaa/HaloDeck/releases/download/{escapedTag}";
+        string dlBase = $"https://github.com/davidd4242/AllyDeck/releases/download/{escapedTag}";
         return new AppUpdateInfo
         {
             CurrentVersion = normalizedCurrent,

@@ -1,4 +1,4 @@
-/* HaloDeck English (en-US) Locale Dictionary — Concise Handheld Gaming UI Copy */
+/* AllyDeck English (en-US) Locale Dictionary — Concise Handheld Gaming UI Copy */
 (function () {
   "use strict";
 
@@ -11,7 +11,7 @@
   window.HALODECK_I18N_LOCALES["en-US"] = {
     exact: {
       // Document & Top Bar
-      "HaloDeck · 掌机全能控制中心": "HaloDeck · Handheld Control Center",
+      "AllyDeck · 掌机全能控制中心": "AllyDeck · Handheld Control Center",
       "前往更新与诊断": "Open Updates & Diagnostics",
       "主功能导航": "Main Navigation",
       "LB 向左切换": "LB Previous Tab",
@@ -647,7 +647,7 @@
       "呼出屏幕键盘": "Open Keyboard",
       "机身切换鼠标键呼出侧栏": "Mouse-Toggle Key Opens QAM",
       "切换鼠标键呼出侧栏": "Mouse Key Opens QAM",
-      "短按机身切换鼠标键直接呼出或收起 HaloDeck 快捷侧栏，不占用手柄 Menu 键": "Short-press handheld Mouse-Toggle key to open/close QAM without taking Menu",
+      "短按机身切换鼠标键直接呼出或收起 AllyDeck 快捷侧栏，不占用手柄 Menu 键": "Short-press handheld Mouse-Toggle key to open/close QAM without taking Menu",
       "机身键盘键呼出屏幕键盘": "Keyboard Key Opens OSK",
       "按下机身键盘键时呼出 Windows 触摸与手柄虚拟键盘": "Press handheld Keyboard key to summon Windows touch / gamepad OSK",
       "侧栏开启时屏蔽游戏后台手柄": "Mute Game Input While QAM Open",
@@ -725,14 +725,14 @@
       "点击移除": "Click to remove",
       "依次点选下方手柄键或全键盘按键，自由拼接最多 4 键组合宏": "Tap gamepad or keyboard keys below to build up to a 4-key combo",
       "清空已选": "Clear",
-      "F13（HaloDeck 侧边栏）": "F13 (HaloDeck QAM)",
-      "F14（HaloDeck 性能 OSD）": "F14 (HaloDeck HUD)",
+      "F13（AllyDeck 侧边栏）": "F13 (AllyDeck QAM)",
+      "F14（AllyDeck 性能 OSD）": "F14 (AllyDeck HUD)",
       "F17（体感触发）": "F17 (Gyro Trigger)",
       "Insert（呼出插件菜单）": "Insert (Upscaler Menu)",
       "PrintScreen（截图）": "PrintScreen",
-      "F13 (HaloDeck 侧栏)": "F13 (HaloDeck QAM)",
+      "F13 (AllyDeck 侧栏)": "F13 (AllyDeck QAM)",
       "F15 (OptiScaler 菜单)": "F15 (OptiScaler Menu)",
-      "F16 (HaloDeck 主界面)": "F16 (HaloDeck Console)",
+      "F16 (AllyDeck 主界面)": "F16 (AllyDeck Console)",
       "F17 (体感触发)": "F17 (Gyro Trigger)",
       "LShift (冲刺)": "LShift (Sprint)",
       "Space (跳跃/确认)": "Space (Jump)",
@@ -795,7 +795,7 @@
       "重载配置": "Reload Config",
 
       // Settings Sub-Tab 3: Components & Licenses
-      "查看 HaloDeck 使用的底层驱动、开源超分组件状态与开源协议致谢": "Inspect drivers, open-source upscaling components, and license attributions",
+      "查看 AllyDeck 使用的底层驱动、开源超分组件状态与开源协议致谢": "Inspect drivers, open-source upscaling components, and license attributions",
       "打开组件目录": "Open Folder",
       "检查组件更新": "Check Updates",
       "硬件控制驱动": "Hardware Control Drivers",
@@ -913,7 +913,7 @@
       // Settings Sub-Tab 5: Community & Support
       "关注开源项目进展、参与问题讨论与查看实机调优视频": "Follow open-source progress, join discussions, and watch real handheld benchmarks",
       "开源 · 免费 · 为掌机玩家而生": "Open Source · Free · Built for Handheld Gamers",
-      "HaloDeck 遵循 MIT 开源协议持续迭代，所有功耗调优、FSR 4 / XeFG 超分部署与社区插件沙箱均永久免费开放。欢迎在 GitHub 点亮 Star、提交反馈或共同参与贡献。": "HaloDeck is MIT-licensed and 100% free forever — including TDP tuning, FSR 4 / XeFG deployment, and the community plugin sandbox. Star us on GitHub, share feedback, or contribute!",
+      "HaloDeck 遵循 MIT 开源协议持续迭代，所有功耗调优、FSR 4 / XeFG 超分部署与社区插件沙箱均永久免费开放。欢迎在 GitHub 点亮 Star、提交反馈或共同参与贡献。": "AllyDeck is MIT-licensed and 100% free forever — including TDP tuning, FSR 4 / XeFG deployment, and the community plugin sandbox. Star us on GitHub, share feedback, or contribute!",
       "MIT 开源协议": "MIT License",
       "永久免费 · 无广告": "Free Forever · No Ads",
       "本地运行 · 零遥测": "Local Only · Zero Telemetry",
@@ -974,7 +974,7 @@
       "第三方社区源": "3rd-Party Source",
       "包含社区第三方源（非官方）": "Community Feeds (Unverified)",
       "社区第三方 · 非官方": "Community · Unverified",
-      "已开启社区第三方插件源检索：标注「社区第三方 · 非官方」的插件由外部作者独立维护，HaloDeck 不保证其纯净性、安全性或反作弊兼容性，请自行审查源码与权限后按需安装。": "Community third-party feeds enabled: plugins marked \"Community · Unverified\" are maintained independently by external authors. HaloDeck does not audit or guarantee their purity, safety, or anti-cheat compatibility — install at your own risk.",
+      "已开启社区第三方插件源检索：标注「社区第三方 · 非官方」的插件由外部作者独立维护，AllyDeck 不保证其纯净性、安全性或反作弊兼容性，请自行审查源码与权限后按需安装。": "Community third-party feeds enabled: plugins marked \"Community · Unverified\" are maintained independently by external authors. AllyDeck does not audit or guarantee their purity, safety, or anti-cheat compatibility — install at your own risk.",
       "已开启社区第三方插件源检索（非官方，请自行核验风险）": "Community third-party feeds enabled (unverified — install at your own risk)",
       "已关闭社区第三方插件源，仅显示官方纯净商店与手动订阅源": "Community third-party feeds disabled — showing Official Store & custom feeds only",
       "单机修改器类插件，仅限单机游玩，切勿用于联机/反作弊游戏": "Single-player trainer plugin only — never use in online or anti-cheat games",
@@ -1040,12 +1040,12 @@
       "自定义界面皮肤": "Custom UI Theme",
       "安全覆写白名单 CSS 主题变量，停用或卸载自动恢复原样。": "Override allowlisted CSS theme tokens; auto-restores when disabled.",
       "独立后端进程": "Local Backend Process",
-      "运行隔离的本地子进程（随主程序退出销毁），具备本地脚本/程序执行能力。": "Runs an isolated local subprocess (closed with HaloDeck).",
+      "运行隔离的本地子进程（随主程序退出销毁），具备本地脚本/程序执行能力。": "Runs an isolated local subprocess (closed with AllyDeck).",
       "向游戏发送功能键": "Send Function Keys",
       "向前台游戏发送白名单功能键（Insert / Home / End / F1–F12）。": "Send allowlisted keys (Insert / Home / End / F1–F12) to foreground game.",
 
       // Plugin Modals & App Update Modal & Diagnostics Modal
-      "该插件由第三方社区开发者提供，并非 HaloDeck 官方内置功能。启用后请自行甄别其来源与用途，切勿在联机反作弊游戏中使用违规工具。": "This plugin is built by a third-party developer, not HaloDeck. Verify its source before enabling and never use unauthorized tools in anti-cheat online games.",
+      "该插件由第三方社区开发者提供，并非 AllyDeck 官方内置功能。启用后请自行甄别其来源与用途，切勿在联机反作弊游戏中使用违规工具。": "This plugin is built by a third-party developer, not AllyDeck. Verify its source before enabling and never use unauthorized tools in anti-cheat online games.",
       "该插件申请的权限：": "Requested Permissions:",
       "我已知晓风险并启用": "Accept Risk & Enable",
       "独立后端进程运行中": "Backend process running",
@@ -1060,14 +1060,14 @@
       "未声明（仅 HTTPS 传输）": "Not declared (HTTPS only)",
       "无需任何特殊系统权限（纯展示沙箱）。": "Requires no special permissions (pure UI sandbox).",
       "插件自定义权限声明。": "Custom plugin permission.",
-      "HaloDeck 在线检查与自我更新": "HaloDeck Online Updater",
+      "AllyDeck 在线检查与自我更新": "AllyDeck Online Updater",
       "尚未检查": "Not Checked",
       "通道：含测试版 (-rc)": "Channel: Beta (-rc)",
       "通道：仅正式版": "Channel: Stable",
       "SHA-256 校验通过，正在重启原地更新...": "SHA-256 verified, restarting to apply update...",
       "点击下方「立即检查更新」即可获取最新版本；如需切换下载加速线路，可前往「设置 → 更新与诊断」配置全局镜像。": "Click \"Check Updates\" below to look for a new release, or configure a download mirror in Settings → Updates & Diagnostics.",
       "前往 Release 页面 ↗": "Open Releases ↗",
-      "当前尚未通过 HaloDeck 写入注入清单。": "No HaloDeck injection manifest found for this game.",
+      "当前尚未通过 AllyDeck 写入注入清单。": "No AllyDeck injection manifest found for this game.",
       "OptiScaler.ini 内容预览": "OptiScaler.ini Preview",
       "尚未生成 OptiScaler.ini（请先点击「一键注入推荐配置」）": "OptiScaler.ini not generated yet (click One-Click Inject first).",
       "OptiScaler.log 最近输出": "Recent OptiScaler.log Output",
@@ -1378,8 +1378,8 @@
       [/^GPDTool: 运行中\(管理员\)$/, "GPDTool: Running (Admin)"],
       [/^GPDTool: 运行中$/, "GPDTool: Running"],
       [/^GPDTool: 未运行$/, "GPDTool: Stopped"],
-      [/^HaloDeck: 管理员$/, "HaloDeck: Admin"],
-      [/^HaloDeck: 标准权限$/, "HaloDeck: Standard"],
+      [/^AllyDeck: 管理员$/, "AllyDeck: Admin"],
+      [/^AllyDeck: 标准权限$/, "AllyDeck: Standard"],
       [/^(管理员权限|标准用户权限) · v(.+)$/, (_, p, v) => `${p === "管理员权限" ? "Administrator" : "Standard User"} · v${v}`],
       [/^v(\d+) · SMU (就绪|待机) · EC (就绪|待机)$/, (_, v, s, e) => `v${v} · SMU ${s === "就绪" ? "Ready" : "Idle"} · EC ${e === "就绪" ? "Ready" : "Idle"}`],
       [/^(.+) GB 专用显存 · (.+) GB 统一内存$/, "$1 GB Dedicated VRAM · $2 GB Unified RAM"],
