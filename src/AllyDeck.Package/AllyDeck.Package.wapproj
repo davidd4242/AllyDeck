@@ -48,7 +48,7 @@
   <!--
     HaloDeck.exe 的自包含发布输出（含 WebUI）。不直接 ProjectReference HaloDeck.App.csproj，
     以免把 x64 / RID 设置强加给 HaloDeck.sln 的普通构建；CI（allydeck-msix.yml）先执行：
-      dotnet publish src/HaloDeck.App/HaloDeck.App.csproj -c Release -r win-x64 --self-contained true -o src/AllyDeck.Package/HaloDeck
+      dotnet publish src/HaloDeck.App/HaloDeck.App.csproj (Release, win-x64, self-contained) 输出到 src/AllyDeck.Package/HaloDeck
     小组件也直接读取包内的 HaloDeck\WebUI，不维护第二份前端文件。
   -->
   <ItemGroup>
