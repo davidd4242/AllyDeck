@@ -10,6 +10,27 @@
   window.HALODECK_I18N_LOCALES = window.HALODECK_I18N_LOCALES || {};
   window.HALODECK_I18N_LOCALES["en-US"] = {
     exact: {
+      // Opti regroup (Game Bar)
+      "① 超分辨率": "① Super Resolution",
+      "② 帧生成（插帧）": "② Frame Generation",
+      "③ 帧率上限": "③ FPS Cap",
+      "④ 垂直同步": "④ VSync",
+      "降低渲染分辨率再放大，提帧": "Render lower, upscale, gain FPS",
+      "已关闭 · 原生分辨率渲染": "Off · native resolution",
+      "在真实帧之间补帧": "Insert frames between real ones",
+      "关闭": "Off",
+      "FSR4 Lite": "FSR4 Lite",
+      "FSR3.1": "FSR3.1",
+      "插帧倍率": "FG Multiplier",
+      "动态多帧 DMFG": "Dynamic MFG (DMFG)",
+      "DMFG 目标帧率": "DMFG Target FPS",
+      "自动": "Auto",
+      "不限": "Off",
+      "防撕裂": "Anti-tearing",
+      "跟随游戏": "Follow Game",
+      "关闭 (原生分辨率)": "Off (Native Resolution)",
+      "原生分辨率": "Native Resolution",
+      "超分和插帧都已关闭，无需注入": "Upscaling and frame gen are both off; nothing to inject",
       // Document & Top Bar
       "AllyDeck · 掌机全能控制中心": "AllyDeck · Handheld Control Center",
       "前往更新与诊断": "Open Updates & Diagnostics",
@@ -1247,6 +1268,13 @@
     },
 
     patterns: [
+      [/^按目标帧率自动在 1X–(\d)X 间切换$/, "Auto-switch between 1X–$1X by target FPS"],
+      [/^将注入：(.+)$/, (_, r) => "Will inject: " + r
+        .replace(/仅插帧/g, "FG only").replace(/仅超分/g, "Upscaling only").replace(/ 超分 \+ /g, " upscaling + ")
+        .replace(/（DMFG 自动）/g, " (DMFG auto)").replace(/（DMFG (\d+)）/g, " (DMFG $1)")
+        .replace(/不限帧/g, "Uncapped").replace(/(\d+) 帧/g, "$1 FPS cap")
+        .replace(/防撕裂/g, "Anti-tearing").replace(/跟随游戏/g, "Follow game").replace(/垂直同步关闭/g, "VSync off")
+        .replace(/（/g, " (").replace(/）/g, ")")],
       // Multi-handheld dynamic GPU & compatibility labels (specific sentences first!)
       [/^掌机游玩建议关闭睿频，降低发热并将功耗预算优先分配给 (.+) 核显$/, "Disable boost on handheld to cut heat and shift power budget to the $1 iGPU"],
       [/^(.+) 推荐 FSR 4\.1\.2；追求更高帧可选 Lite$/, "FSR 4.1.2 recommended for $1; Lite for higher base FPS"],

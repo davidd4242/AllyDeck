@@ -1322,8 +1322,8 @@
   function formatConfigSummary(cfg, compact = false) {
     if (!cfg) return compact ? "已注入" : "OptiScaler 已生效";
     const srLabels = compact
-      ? { fsr4_int8: "FSR4", fsr4_int8_lite: "4 Lite", xess: "XeSS", fsr31: "FSR3.1" }
-      : { fsr4_int8: "FSR 4.1.2", fsr4_int8_lite: "FSR 4.1.2 Lite", xess: "XeSS 2.0", fsr31: "FSR 3.1" };
+      ? { native: "原生", fsr4_int8: "FSR4", fsr4_int8_lite: "4 Lite", xess: "XeSS", fsr31: "FSR3.1", fsr3: "FSR3.1" }
+      : { native: "原生分辨率", fsr4_int8: "FSR 4.1.2", fsr4_int8_lite: "FSR 4.1.2 Lite", xess: "XeSS 2.0", fsr31: "FSR 3.1", fsr3: "FSR 3.1" };
     const fgLabels = { xefg: "XeFG", optifg: "OptiFG", nukems: "Nukem", nofg: "无插帧" };
     const sr = srLabels[cfg.srMode] || cfg.srMode || "FSR";
     let fg = fgLabels[cfg.fgType] || cfg.fgType || "XeFG";
@@ -1810,6 +1810,9 @@
     state._userModifiedConfig = true;
     state.config.srMode = srMode;
     switch (srMode) {
+      case "native":
+        // 关闭超分：保留现有上游缩放器字段，由后端按 srMode=native 处理
+        break;
       case "fsr4_int8":
       case "fsr4_int8_lite":
         state.config.dx12Upscaler = "ffx";
@@ -4626,6 +4629,7 @@ ${isPowerControlEnabled() ? `
                   <span class="cw-row-sub">${esc(getShortGpuName())} 推荐 FSR 4.1.2；追求更高帧可选 Lite</span>
                 </div>
                 ${renderSegmented("data-sr-mode", [
+                  { value: "native", label: "关闭 (原生分辨率)" },
                   { value: "fsr4_int8", label: "FSR 4.1.2" },
                   { value: "fsr4_int8_lite", label: "4.1.2 Lite" },
                   { value: "xess", label: "XeSS 2.0" },
@@ -5186,6 +5190,118 @@ ${isPowerControlEnabled() ? `
     render();
   }
 
+  // ---- Game Bar「超分插帧」分组渲染（超分 / 插帧 / 帧率上限 / 垂直同步，各带标题） ----
+  function gbNothingToInject(cfg) {
+    return (cfg.srMode || "fsr4_int8") === "native" && (cfg.fgType || "xefg") === "nofg";
+  }
+
+  function gbInjectSummary(cfg) {
+    if (gbNothingToInject(cfg)) return "超分和插帧都已关闭，无需注入";
+    const srNames = { fsr4_int8: "FSR4", fsr4_int8_lite: "FSR4 Lite", xess: "XeSS", fsr31: "FSR3.1", fsr3: "FSR3.1" };
+    const fgType = cfg.fgType || "xefg";
+    const srOn = (cfg.srMode || "fsr4_int8") !== "native";
+    const fgOn = fgType !== "nofg";
+    let fgName = "";
+    if (fgType === "xefg") {
+      const mult = Math.min(4, Math.max(2, Number(cfg.xeFgMultiplier) || 2));
+      fgName = `XeFG ${mult}X`;
+      if (cfg.xeFgDynamicMfg) {
+        const t = Number(cfg.xeFgDynamicTargetFps) || 0;
+        fgName += t >= 10 ? `（DMFG ${t}）` : "（DMFG 自动）";
+      }
+    } else if (fgType === "optifg") {
+      fgName = "OptiFG";
+    } else {
+      fgName = fgType;
+    }
+    const srName = srNames[cfg.srMode] || cfg.srMode;
+    let head;
+    if (srOn && fgOn) head = `${srName} 超分 + ${fgName}`;
+    else if (srOn) head = `仅超分（${srName}）`;
+    else head = `仅插帧（${fgName}）`;
+    const cap = Number(cfg.framerateLimit) > 0 ? `${cfg.framerateLimit} 帧` : "不限帧";
+    const vs = { on: "防撕裂", auto: "跟随游戏", off: "垂直同步关闭" }[cfg.vsyncMode || "on"] || "防撕裂";
+    return `将注入：${head} · ${cap} · ${vs}`;
+  }
+
+  // 分段按钮：offValue 命中且被选中时用灰色，其它选中项用红色
+  function renderGbSeg(attr, options, current, offValue = null) {
+    return `
+      <div class="gb-seg">
+        ${options.map((o) => {
+          const on = String(current) === String(o.value);
+          const off = on && offValue !== null && String(o.value) === String(offValue);
+          return `<button class="gb-seg-btn ${on ? "is-on" : ""} ${off ? "is-off" : ""}" ${attr}="${esc(o.value)}" role="radio" aria-checked="${on}" data-focusable="true">${esc(o.label)}</button>`;
+        }).join("")}
+      </div>`;
+  }
+
+  function renderGbGroup(title, hint, body, extraClass = "") {
+    return `
+      <div class="gb-opti-group ${extraClass}">
+        <div class="gb-opti-head"><strong class="gb-opti-title">${esc(title)}</strong>${hint ? `<span class="gb-opti-hint">${esc(hint)}</span>` : ""}</div>
+        ${body}
+      </div>`;
+  }
+
+  function renderGbOptiGroups(cfg) {
+    const sr = cfg.srMode || "fsr4_int8";
+    const fg = cfg.fgType || "xefg";
+    const mult = Math.min(4, Math.max(2, Number(cfg.xeFgMultiplier) || 2));
+    const dmfg = !!cfg.xeFgDynamicMfg;
+    const dmfgTarget = (Number(cfg.xeFgDynamicTargetFps) || 0) >= 10 ? Number(cfg.xeFgDynamicTargetFps) : 0;
+
+    const srGroup = renderGbGroup("① 超分辨率",
+      sr === "native" ? "已关闭 · 原生分辨率渲染" : "降低渲染分辨率再放大，提帧",
+      renderGbSeg("data-sr-mode", [
+        { value: "native", label: "关闭" },
+        { value: "fsr4_int8", label: "FSR4" },
+        { value: "fsr4_int8_lite", label: "FSR4 Lite" },
+        { value: "xess", label: "XeSS" },
+        { value: "fsr31", label: "FSR3.1" }
+      ], sr, "native"));
+
+    const fgSub = fg === "xefg" ? `
+      <div class="gb-opti-sub">
+        ${renderGbGroup("插帧倍率", "", renderGbSeg("data-xefg-mult", [
+          { value: "2", label: "2X" }, { value: "3", label: "3X" }, { value: "4", label: "4X" }
+        ], String(mult)), "is-sub")}
+        <div class="gb-opti-group is-sub">
+          <div class="gb-opti-switch-row">
+            <div class="gb-opti-switch-copy">
+              <strong class="gb-opti-title">动态多帧 DMFG</strong>
+              <span class="gb-opti-hint">按目标帧率自动在 1X–${mult}X 间切换</span>
+            </div>
+            ${renderSwitch("swXeFgDmfg", dmfg)}
+          </div>
+        </div>
+        ${dmfg ? renderGbGroup("DMFG 目标帧率", "", renderGbSeg("data-xefg-dmfg-fps", [
+          { value: "0", label: "自动" }, { value: "60", label: "60" }, { value: "90", label: "90" }, { value: "120", label: "120" }
+        ], String(dmfgTarget)), "is-sub") : ""}
+      </div>` : "";
+
+    const fgGroup = renderGbGroup("② 帧生成（插帧）", "在真实帧之间补帧",
+      renderGbSeg("data-fg-type", [
+        { value: "nofg", label: "关闭" },
+        { value: "xefg", label: "XeFG" },
+        { value: "optifg", label: "OptiFG" }
+      ], fg, "nofg") + fgSub);
+
+    const capGroup = renderGbGroup("③ 帧率上限", "",
+      renderGbSeg("data-fps-limit", [
+        { value: "0", label: "不限" }, { value: "60", label: "60" }, { value: "90", label: "90" }, { value: "116", label: "116" }
+      ], String(cfg.framerateLimit || 0)));
+
+    const vsyncGroup = renderGbGroup("④ 垂直同步", "",
+      renderGbSeg("data-vsync-mode", [
+        { value: "on", label: "防撕裂" }, { value: "auto", label: "跟随游戏" }, { value: "off", label: "关闭" }
+      ], cfg.vsyncMode || "on"));
+
+    return `
+      <div class="gb-opti-card">${srGroup}${fgGroup}</div>
+      <div class="gb-opti-card">${capGroup}${vsyncGroup}</div>`;
+  }
+
   function renderQamViewInner() {
     const snap = state.snapshot || {};
     const sys = snap.systemControl || {};
@@ -5736,10 +5852,12 @@ ${powerCtl ? `
 
         ${renderMissingComponentsCard(cfg, true)}
 
+        ${IS_GAMEBAR ? renderGbOptiGroups(cfg) : `
         <div class="qam-section">
           <div class="qam-section-title"><span>超分与插帧参数</span></div>
           <div style="display:flex;flex-direction:column;gap:7px;">
             ${renderSegmented("data-sr-mode", [
+              { value: "native", label: "关闭" },
               { value: "fsr4_int8", label: "FSR4" },
               { value: "fsr4_int8_lite", label: "4 Lite" },
               { value: "xess", label: "XeSS" },
@@ -5779,9 +5897,11 @@ ${powerCtl ? `
             ], cfg.vsyncMode || "on", "compact")}
           </div>
         </div>
+        `}
 
         <div style="display:flex;flex-direction:column;gap:7px;">
-          <button id="btnInject" class="btn btn-primary" data-focusable="true" ${!active || state.busy ? "disabled" : ""}>
+          ${IS_GAMEBAR ? `<div class="gb-opti-summary ${gbNothingToInject(cfg) ? "is-empty" : ""}" id="gbOptiSummary">${esc(gbInjectSummary(cfg))}</div>` : ""}
+          <button id="btnInject" class="btn btn-primary" data-focusable="true" ${!active || state.busy || (IS_GAMEBAR && gbNothingToInject(cfg)) ? "disabled" : ""}>
             ${svgIcon("bolt")}
             <span>${inj?.isInjected ? "应用参数并重新注入" : "一键注入推荐配置"}</span>
           </button>
@@ -9254,6 +9374,11 @@ ${powerCtl ? `
       return;
     }
 
+    if (gbNothingToInject(state.config)) {
+      showToast("超分和插帧都已关闭，无需注入", "info");
+      return;
+    }
+
     const missing = getMissingComponentsForConfig(state.config);
     if (missing.hasMissingCore) {
       showToast("尚未安装 OptiScaler 超分内核，已为你打开「设置 → 组件与许可」", "warn");
@@ -9278,9 +9403,13 @@ ${powerCtl ? `
         state._userModifiedConfig = false;
         syncConfigFromActiveGame(state.snapshot);
       }
-      showToast(res?.message || "注入完成", res?.success ? "success" : "error");
+      if (!res?.success && /nothing_to_inject/.test(`${res?.code || ""} ${res?.error || ""} ${res?.message || ""}`)) {
+        showToast("超分和插帧都已关闭，无需注入", "info");
+      } else {
+        showToast(res?.message || "注入完成", res?.success ? "success" : "error");
+      }
     } catch (err) {
-      showToast(err.message, "error");
+      showToast(/nothing_to_inject/.test(err.message || "") ? "超分和插帧都已关闭，无需注入" : err.message, /nothing_to_inject/.test(err.message || "") ? "info" : "error");
     } finally {
       state.busy = false;
       render();
