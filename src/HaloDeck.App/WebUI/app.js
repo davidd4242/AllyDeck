@@ -1952,23 +1952,31 @@
 
   function renderPowerControlSwitchRow(compact = false) {
     const on = isPowerControlEnabled();
+    const seg = `
+      <div class="seg-group compact ${compact ? "full" : ""}">
+        <button class="seg-btn ${!on ? "active" : ""}" data-power-owner="armoury" data-focusable="true">Armoury Crate 官方</button>
+        <button class="seg-btn ${on ? "active" : ""}" data-power-owner="allydeck" data-focusable="true">AllyDeck 接管</button>
+      </div>`;
     if (compact) {
       return `
-        <div class="cw-row qam-compact-row">
-          <span class="cw-row-title">由 AllyDeck 管理功耗与风扇</span>
-          ${renderSwitch("swPowerControl", on)}
+        <div class="cw-row qam-compact-row gb-power-owner-row">
+          <div class="gb-power-owner-head">
+            <span class="cw-row-title">功耗与风扇管理</span>
+            <span class="cw-row-sub">${on ? "TDP/风扇/睿频由 AllyDeck 接管" : "交给官方程序，AllyDeck 仅读数"}</span>
+          </div>
+          ${seg}
         </div>
       `;
     }
     return `
       <div class="cw-row" style="min-height:46px;padding:9px 12px;">
         <div class="cw-row-copy">
-          <span class="cw-row-title">由 AllyDeck 管理功耗与风扇</span>
+          <span class="cw-row-title">功耗与风扇管理</span>
           <span class="cw-row-sub">${on
-            ? "已开启：TDP、风扇、稳帧省电由 AllyDeck 调节，可能与 Armoury Crate 的设置互相覆盖"
-            : "已关闭：功耗与风扇交给 Armoury Crate，AllyDeck 只显示读数"}</span>
+            ? "已由 AllyDeck 接管：TDP、风扇、CPU 睿频、稳帧省电由 AllyDeck 调节，可能与 Armoury Crate 冲突"
+            : "当前由 Armoury Crate 官方管理：AllyDeck 隐藏功耗/风扇/睿频调节，仅显示实时读数"}</span>
         </div>
-        ${renderSwitch("swPowerControl", on)}
+        ${seg}
       </div>
     `;
   }
@@ -6430,6 +6438,23 @@ ${powerCtl ? `
               <span class="cw-row-title">切换鼠标键呼出侧栏</span>
               ${renderSwitch("swInterceptMenuBtn", physicalMenuQam)}
             </div>
+            ${(() => {
+              const qamButtons = settings.qamGamepadCombo?.buttons || [];
+              return `
+              <div class="cw-row qam-compact-row gb-qam-combo-row">
+                <div class="gb-qam-combo-head">
+                  <span class="cw-row-title">快捷侧栏（手柄组合键触发）</span>
+                  <button class="btn btn-sm" data-open-qam-sidebar="true" data-focusable="true">立即呼出</button>
+                </div>
+                <div class="gb-qam-combo-bar">
+                  <div class="gb-qam-combo-keys">${renderKeycaps(qamButtons)}</div>
+                  <div class="gb-qam-combo-btns">
+                    <button id="btnRecordQamCombo" class="btn btn-sm ${state.recordingTarget === "qam" ? "btn-primary" : ""}" data-focusable="true">${state.recordingTarget === "qam" ? "请按键..." : "录制组合键"}</button>
+                    <button id="btnClearQamCombo" class="btn btn-sm" data-focusable="true" ${qamButtons.length === 0 ? "disabled" : ""}>清除</button>
+                  </div>
+                </div>
+              </div>`;
+            })()}
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">机身键盘键呼出屏幕键盘</span>
               ${renderSwitch("swInterceptOsk", interceptOsk)}
@@ -9626,6 +9651,19 @@ ${powerCtl ? `
         } else {
           navigateToSettings("system");
         }
+      });
+    });
+    document.querySelectorAll("[data-power-owner]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const wantAllyDeck = el.dataset.powerOwner === "allydeck";
+        if (wantAllyDeck === isPowerControlEnabled()) return;
+        if (wantAllyDeck) openPowerControlConfirmModal();
+        else setPowerAndFanControl(false);
+      });
+    });
+    document.querySelectorAll("[data-open-qam-sidebar]").forEach((el) => {
+      el.addEventListener("click", () => {
+        rpc("toggleQam").catch((err) => showToast(err?.message || "呼出快捷侧栏失败", "error"));
       });
     });
     document.getElementById("swPowerControl")?.addEventListener("click", () => {

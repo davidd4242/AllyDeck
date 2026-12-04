@@ -263,6 +263,37 @@ body.host-gamebar .gb-console-foot .btn {
   font-size: 12px;
   color: var(--gb-text2) !important;
 }
+body.host-gamebar .gb-power-owner-row,
+body.host-gamebar .gb-qam-combo-row {
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 8px !important;
+  padding: 10px !important;
+}
+body.host-gamebar .gb-power-owner-head,
+body.host-gamebar .gb-qam-combo-head,
+body.host-gamebar .gb-qam-combo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+body.host-gamebar .gb-power-owner-head {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+body.host-gamebar .gb-qam-combo-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+body.host-gamebar .gb-qam-combo-btns {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
 
 /* ================== 首页 ================== */
 body.host-gamebar .gb-home {
