@@ -2190,6 +2190,7 @@ ${powerCtl ? `
               </div>
 ` : renderPowerManagedNote("ck-note")}
 
+${powerCtl ? `
               <div class="ck-group-box">
                 <div class="ck-group-row">
                   <span class="ck-seg-label">CPU 睿频模式</span>
@@ -2199,7 +2200,6 @@ ${powerCtl ? `
                     { value: "aggressive", label: "满血" }
                   ], boostMode, "compact")}
                 </div>
-${powerCtl ? `
                 <div class="ck-group-row">
                   <div>
                     <span class="ck-seg-label">插拔电自动切功耗</span>
@@ -2214,8 +2214,8 @@ ${powerCtl ? `
                   </div>
                   ${renderSwitch("swFlatLock", flatLock)}
                 </div>
-` : ""}
               </div>
+` : ""}
 
               <div class="ck-chart-widget">
                 <div class="ck-widget-head">
@@ -2676,6 +2676,7 @@ ${powerCtl ? `
                 </div>
               </div>
 
+${powerCtl ? `
               <div class="bento-ctrl-row">
                 <div class="bento-ctrl-meta">
                   <span class="bento-ctrl-title">CPU 睿频</span>
@@ -2688,7 +2689,6 @@ ${powerCtl ? `
                 ], boostMode, "compact")}
               </div>
 
-${powerCtl ? `
               <div class="bento-ctrl-row ${biosAutoFan || fanMode === "manual" ? "has-subnote" : ""}">
                 <div class="bento-ctrl-meta">
                   <span class="bento-ctrl-title">风扇控制</span>
@@ -2903,11 +2903,12 @@ ${powerCtl ? `
 ` : ""}
           <div class="hh-card mon-cpu-card" ${powerCtl ? "" : `style="grid-column:1 / -1;"`}>
             <div class="hh-card-head">
-              <span class="hh-card-title">${powerCtl ? "CPU 睿频与功耗上限" : "CPU 睿频与功耗读数"}</span>
+              <span class="hh-card-title">${powerCtl ? "CPU 睿频与功耗上限" : "功耗与性能读数"}</span>
               <span class="hh-card-badge">${esc(sys.cpuTopologyBadge || "单CCD 8核 · 32MB L3")}</span>
             </div>
 
             <div class="cw-group">
+${powerCtl ? `
               <div class="cw-row" style="min-height:46px;padding:9px 12px;">
                 <div class="cw-row-copy">
                   <span class="cw-row-title">CPU 睿频模式</span>
@@ -2920,7 +2921,6 @@ ${powerCtl ? `
                 ], sys.cpuBoostMode || "off", "compact")}
               </div>
 
-${powerCtl ? `
               <div class="cw-row" style="min-height:46px;padding:9px 12px;">
                 <div class="cw-row-copy">
                   <span class="cw-row-title">独立三段功耗调节 (SPL / sPPT / fPPT)</span>
@@ -5137,7 +5137,7 @@ ${isPowerControlEnabled() ? `
             ${tile("opti", "opti", target ? (injected ? "已注入" : "未注入") : "无游戏", "超分插帧", injected ? "is-on" : "is-off")}
             ${tile("controls", "gyro", gyroOn ? "开" : "关", "陀螺仪", gyroOn ? "is-on" : "is-off")}
             ${tile("plugins", "plugins", `<span>${pluginCount}</span>`, "插件")}
-            ${tile("handheld", "console", sys.cpuBoostMode === "aggressive" ? "满血" : (sys.cpuBoostMode === "efficient" ? "平衡" : "快捷操作"), "快捷总控")}
+            ${tile("handheld", "console", powerCtl ? (sys.cpuBoostMode === "aggressive" ? "满血" : (sys.cpuBoostMode === "efficient" ? "平衡" : "快捷操作")) : "快捷操作", "快捷总控")}
           </div>
 
           <div class="gb-foot">
@@ -6061,6 +6061,7 @@ ${powerCtl ? `
               </div>
             </div>
 
+${powerCtl ? `
             <div class="qam-labeled-row">
               <span class="qam-row-label">CPU 睿频</span>
               ${renderSegmented("data-cpu-boost", [
@@ -6070,7 +6071,6 @@ ${powerCtl ? `
               ], boostMode, "compact")}
             </div>
 
-${powerCtl ? `
             <div class="qam-labeled-row">
               <div style="display:flex;align-items:center;gap:6px;">
                 <span class="qam-row-label">风扇控制</span>
@@ -6170,15 +6170,16 @@ ${powerCtl ? `
             </div>
           </div>
 
+          ${isPowerControlEnabled() ? `
           <div class="qam-section">
-            <div class="qam-section-title"><span>${isPowerControlEnabled() ? "CPU 睿频与定速风扇" : "CPU 睿频"}</span></div>
+            <div class="qam-section-title"><span>CPU 睿频与定速风扇</span></div>
             <div style="display:flex;flex-direction:column;gap:7px;">
               ${renderSegmented("data-cpu-boost", [
                 { value: "off", label: "关闭睿频" },
                 { value: "efficient", label: "智能平衡" },
                 { value: "aggressive", label: "积极满血" }
               ], sys.cpuBoostMode || "off", "compact full")}
-              ${isPowerControlEnabled() && fanMode === "manual" ? `
+              ${fanMode === "manual" ? `
                 <div style="display:flex;align-items:center;gap:6px;">
                   <button id="btnFanPctDec" class="step-btn qam-step" data-focusable="true">−5%</button>
                   <input id="fanManualRange" class="hh-range" type="range" min="20" max="100" step="1" value="${manualFanPct}" style="flex:1;" />
@@ -6188,6 +6189,7 @@ ${powerCtl ? `
               ` : ""}
             </div>
           </div>
+          ` : ""}
 
           <div class="qam-section">
             <div class="qam-section-title"><span>60s 功耗与负载曲线</span></div>

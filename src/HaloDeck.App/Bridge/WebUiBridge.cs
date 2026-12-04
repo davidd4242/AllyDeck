@@ -1139,7 +1139,9 @@ public sealed class WebUiBridge : IDisposable
                 "setBrightness" => await SetBrightnessFastAsync(payload),
                 "setVolume" => await SetVolumeFastAsync(payload),
                 "setMute" => BroadcastSystemState(_systemControl.SetMute(payload.GetProperty("muted").GetBoolean())),
-                "setCpuBoost" => BroadcastSystemState(_systemControl.SetCpuBoostMode(payload.GetProperty("mode").GetString() ?? "aggressive")),
+                "setCpuBoost" => AllyDeckFeatureScope.PowerAndFanControlEnabled
+                    ? BroadcastSystemState(_systemControl.SetCpuBoostMode(payload.GetProperty("mode").GetString() ?? "aggressive"))
+                    : PowerManagedExternallyResult(),
                 "setCpuMaxFreq" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetCpuMaxFreq(payload) : PowerManagedExternallyResult(),
                 "setTdp" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? await SetTdpAsync(payload) : PowerManagedExternallyResult(),
                 "savePowerConfig" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SavePowerConfig(payload) : PowerManagedExternallyResult(),
