@@ -56,6 +56,15 @@ namespace AllyDeck.GameBarWidget
             _timer.Tick += OnPollTick;
         }
 
+        private bool _centralNavigation;
+        public void SetCentralNavigation(bool enabled)
+        {
+            if (_centralNavigation == enabled) return;
+            _centralNavigation = enabled;
+            ResetPolling();
+            UpdateTimer();
+        }
+
         public void Attach()
         {
             if (_attached || _window == null) return;
@@ -100,7 +109,7 @@ namespace AllyDeck.GameBarWidget
 
             args.Handled = true;
             // 按钮只在首次按下时触发；方向键按住时由系统自动重复，照常连发
-            if (!isDirection && args.KeyStatus.WasKeyDown) return;
+            if (_centralNavigation || (!isDirection && args.KeyStatus.WasKeyDown)) return;
             Emit(InputSource.KeyEvents, action);
         }
 
@@ -149,7 +158,7 @@ namespace AllyDeck.GameBarWidget
 
         private void UpdateTimer()
         {
-            bool shouldRun = _attached && _source != InputSource.KeyEvents && WidgetShown();
+            bool shouldRun = _attached && !_centralNavigation && _source != InputSource.KeyEvents && WidgetShown();
             if (shouldRun && !_timer.IsEnabled)
             {
                 _timer.Start();

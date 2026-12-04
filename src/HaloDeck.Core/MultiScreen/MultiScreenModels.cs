@@ -29,6 +29,7 @@ public static class MsErrorCodes
     public const string ExclusiveFullscreen = "ExclusiveFullscreen";
     public const string WindowGone = "WindowGone";
     public const string DisplayGone = "DisplayGone";
+    public const string MoveTimeout = "MoveTimeout";
     public const string NotFound = "NotFound";
     public const string InvalidRule = "InvalidRule";
     public const string TopologyFailed = "TopologyFailed";

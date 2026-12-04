@@ -166,8 +166,10 @@ public sealed class PluginStoreService
                         EntryUrl = entryUrl,
                         IconUrl = iconUrl,
                         HasBackend = hasBackend,
-                        Enabled = (st?.Enabled ?? false) && !(st?.RevokedByStore ?? false),
+                        Enabled = (st?.Enabled ?? false) && !(st?.RevokedByStore ?? false) && (!hasBackend || st?.BackendConsentAccepted == true),
                         ConsentAccepted = st?.ConsentAccepted ?? false,
+                        BackendConsentAccepted = st?.BackendConsentAccepted ?? false,
+                        InstallRevision = st?.InstallRevision ?? Guid.Empty,
                         RevokedByStore = st?.RevokedByStore ?? false,
                         RevokedReason = st?.RevokedReason ?? string.Empty,
                         IsValid = true,
@@ -201,6 +203,16 @@ public sealed class PluginStoreService
     {
         if (string.IsNullOrWhiteSpace(pluginId)) return null;
         return ListPlugins().FirstOrDefault(p => string.Equals(p.Id, pluginId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // 持有安装锁直到进程启动完成，禁止旧快照在包替换期间启动新文件。
+    public T WithCurrentPlugin<T>(string pluginId, Func<InstalledPluginInfo, T> action)
+    {
+        lock (_sync)
+        {
+            var plugin = GetPlugin(pluginId) ?? throw new InvalidOperationException($"未找到插件：{pluginId}");
+            return action(plugin);
+        }
     }
 
     public InstalledPluginInfo InstallFromZip(
@@ -263,9 +275,6 @@ public sealed class PluginStoreService
             throw new InvalidOperationException($"插件校验失败：{err}");
         }
 
-        // Stop any running backend worker BEFORE attempting to overwrite the plugin directory.
-        beforeOverwrite?.Invoke(manifest.Id);
-
         lock (_sync)
         {
             string destDir = Path.Combine(_pluginsRoot, manifest.Id);
@@ -280,6 +289,18 @@ public sealed class PluginStoreService
             string fullSource = Path.GetFullPath(sourceDir)
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             string fullDestTrim = fullDest.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            beforeOverwrite?.Invoke(manifest.Id);
+            if (_stateMap.TryGetValue(manifest.Id, out var previous) &&
+                (previous.BackendConsentAccepted || manifest.Backend is not null))
+            {
+                // 先撤销旧包的执行授权；即使复制失败，部分替换的包也无法沿用旧授权。
+                previous.InstallRevision = Guid.NewGuid();
+                previous.BackendConsentAccepted = false;
+                previous.Enabled = false;
+                SaveStateLocked();
+                ClearThemeOverrideIfOwnedLocked(manifest.Id);
+            }
 
             if (!string.Equals(fullSource, fullDestTrim, StringComparison.OrdinalIgnoreCase))
             {
@@ -311,6 +332,8 @@ public sealed class PluginStoreService
                 }
             }
 
+            state.InstallRevision = Guid.NewGuid();
+            state.BackendConsentAccepted = consentAccepted && manifest.Backend is not null;
             if (consentAccepted)
             {
                 state.ConsentAccepted = true;
@@ -345,7 +368,7 @@ public sealed class PluginStoreService
         }
     }
 
-    public InstalledPluginInfo SetEnabled(string pluginId, bool enabled, bool consentAccepted = false)
+    public InstalledPluginInfo SetEnabled(string pluginId, bool enabled, bool consentAccepted = false, Guid? installRevision = null)
     {
         lock (_sync)
         {
@@ -368,12 +391,15 @@ public sealed class PluginStoreService
                 throw new InvalidOperationException($"该插件已被官方商店安全熔断停用：{(string.IsNullOrWhiteSpace(st.RevokedReason) ? "检测到安全风险" : st.RevokedReason)}");
             }
 
-            if (consentAccepted)
+            if (enabled && consentAccepted)
             {
+                if (installRevision.HasValue && installRevision.Value != plugin.InstallRevision)
+                    throw new InvalidOperationException("插件已更新，请重新确认当前版本的权限");
                 st.ConsentAccepted = true;
+                st.BackendConsentAccepted = plugin.HasBackend;
                 st.ApprovedPermissions = plugin.Permissions.ToList();
             }
-            if (enabled && !st.ConsentAccepted)
+            if (enabled && (!st.ConsentAccepted || (plugin.HasBackend && !st.BackendConsentAccepted)))
             {
                 throw new InvalidOperationException("首次启用第三方插件前需确认权限与安全提示");
             }

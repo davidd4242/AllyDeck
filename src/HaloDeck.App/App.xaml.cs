@@ -1685,7 +1685,7 @@ public partial class App : System.Windows.Application
                           homeRoot.GetProperty("tdpIncText").GetString() == "" &&
                           homeRoot.GetProperty("powerManagedNote").GetBoolean() &&
                           homeRoot.GetProperty("toolboxTiles").GetInt32() >= 8 &&
-                          homeRoot.GetProperty("cpuBoostPills").GetInt32() == 3 &&
+                          homeRoot.GetProperty("cpuBoostPills").GetInt32() == 0 &&
                           homeRoot.GetProperty("hasOfflineWifiBtn").GetBoolean() &&
                           homeRoot.GetProperty("selectCount").GetInt32() == 0 &&
                           homeRoot.GetProperty("legendFits").GetBoolean() &&
@@ -1704,10 +1704,28 @@ public partial class App : System.Windows.Application
             await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=\"monitor\"]').click()");
             bool monitorDomOk = await WaitUntilAsync(
                 mainCore,
-                "document.querySelector('.tab-btn[data-nav=\"monitor\"]')?.classList.contains('active') && document.querySelectorAll('[data-osd-level]').length === 5 && document.querySelectorAll('[data-cpu-boost]').length === 3 && document.querySelectorAll('svg.sparkline-svg').length === 2 && Boolean(document.getElementById('kpiFps')?.textContent?.trim())");
+                "document.querySelector('.tab-btn[data-nav=\"monitor\"]')?.classList.contains('active') && document.querySelectorAll('[data-osd-level]').length === 5 && document.querySelectorAll('[data-cpu-boost]').length === 0 && document.querySelectorAll('svg.sparkline-svg').length === 2 && Boolean(document.getElementById('kpiFps')?.textContent?.trim())");
             await Task.Delay(250);
             await PrepareCleanCaptureAsync(mainCore);
             await CapturePngAsync(mainCore, outputDir, "v5_06_tab3_hardware_monitor.png");
+
+            bool monitorBoostReady;
+            bool homeBoostReady;
+            bridge.SetPowerControlForGuiVerification(true);
+            try
+            {
+                const string boostAvailable = "Array.from(document.querySelectorAll('[data-cpu-boost]:not(:disabled)')).filter(el => el.offsetParent !== null).length === 3";
+                monitorBoostReady = await WaitUntilAsync(mainCore, boostAvailable);
+                await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=handheld]').click()");
+                homeBoostReady = await WaitUntilAsync(mainCore, boostAvailable);
+            }
+            finally
+            {
+                bridge.SetPowerControlForGuiVerification(false);
+                await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=monitor]').click()");
+            }
+            Record("cpuBoostControlsWhenManagedByAllyDeck", monitorBoostReady && homeBoostReady,
+                new { monitorBoostReady, homeBoostReady });
 
             int prevLevel = bridge.Settings.OverlayLevel;
             string prevPos = bridge.Settings.OverlayPosition;

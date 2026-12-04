@@ -8,6 +8,16 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == PagefileRegistry.Command)
+        {
+            try
+            {
+                PagefileRegistry.Configure();
+                return 0;
+            }
+            catch { return 1; }
+        }
+
         if (PluginWorkerRunner.TryRun(args, out int workerExitCode))
         {
             return workerExitCode;

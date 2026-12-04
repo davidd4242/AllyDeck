@@ -755,7 +755,7 @@ internal static class Win32Interop
         }
     }
 
-    private static string? QueryProcessPath(uint pid)
+    internal static string? QueryProcessPath(uint pid)
     {
         nint hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (hProc == 0) return null;
@@ -1095,6 +1095,29 @@ internal static class Win32Interop
         }
 
         return false;
+    }
+
+    internal static bool? QueryProcessElevation(uint pid)
+    {
+        nint process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process == 0) return null;
+        try
+        {
+            if (!OpenProcessToken(process, TokenQuery, out nint token)) return null;
+            try
+            {
+                return GetTokenInformation(token, TokenElevationClass, out uint elevated, sizeof(uint), out _)
+                    ? elevated != 0 : null;
+            }
+            finally
+            {
+                CloseHandle(token);
+            }
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
     }
 
     public static bool IsWindowProcessElevated(nint hwnd)

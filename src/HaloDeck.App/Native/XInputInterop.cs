@@ -253,7 +253,7 @@ internal static class XInputInterop
         }
     }
 
-    public static XInputButtons ParseButtonName(string name) => name.Trim().ToUpperInvariant() switch
+    public static XInputButtons ParseButtonName(string name) => name?.Trim().ToUpperInvariant() switch
     {
         "UP" or "DPAD_UP" => XInputButtons.DPadUp,
         "DOWN" or "DPAD_DOWN" => XInputButtons.DPadDown,

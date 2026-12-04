@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using Microsoft.Gaming.XboxGameBar;
 using Microsoft.Web.WebView2.Core;
 using Windows.ApplicationModel;
@@ -26,6 +27,8 @@ namespace AllyDeck.GameBarWidget
         private string _webFolder;
         private bool _initialized;
         private GamepadNavigator _gamepad;
+        private static long _visibilitySequence;
+        private int? _hostControllerCount;
 
         public WidgetPage()
         {
@@ -53,13 +56,17 @@ namespace AllyDeck.GameBarWidget
             if (_widget != null)
             {
                 _widget.VisibleChanged += OnWidgetVisibleChanged;
+                _widget.GameBarDisplayModeChanged += OnWidgetDisplayModeChanged;
             }
             UpdateBanner(HostBridge.IsConnected);
 
-            // 小组件获得焦点时 HaloDeck.exe 不会推手柄导航（它只服务自己的 QAM/主控台窗口），由小组件自己把手柄转成导航动作
+            // 连接后由 HaloDeck 的全局组合键仲裁器统一处理手柄导航。
             _gamepad = new GamepadNavigator(Window.Current.CoreWindow, _widget);
             _gamepad.NavigationAction += OnGamepadNavigation;
+            UpdateNavigationSource();
             _gamepad.Attach();
+            Window.Current.CoreWindow.Activated += OnWindowActivated;
+            if (HostBridge.IsConnected) SendWidgetState();
 
             // 先在后台拉起 / 通知 HaloDeck，WebView2 初始化和后台启动并行进行
             HostBridge.EnsureConnectedInBackground("widget opened");
@@ -89,6 +96,8 @@ namespace AllyDeck.GameBarWidget
 
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
+            SendVisibility(false, false);
+            Window.Current.CoreWindow.Activated -= OnWindowActivated;
             if (_gamepad != null)
             {
                 _gamepad.NavigationAction -= OnGamepadNavigation;
@@ -100,6 +109,7 @@ namespace AllyDeck.GameBarWidget
             if (_widget != null)
             {
                 _widget.VisibleChanged -= OnWidgetVisibleChanged;
+                _widget.GameBarDisplayModeChanged -= OnWidgetDisplayModeChanged;
             }
         }
 
@@ -178,6 +188,23 @@ namespace AllyDeck.GameBarWidget
         {
             RunOnUi(() =>
             {
+                if (json.Contains("\"eventName\":\"gamepadStatus\"") || json.Contains("\"eventName\":\"stateChanged\"") ||
+                    json.Contains("\"connectedControllers\""))
+                {
+                    JsonObject message;
+                    if (JsonObject.TryParse(json, out message))
+                    {
+                        string kind = message.GetNamedString("eventName", "");
+                        string envelope = message.GetNamedString("type", "");
+                        var payload = message.GetNamedObject(envelope == "event" ? "data" : "result", null);
+                        string key = kind == "gamepadStatus" ? "connectedCount" : "connectedControllers";
+                        if (payload != null && payload.ContainsKey(key))
+                        {
+                            _hostControllerCount = (int)payload.GetNamedNumber(key);
+                            UpdateNavigationSource();
+                        }
+                    }
+                }
                 if (Web.CoreWebView2 != null) Web.CoreWebView2.PostWebMessageAsJson(json);
             });
         }
@@ -203,29 +230,51 @@ namespace AllyDeck.GameBarWidget
 
         private void OnConnectionChanged(object sender, bool connected)
         {
-            RunOnUi(() => UpdateBanner(connected));
-            if (connected && _widget != null)
+            RunOnUi(() =>
             {
-                SendVisibility(_widget.Visible);
-            }
+                UpdateBanner(connected);
+                if (!connected) _hostControllerCount = null;
+                UpdateNavigationSource();
+                if (connected) SendWidgetState();
+            });
+        }
+
+        private void UpdateNavigationSource()
+        {
+            // 主进程没有 XInput 控制器时，保留 Game Bar 转发键和 WGI 本地导航。
+            _gamepad?.SetCentralNavigation(HostBridge.IsConnected && _hostControllerCount != 0);
         }
 
         private void OnWidgetVisibleChanged(XboxGameBarWidget sender, object args)
         {
-            bool visible = sender.Visible;
-            WidgetLog.Write("widget visible=" + visible);
-            SendVisibility(visible);
-            if (visible)
+            RunOnUi(() =>
             {
-                HostBridge.EnsureConnectedInBackground("widget visible");
-            }
+                SendWidgetState();
+                if (sender.Visible) HostBridge.EnsureConnectedInBackground("widget visible");
+            });
         }
 
-        private static void SendVisibility(bool visible)
+        private void OnWidgetDisplayModeChanged(XboxGameBarWidget sender, object args)
+            => RunOnUi(SendWidgetState);
+
+        private void OnWindowActivated(CoreWindow sender, WindowActivatedEventArgs args)
+            => SendWidgetState();
+
+        private void SendWidgetState()
+        {
+            bool visible = _widget == null || _widget.Visible;
+            bool active = visible && (_widget == null || _widget.GameBarDisplayMode == XboxGameBarDisplayMode.Foreground)
+                && Window.Current.CoreWindow.ActivationMode == CoreWindowActivationMode.ActivatedInForeground;
+            SendVisibility(visible, active);
+        }
+
+        private static void SendVisibility(bool visible, bool active)
         {
             var msg = new JsonObject();
             msg["__allydeck"] = JsonValue.CreateStringValue("widgetVisibility");
             msg["visible"] = JsonValue.CreateBooleanValue(visible);
+            msg["active"] = JsonValue.CreateBooleanValue(active);
+            msg["sequence"] = JsonValue.CreateNumberValue(Interlocked.Increment(ref _visibilitySequence));
             HostBridge.SendControlIfConnected(msg.Stringify());
         }
 

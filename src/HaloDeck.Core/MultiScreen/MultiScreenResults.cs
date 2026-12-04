@@ -39,6 +39,10 @@ public sealed record MsDisplaysChangedEvent
 public sealed record MsWindowsResult
 {
     public bool Ok { get; init; } = true;
+    public string? ErrorCode { get; init; }
+    public string? Message { get; init; }
+    public string? SnapshotId { get; init; }
+    public int? NextOffset { get; init; }
     public bool SelfElevated { get; init; }
     public IReadOnlyList<WindowInfo> Windows { get; init; } = Array.Empty<WindowInfo>();
 }

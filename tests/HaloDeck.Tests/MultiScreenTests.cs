@@ -561,9 +561,9 @@ public class MultiScreenPlacementEngineTests
             Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
             Assert.False(engine.IsBorderless(1));
             Assert.True(engine.Move(2, Target, PlacementMode.Keep).Ok);
-            Assert.Equal(MsErrorCodes.Unknown, (await stalled.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
+            Assert.Equal(MsErrorCodes.MoveTimeout, (await stalled.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
             // 原生调用还没返回，同一个 HWND 不能再开一个工作线程写窗口。
-            Assert.Equal(MsErrorCodes.Unknown, engine.Move(1, Target, PlacementMode.Keep).ErrorCode);
+            Assert.Equal(MsErrorCodes.MoveTimeout, engine.Move(1, Target, PlacementMode.Keep).ErrorCode);
         }
         finally
         {

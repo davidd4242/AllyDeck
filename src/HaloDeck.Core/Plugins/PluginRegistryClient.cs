@@ -63,7 +63,7 @@ public sealed class PluginStoreCatalogItem
 /// <summary>
 /// Zero-server community plugin store client (Decky / Obsidian style).
 /// Fetches static JSON catalogs (jsDelivr CDN with GitHub Raw fallback), resolves GitHub owner/repo
-/// latest release zips, enforces HTTPS-only downloads + optional SHA-256 verification, and delegates
+/// latest release zips, enforces HTTPS-only downloads + required SHA-256 verification, and delegates
 /// safe installation to <see cref="PluginStoreService"/>.
 /// </summary>
 public sealed class PluginRegistryClient : IDisposable
@@ -245,6 +245,7 @@ public sealed class PluginRegistryClient : IDisposable
         Action<string>? beforeOverwrite = null,
         CancellationToken ct = default)
     {
+        string expectedHash = RequireSha256(expectedSha256);
         string resolvedZipUrl = await ResolveZipDownloadUrlAsync(urlOrOwnerRepo, ct).ConfigureAwait(false);
         if (!IsAllowedHttpsUrl(resolvedZipUrl))
         {
@@ -292,10 +293,7 @@ public sealed class PluginRegistryClient : IDisposable
                         }
                     }
 
-                    if (!string.IsNullOrWhiteSpace(expectedSha256))
-                    {
-                        VerifySha256(tempZip, expectedSha256);
-                    }
+                    VerifySha256(tempZip, expectedHash);
 
                     downloaded = true;
                     break;
@@ -316,7 +314,6 @@ public sealed class PluginRegistryClient : IDisposable
                 throw new InvalidOperationException($"插件下载失败：{lastErr?.Message ?? "网络异常"}", lastErr);
             }
 
-            // Preserve existing consent if updating an already-consented plugin; new plugins still require consent
             return storeService.InstallFromZip(tempZip, enableAfterInstall: false, consentAccepted: false, beforeOverwrite: beforeOverwrite);
         }
         finally
@@ -441,20 +438,25 @@ public sealed class PluginRegistryClient : IDisposable
                !string.IsNullOrWhiteSpace(uri.Host);
     }
 
+    internal static string RequireSha256(string? expectedHex)
+    {
+        if (string.IsNullOrWhiteSpace(expectedHex))
+            throw new InvalidOperationException("下载包缺少 SHA-256 校验值");
+        string normalized = expectedHex.Trim().Replace("-", "");
+        if (normalized.Length != 64 || !normalized.All(Uri.IsHexDigit))
+            throw new InvalidOperationException("SHA-256 校验值格式无效");
+        return normalized;
+    }
+
     public static void VerifySha256(string filePath, string expectedHex)
     {
-        string normalizedExpected = expectedHex.Trim().Replace("-", "").ToLowerInvariant();
-        if (normalizedExpected.Length != 64)
-        {
-            throw new InvalidOperationException("SHA-256 校验值格式无效");
-        }
-
+        string normalizedExpected = RequireSha256(expectedHex);
         using var sha = SHA256.Create();
         using var fs = File.OpenRead(filePath);
         string actual = Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
         if (!string.Equals(actual, normalizedExpected, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException($"插件包 SHA-256 校验不匹配（文件可能已损坏或被篡改）");
+            throw new InvalidOperationException($"下载包 SHA-256 校验不匹配（文件可能已损坏或被篡改）");
         }
     }
 

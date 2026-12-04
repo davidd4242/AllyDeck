@@ -233,7 +233,7 @@ public sealed class PlacementEngine
             ? PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭") : TimeoutResult();
     }
 
-    private static PlacementResult TimeoutResult() => PlacementResult.Fail(MsErrorCodes.Unknown, "等待窗口响应超时");
+    private static PlacementResult TimeoutResult() => PlacementResult.Fail(MsErrorCodes.MoveTimeout, "等待窗口响应超时");
 
     private PlacementResult MoveCore(long hwnd, DisplayInfo display, PlacementMode mode, WindowSlot slot, Action check)
     {

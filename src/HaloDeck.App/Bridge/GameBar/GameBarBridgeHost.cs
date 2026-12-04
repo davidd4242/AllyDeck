@@ -146,6 +146,12 @@ public sealed class GameBarBridgeHost : IDisposable
     private static async Task<bool> SendToWidgetAsync(AppServiceConnection connection, string json, CancellationToken ct)
     {
         var response = await connection.SendMessageAsync(new ValueSet { { JsonKey, json } }).AsTask(ct).ConfigureAwait(false);
+        if (response.Status == AppServiceResponseStatus.MessageSizeTooLarge)
+        {
+            string fallback = GameBarUiChannel.CreateOversizeReply(json);
+            await connection.SendMessageAsync(new ValueSet { { JsonKey, fallback } }).AsTask(ct).ConfigureAwait(false);
+            return true;
+        }
         if (response.Status != AppServiceResponseStatus.Success)
         {
             BridgeLog.Write($"game bar send failed: status={response.Status}, chars={json.Length}");
@@ -160,7 +166,7 @@ public sealed class GameBarBridgeHost : IDisposable
         try
         {
             string? json = args.Request.Message.TryGetValue(JsonKey, out object? value) ? value as string : null;
-            if (!string.IsNullOrWhiteSpace(json))
+            if (channel.IsOpen && !string.IsNullOrWhiteSpace(json))
             {
                 if (!TryHandleControlMessage(channel, json))
                 {
@@ -198,8 +204,21 @@ public sealed class GameBarBridgeHost : IDisposable
             {
                 case "widgetVisibility":
                     bool visible = doc.RootElement.TryGetProperty("visible", out var v) && v.ValueKind == JsonValueKind.True;
-                    bool wasVisible = channel.IsVisible;
-                    channel.IsVisible = visible;
+                    bool active = visible && doc.RootElement.TryGetProperty("active", out var av) &&
+                        av.ValueKind == JsonValueKind.True;
+                    long sequence = doc.RootElement.TryGetProperty("sequence", out var sv) && sv.ValueKind == JsonValueKind.Number &&
+                        sv.TryGetInt64(out long parsed) ? parsed : 0;
+                    bool wasVisible;
+                    lock (_gate)
+                    {
+                        if (!channel.IsOpen || !ReferenceEquals(_channel, channel) ||
+                            (sequence != 0 && sequence <= channel.WidgetStateSequence)) break;
+                        channel.WidgetStateSequence = sequence;
+                        wasVisible = channel.IsVisible;
+                        channel.IsVisible = visible;
+                        channel.NavigationActive = active;
+                        _bridge.SetGameBarNavigation(channel, active);
+                    }
                     if (visible && !wasVisible) _bridge.PushSnapshotTo(channel);
                     break;
                 case "hello":

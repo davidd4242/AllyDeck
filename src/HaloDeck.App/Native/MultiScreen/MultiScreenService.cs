@@ -190,34 +190,16 @@ internal sealed class MultiScreenService : IDisposable
         };
     }
 
-    // AppService ValueSet 单条消息有体积上限（约 64–100 KB），限制窗口列表图标总字符数，避免整包超限断连。
-    private const int MaxWindowsIconBudgetChars = 32_000;
-
     public MsWindowsResult GetWindows(bool includeIcons)
     {
         var snap = CurrentDisplays();
         var cache = new Dictionary<int, string?>();
         var list = new List<WindowInfo>();
-        int iconChars = 0;
         foreach (var h in _enumerator.EnumerateTopLevel())
         {
             try
             {
-                if (!TryReadEligible(h, cache, out var raw)) continue;
-                bool wantIcon = includeIcons && iconChars < MaxWindowsIconBudgetChars;
-                var info = BuildInfo(raw, snap, wantIcon);
-                if (info.Icon is not null)
-                {
-                    if (iconChars + info.Icon.Length > MaxWindowsIconBudgetChars)
-                    {
-                        info = info with { Icon = null };
-                    }
-                    else
-                    {
-                        iconChars += info.Icon.Length;
-                    }
-                }
-                list.Add(info);
+                if (TryReadEligible(h, cache, out var raw)) list.Add(BuildInfo(raw, snap, includeIcons));
             }
             catch (Exception ex)
             {
@@ -225,6 +207,13 @@ internal sealed class MultiScreenService : IDisposable
             }
         }
         return new MsWindowsResult { SelfElevated = _ops.IsSelfElevated, Windows = list };
+    }
+
+    public WindowInfo AddWindowIcon(WindowInfo window)
+    {
+        Win32Interop.GetWindowThreadProcessId((nint)window.Handle, out uint pid);
+        if (pid != (uint)window.ProcessId) return window;
+        return window with { Icon = _enumerator.GetIconDataUri(window.Handle, window.ExePath) };
     }
 
     /// <summary>
@@ -295,7 +284,13 @@ internal sealed class MultiScreenService : IDisposable
         try { ForegroundChanged?.Invoke(result); } catch { }
     }
 
-    public MsMoveResult MoveWindow(long hwnd, string displayId, PlacementMode mode, bool remember, string? titleContains)
+    public bool IsWindowOnDisplay(long hwnd, string displayId)
+    {
+        var target = _displays.Query().FindById(displayId);
+        return target is not null && _ops.IsWindow(hwnd) && target.MonitorHandles.Contains(_ops.GetMonitor(hwnd));
+    }
+
+    public MsMoveResult MoveWindow(long hwnd, string displayId, PlacementMode mode, bool remember, string? titleContains, Func<bool>? identityMatches = null)
     {
         string hText = HwndText.Format(hwnd);
         var snap = _displays.Query();
@@ -306,7 +301,10 @@ internal sealed class MultiScreenService : IDisposable
         }
 
         var target = snap.FindById(displayId);
-        var result = _placement.Move(hwnd, target, mode);
+        var result = target is null || identityMatches is null
+            ? _placement.Move(hwnd, target, mode)
+            : _placement.MoveWhen(hwnd, mode, () => target, identityMatches)
+                ?? PlacementResult.Fail(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
 
         RuleView? ruleView = null;
         if (remember && result.ErrorCode != MsErrorCodes.WindowGone && !string.IsNullOrWhiteSpace(raw.Candidate.ProcessName))

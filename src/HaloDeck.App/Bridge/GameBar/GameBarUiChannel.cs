@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Threading.Channels;
 using HaloDeck.App.Bridge.Channels;
 
@@ -12,6 +13,8 @@ namespace HaloDeck.App.Bridge.GameBar;
 public sealed class GameBarUiChannel : IUiChannel
 {
     private const int MaxQueuedMessages = 512;
+    internal const int MaxJsonChars = 30_000; // UTF-16 文本至多 60 KB，给 ValueSet 封装留出余量。
+    internal const string MessageTooLarge = "GameBarMessageTooLarge";
 
     private readonly Func<string, CancellationToken, Task<bool>> _sendAsync;
     private readonly TimeSpan _sendTimeout;
@@ -46,6 +49,8 @@ public sealed class GameBarUiChannel : IUiChannel
 
     /// <summary>小组件当前是否可见（由小组件发来的 widgetVisibility 控制消息更新）。</summary>
     public bool IsVisible { get; set; } = true;
+    internal bool NavigationActive { get; set; }
+    internal long WidgetStateSequence { get; set; }
 
     public string? CloseReason { get; private set; }
 
@@ -53,10 +58,25 @@ public sealed class GameBarUiChannel : IUiChannel
 
     public void PostJson(string json)
     {
+        if (json.Length > MaxJsonChars) json = CreateOversizeReply(json);
         if (!IsOpen || !_queue.Writer.TryWrite(json))
         {
             throw new InvalidOperationException($"game bar channel {Id} is closed");
         }
+    }
+
+    internal static string CreateOversizeReply(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+        {
+            string? requestId = id.GetString();
+            if (requestId is not null && requestId.Length <= 256)
+                return JsonSerializer.Serialize(new { type = "response", id = requestId, ok = false, error = MessageTooLarge });
+        }
+
+        return """{"type":"event","eventName":"gamebarMessageTooLarge"}""";
     }
 
     /// <summary>等待队列里的消息全部发出（测试用）。</summary>

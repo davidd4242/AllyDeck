@@ -391,6 +391,7 @@
     scrollPositions: {},
     lastScrollRouteKey: "",
     recordingTarget: null,
+    recordingId: null,
     progressBySlot: {},
     busy: false,
     killArmed: false,
@@ -456,6 +457,7 @@
   }
 
   let reqSeq = 0;
+  const RPC_ERRORS = { GameBarMessageTooLarge: "回复超出 Game Bar 消息上限，请刷新后重试" };
   const pendingRpc = new Map();
 
   function rpc(method, payload = {}, timeoutMs = 0) {
@@ -486,7 +488,7 @@
         if (timer) clearTimeout(timer);
         pendingRpc.delete(msg.id);
         if (msg.ok) resolve(msg.result);
-        else reject(new Error(msg.error || "操作失败"));
+        else reject(new Error(RPC_ERRORS[msg.error] || msg.error || "操作失败"));
       } else if (msg.type === "event") {
         handleHostEvent(msg.eventName, msg.data);
       }
@@ -497,6 +499,11 @@
     if (name === "stateChanged") {
       applySnapshot(data);
       if (IS_GAMEBAR && state.qamTab === "home") msRefreshForeground();
+    } else if (name === "losslessStatusChanged" && data && state.snapshot) {
+      const previous = state.snapshot.lossless;
+      state.snapshot.lossless = data;
+      if (IS_GAMEBAR && (state.qamTab === "home" || state.qamTab === "screens") &&
+          (!previous || Object.keys(data).some(key => previous[key] !== data[key]))) render();
     } else if (name === "msDisplaysChanged") {
       if (IS_GAMEBAR) { if (data) msApplyDisplays(data); msReload(true); }
     } else if (name === "msForegroundChanged") {
@@ -580,7 +587,7 @@
     } else if (name === "gamepadStatus") {
       const count = typeof data?.connectedCount === "number" ? data.connectedCount : data?.connected;
       if (typeof count === "number") updateControllerChip(count);
-    } else if (name === "gamepadComboRecorded" && Array.isArray(data?.buttons)) {
+    } else if (name === "gamepadComboRecorded" && data?.recordingId === state.recordingId) {
       finishGamepadComboRecord(data.buttons);
     } else if (name === "gyroTriggerRecorded" && data) {
       state.gyroRecordingTrigger = false;
@@ -5133,10 +5140,10 @@ ${isPowerControlEnabled() ? `
           ` : "")}
 
           ${(() => {
-            const ls = state.losslessStatus || snap.lossless;
+            const ls = snap.lossless;
             if (!ls || !ls.installed) return "";
             const sub = ls.profileSummary ? ` · ${esc(ls.profileSummary)}` : "";
-            const st = ls.scaling ? "缩放中" : (ls.running ? "待命" : "一键开启");
+            const st = ls.scaling === true ? "缩放中" : ls.scaling == null ? "状态未确认" : ls.running ? "待命" : "一键开启";
             return `
             <button class="gb-row gb-lossless ${ls.scaling ? "is-on" : ""}" data-ls-toggle="true" data-focusable="true">
               <span class="gb-row-icon">${gbIcon("opti")}</span>
@@ -5184,6 +5191,7 @@ ${isPowerControlEnabled() ? `
     ExclusiveFullscreen: "目标程序正在独占全屏，无法移动。请先在游戏里改为窗口化或无边框",
     WindowGone: "该程序的窗口已经关闭",
     DisplayGone: "目标屏幕未连接",
+    MoveTimeout: "等待窗口响应超时，请刷新确认当前位置",
     TopologyFailed: "切换失败，请到 Windows 显示设置里选择“扩展这些显示器”"
   };
 
@@ -5191,9 +5199,9 @@ ${isPowerControlEnabled() ? `
     if (!state.ms) {
       state.ms = {
         displays: [], windows: [], rules: [], foreground: null, mirrored: false, selfElevated: false,
-        loaded: false, loading: false, error: "",
+        loaded: false, loading: false, error: "", windowsLoaded: false, windowError: "",
         sheet: null, busy: false, mode: "keep", remember: false,
-        prevFocus: 0, lastFgFetch: 0
+        prevFocus: "", lastFgFetch: 0
       };
     }
     return state.ms;
@@ -5223,6 +5231,7 @@ ${isPowerControlEnabled() ? `
     const arr = Array.isArray(res) ? res : (res?.windows || []);
     return arr.map((w) => ({
       hwnd: String(w.hwnd),
+      processId: w.processId,
       title: w.title || "",
       process: w.processName || "",
       icon: w.icon || "",
@@ -5282,11 +5291,34 @@ ${isPowerControlEnabled() ? `
     ms.mirrored = !!res?.mirrored;
   }
 
+  async function msLoadWindows() {
+    const windows = [];
+    let offset = 0;
+    let snapshotId = null;
+    let selfElevated = false;
+    do {
+      const page = await rpc("msGetWindows", { includeIcons: true, snapshotId, offset }, 8000);
+      if (msFailed(page)) throw page;
+      windows.push(...msNormWindows(page));
+      selfElevated = !!page.selfElevated;
+      if (page.nextOffset == null) break;
+      if (!page.snapshotId || page.nextOffset <= offset || (snapshotId && page.snapshotId !== snapshotId)) {
+        throw new Error("窗口列表分页已失效，请刷新");
+      }
+      snapshotId = page.snapshotId;
+      offset = page.nextOffset;
+    } while (true);
+    return { windows, selfElevated };
+  }
+
   async function msReload(silent) {
     const ms = msState();
     if (ms.loading) return;
     ms.loading = true;
-    if (!silent) ms.error = "";
+    if (!silent) {
+      ms.error = "";
+      ms.windowError = "";
+    }
     try {
       const d = await rpc("msGetDisplays", {}, 8000);
       if (msFailed(d)) throw d;
@@ -5295,17 +5327,22 @@ ${isPowerControlEnabled() ? `
       ms.error = "";
       if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
 
-      const [w, r, f] = await Promise.all([
-        rpc("msGetWindows", { includeIcons: true }, 8000)
-          .catch(() => rpc("msGetWindows", { includeIcons: false }, 6000))
-          .catch(() => ({ windows: [] })),
-        rpc("msGetRules", {}, 6000).catch(() => ({ rules: [] })),
-        rpc("msGetForeground", {}, 6000).catch(() => null)
+      const [w, r, f] = await Promise.allSettled([
+        msLoadWindows(),
+        rpc("msGetRules", {}, 6000),
+        rpc("msGetForeground", {}, 6000)
       ]);
-      ms.windows = msNormWindows(w);
-      ms.selfElevated = !!w?.selfElevated;
-      ms.rules = msNormRules(r);
-      ms.foreground = msNormForeground(f);
+      if (w.status === "fulfilled") {
+        ms.windows = w.value.windows;
+        ms.selfElevated = w.value.selfElevated;
+        ms.windowsLoaded = true;
+        ms.windowError = "";
+      } else {
+        ms.windowError = msErrorText(w.reason);
+      }
+      if (r.status === "fulfilled" && !msFailed(r.value)) ms.rules = msNormRules(r.value);
+      if (f.status === "fulfilled" && !msFailed(f.value)) ms.foreground = msNormForeground(f.value);
+      if (!msDisplayById(ms.selectedDisplayId)) ms.selectedDisplayId = msSelectedDisplay()?.id || "";
     } catch (err) {
       ms.error = msErrorText(err);
     } finally {
@@ -5358,19 +5395,42 @@ ${isPowerControlEnabled() ? `
     return { count: mu?.displayCount ?? (msState().displays.length || 1), mirrored: !!(mu?.mirrored || msState().mirrored) };
   }
 
+  function msFocusKey(element) {
+    if (!element) return "";
+    for (const [key, value] of Object.entries(element.dataset)) {
+      if (key.startsWith("ms")) return `${key}:${value}`;
+    }
+    return "";
+  }
+
+  function msRestoreFocus(key, inSheet = false) {
+    const items = getFocusableItems();
+    const match = key ? items.findIndex((el) => msFocusKey(el) === key) : -1;
+    const displayId = msSelectedDisplay()?.id;
+    const fallback = inSheet
+      ? items.findIndex((el) => el.dataset.msCancel)
+      : items.findIndex((el) => displayId && el.dataset.msDisplay === displayId);
+    state.focusIndex = match >= 0 ? match : Math.max(0, fallback);
+  }
+
   function msOpenSheet(sheet) {
     const ms = msState();
-    ms.prevFocus = state.focusIndex;
+    ms.prevFocus = msFocusKey(document.querySelector(".gp-focused"));
     ms.sheet = sheet;
     state.focusIndex = 0;
     render();
   }
 
-  function msCloseSheet() {
+  function msDismissSheet() {
     const ms = msState();
-    if (!ms.sheet) return false;
     ms.sheet = null;
-    state.focusIndex = ms.prevFocus || 0;
+    ms.restoreFocus = ms.prevFocus || "";
+    state.focusIndex = 0;
+  }
+
+  function msCloseSheet() {
+    if (!msState().sheet) return false;
+    msDismissSheet();
     render();
     return true;
   }
@@ -5497,7 +5557,7 @@ ${isPowerControlEnabled() ? `
           <span>记住：以后自动放到这块屏幕</span>
           <button class="cw-switch ${ms.remember ? "on" : ""}" role="switch" aria-checked="${ms.remember}" aria-label="记住：以后自动放到这块屏幕" data-ms-remember="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
         </div>
-        ${(state.losslessStatus?.installed || state.snapshot?.lossless?.installed) ? `
+        ${state.snapshot?.lossless?.installed ? `
         <div class="gb-sheet-switch">
           <span>移动后开启 Lossless 缩放</span>
           <button class="cw-switch ${ms.losslessAfterMove ? "on" : ""}" role="switch" aria-checked="${!!ms.losslessAfterMove}" aria-label="移动后开启 Lossless 缩放" data-ms-lossless="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
@@ -5542,7 +5602,7 @@ ${isPowerControlEnabled() ? `
       if (!ms.loading) msReload();
       return `<div class="qam-body"><div class="gb-soon"><span class="gb-soon-icon">${gbIcon("screens")}</span><span>正在读取屏幕…</span></div></div>`;
     }
-    if (ms.error && !ms.loaded) {
+    if (ms.error) {
       return `<div class="qam-body"><div class="gb-soon">
         <span class="gb-soon-icon">${gbIcon("screens")}</span><strong>无法读取屏幕</strong><span>${esc(ms.error)}</span>
         <button class="btn" data-ms-refresh="true" data-focusable="true">重试</button></div></div>`;
@@ -5575,7 +5635,10 @@ ${isPowerControlEnabled() ? `
         <div class="gb-card gb-ms-programs">
           <div class="gb-card-title"><span>${esc(progTitle)}</span><span class="gb-card-sub">${visibleWins.length}</span></div>
           <div class="gb-ms-list">
-            ${visibleWins.length ? visibleWins.map(renderMsWindowRow).join("") : `<div class="gb-ms-hint gb-ms-none">${esc(emptyHint)}</div>`}
+            ${ms.windowError ? `<div class="gb-ms-hint is-warn">${esc(ms.windowError)} <button class="btn" data-ms-refresh="true" data-focusable="true">重试</button></div>` : ""}
+            ${visibleWins.length ? visibleWins.map(renderMsWindowRow).join("") :
+              ms.windowsLoaded && !ms.windowError ? `<div class="gb-ms-hint gb-ms-none">${esc(emptyHint)}</div>` :
+              ms.loading ? '<div class="gb-ms-hint gb-ms-none">正在读取窗口…</div>' : ""}
           </div>
         </div>
         <div class="gb-card gb-ms-rules">
@@ -5605,10 +5668,13 @@ ${isPowerControlEnabled() ? `
     ms.busy = true;
     const failOut = (err) => {
       ms.busy = false;
-      ms.sheet = null;
-      state.focusIndex = ms.prevFocus || 0;
-      msToastError(err);
-      if (!ms.sheet) render();
+      if (ms.sheet === s) {
+        msDismissSheet();
+        msToastError(err);
+        if (!ms.sheet) render();
+      } else {
+        showToast(msErrorText(err), "error");
+      }
       msReload(true);
     };
     try {
@@ -5618,23 +5684,24 @@ ${isPowerControlEnabled() ? `
         if (msFailed(res)) return failOut(res || "");
         showToast("规则已保存", "success");
       } else {
-        const res = await rpc("msMoveWindow", { hwnd: s.win.hwnd, displayId: s.target, mode: ms.mode, remember: ms.remember, titleContains: null });
+        const res = await rpc("msMoveWindow", {
+          hwnd: s.win.hwnd, processId: s.win.processId, displayId: s.target,
+          mode: ms.mode, remember: ms.remember, scaleAfterMove: ms.losslessAfterMove
+        }, ms.losslessAfterMove ? 22000 : 7000);
         if (msFailed(res)) return failOut(res || "");
-        const d = msDisplayById(s.target);
-        if (ms.losslessAfterMove) {
-          const lsRes = await rpc("lsToggle", { hwnd: s.win.hwnd, ensureStart: true }, 15000).catch((e) => ({ ok: false, message: e?.message }));
-          if (lsRes?.status) state.losslessStatus = lsRes.status;
-          if (lsRes?.ok) {
-            showToast(`已移到屏幕 ${d ? d.index : ""} 并触发 Lossless 缩放`.trim(), "success");
-          } else {
-            showToast(`已移到屏幕 ${d ? d.index : ""}，但 Lossless 启动失败：${lsRes?.message || "未知错误"}`, "error");
-          }
+        if (String(res.hwnd).toLowerCase() !== s.win.hwnd.toLowerCase() || String(res.displayId) !== s.target) {
+          return failOut({ message: "无法核对移屏结果，请刷新后确认窗口位置" });
+        }
+        const screen = msDisplayById(s.target)?.index || "";
+        if (ms.losslessAfterMove && !res.lossless?.ok) {
+          showToast(`已移到屏幕 ${screen}，但缩放未确认：${msErrorText(res.lossless)}`, "error");
+        } else if (ms.losslessAfterMove) {
+          showToast(`已移到屏幕 ${screen} 并开启 Lossless 缩放`, "success");
         } else {
-          showToast(`已移到屏幕 ${d ? d.index : ""}`.trim(), "success");
+          showToast(`已移到屏幕 ${screen}`.trim(), "success");
         }
       }
-      ms.sheet = null;
-      state.focusIndex = ms.prevFocus || 0;
+      if (ms.sheet === s) msDismissSheet();
       ms.busy = false;
       render();
       await msReload(true);
@@ -5647,8 +5714,7 @@ ${isPowerControlEnabled() ? `
     const s = msState().sheet;
     if (!s || s.type !== "confirm") return;
     const run = s.run;
-    msState().sheet = null;
-    state.focusIndex = msState().prevFocus || 0;
+    msDismissSheet();
     render();
     try {
       const res = await run();
@@ -5680,13 +5746,11 @@ ${isPowerControlEnabled() ? `
   function bindGamebarScreensEvents() {
     const ms = msState();
     const on = (sel, fn) => document.querySelectorAll(sel).forEach((el) => el.addEventListener("click", () => fn(el)));
-    on("[data-ms-refresh]", () => { ms.loaded = false; ms.error = ""; render(); });
+    on("[data-ms-refresh]", () => msReload(false));
     on("[data-ms-display]", (el) => {
       ms.selectedDisplayId = el.dataset.msDisplay;
-      const idx = state.focusIndex;
+      ms.restoreFocus = msFocusKey(el);
       render();
-      state.focusIndex = idx;
-      applySpatialFocus();
     });
     on("[data-ms-win]", (el) => {
       const w = ms.windows.find((x) => x.hwnd === el.dataset.msWin);
@@ -5698,31 +5762,19 @@ ${isPowerControlEnabled() ? `
     });
     on("[data-ms-target]", (el) => {
       ms.sheet.target = el.dataset.msTarget;
-      const idx = state.focusIndex;
       render();
-      state.focusIndex = idx;
-      applySpatialFocus();
     });
     on("[data-ms-mode]", (el) => {
       ms.mode = el.dataset.msMode;
-      const idx = state.focusIndex;
       render();
-      state.focusIndex = idx;
-      applySpatialFocus();
     });
     on("[data-ms-remember]", () => {
       ms.remember = !ms.remember;
-      const idx = state.focusIndex;
       render();
-      state.focusIndex = idx;
-      applySpatialFocus();
     });
     on("[data-ms-lossless]", () => {
       ms.losslessAfterMove = !ms.losslessAfterMove;
-      const idx = state.focusIndex;
       render();
-      state.focusIndex = idx;
-      applySpatialFocus();
     });
     on("[data-ms-cancel]", () => msCloseSheet());
     on("[data-ms-settings]", () => { msCloseSheet(); rpc("showConsole", { tab: "controls" }).catch(() => {}); });
@@ -5746,10 +5798,7 @@ ${isPowerControlEnabled() ? `
         const res = await rpc("msSaveRule", { rule: { id: r.id, processName: r.process, titleContains: r.title || null, displayId: r.displayId, displayName: r.displayName, mode: r.mode, enabled: !r.enabled } });
         if (msFailed(res)) { msToastError(res || ""); return; }
         r.enabled = !r.enabled;
-        const idx = state.focusIndex;
-        render();
-        state.focusIndex = idx;
-        applySpatialFocus();
+      render();
       } catch (err) {
         msToastError(err);
       }
@@ -5827,11 +5876,19 @@ ${isPowerControlEnabled() ? `
       showToast("正在采集 Lossless Scaling 探针…", "info");
       try {
         const res = await rpc("runLosslessProbe", { openIssue: true }, 12000);
-        if (res?.openedIssue) {
-          showToast("探针报告已复制到剪贴板并打开 GitHub 上报页", "success");
-        } else {
-          showToast(res?.savedPath ? "探针报告已保存到桌面并复制到剪贴板" : "探针报告已复制到剪贴板", "success");
-        }
+        const outcomes = [
+          res?.file?.ok ? "报告已保存到本地" : "保存报告失败",
+          res?.clipboard?.ok ? "已复制到剪贴板" : "复制到剪贴板失败",
+          res?.browser?.ok ? "已请求默认浏览器打开 GitHub" : "打开 GitHub 失败"
+        ];
+        showToast(outcomes.join(" · "), res?.ok ? "success" : "error");
+        const modal = document.getElementById("modalBackdrop");
+        document.getElementById("modalTitle").textContent = "Lossless Scaling 探针报告";
+        document.getElementById("modalSubtitle").textContent = res?.savedPath || "";
+        document.getElementById("modalBody").innerHTML =
+          `<p>${esc(outcomes.join(" · "))}</p>${res?.report ? `<pre style="white-space:pre-wrap">${esc(res.report)}</pre>` : ""}`;
+        modal.classList.remove("hidden");
+        applySpatialFocus();
       } catch (err) {
         showToast(err?.message || "探针采集失败", "error");
       } finally {
@@ -5849,19 +5906,18 @@ ${isPowerControlEnabled() ? `
     document.querySelector("[data-ls-toggle]")?.addEventListener("click", async (ev) => {
       const btn = ev.currentTarget;
       if (btn) btn.disabled = true;
-      const cur = state.losslessStatus || state.snapshot?.lossless;
+      const cur = state.snapshot?.lossless;
       showToast(cur?.scaling ? "正在关闭 Lossless 缩放…" : "正在触发 Lossless 缩放…", "info");
       try {
         const res = await rpc("lsToggle", {}, 15000);
-        if (res?.status) state.losslessStatus = res.status;
         if (!res?.ok) {
           showToast(res?.message || "Lossless Scaling 触发失败", "error");
         } else if (res.action === "stopped") {
           showToast("已关闭 Lossless 缩放", "success");
         } else if (res.action === "launched_and_started") {
-          showToast(`已启动并开启 Lossless 缩放 (${res.status?.hotkeyText || "Ctrl+Alt+S"})`, "success");
+          showToast(`已启动并开启 Lossless 缩放 (${res.status?.hotkeyText || ""})`, "success");
         } else {
-          showToast(`已开启 Lossless 缩放 (${res.status?.hotkeyText || "Ctrl+Alt+S"})`, "success");
+          showToast(`已开启 Lossless 缩放 (${res.status?.hotkeyText || ""})`, "success");
         }
         if (IS_GAMEBAR && state.qamTab === "home") render();
       } catch (err) {
@@ -6739,6 +6795,14 @@ ${powerCtl ? `
     const mainView = document.getElementById("mainView");
     const routeKey = getScrollRouteKey();
     const sameRoute = state.lastScrollRouteKey === routeKey;
+    const ms = IS_GAMEBAR && state.qamTab === "screens" ? msState() : null;
+    const inSameSheet = ms && state.renderedMsSheet === ms.sheet;
+    const keepMsFocus = ms && (ms.restoreFocus !== undefined || (sameRoute && inSameSheet));
+    const msKey = keepMsFocus ? ms.restoreFocus ?? msFocusKey(document.querySelector(".gp-focused")) : "";
+    if (ms) {
+      state.renderedMsSheet = ms.sheet;
+      delete ms.restoreFocus;
+    }
 
     if (mainView && sameRoute && mainView.children.length > 0) {
       state.scrollPositions[routeKey] = {
@@ -6824,6 +6888,8 @@ ${powerCtl ? `
     bindViewEvents();
     if (IS_GAMEBAR) bindGamebarEvents();
     bindPluginViewEvents();
+    if (keepMsFocus) msRestoreFocus(msKey, !!ms.sheet);
+    if (state.recordingId && !document.getElementById(comboRecordButton(state.recordingTarget))) cancelComboRecord();
     syncGyroLivePolling();
     applySpatialFocus(false);
   }
@@ -7243,6 +7309,7 @@ ${powerCtl ? `
                 </div>
                 <div class="plugin-store-add-row" style="margin-top:8px;">
                   <input id="pluginDirectUrlInput" class="plugin-text-input" type="text" placeholder="例如：owner/halodeck-plugin 或 https://github.com/.../plugin.zip" value="${esc(state.pluginDirectUrlDraft)}" />
+                  <input id="pluginDirectSha256Input" class="plugin-text-input" type="text" placeholder="发行方提供的 SHA-256" aria-label="SHA-256" value="${esc(state.pluginDirectSha256Draft || "")}" />
                   <button id="btnInstallPluginFromUrl" class="btn btn-sm btn-primary" data-focusable="true">下载并安装</button>
                 </div>
                 <div class="plugin-sources-box" style="margin-top:12px;">
@@ -7440,8 +7507,9 @@ ${powerCtl ? `
     body.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:12px;">
         <div class="plugin-consent-warn">
-          该插件由第三方社区开发者提供，并非 AllyDeck 官方内置功能。启用后请自行甄别其来源与用途，切勿在联机反作弊游戏中使用违规工具。
+          该插件由第三方社区开发者提供。启用后请自行甄别其来源与用途。
         </div>
+        ${plugin.hasBackend ? "<p>确认后，此版本可以在本机启动可执行文件或脚本，包括在后台自动启动。</p>" : ""}
         <div>
           <div style="font-size:12px;font-weight:700;margin-bottom:6px;">该插件申请的权限：</div>
           <div class="plugin-perm-row">${renderPluginPermBadges(plugin.permissions)}</div>
@@ -7461,7 +7529,7 @@ ${powerCtl ? `
     });
     document.getElementById("btnPluginConsentConfirm")?.addEventListener("click", async () => {
       try {
-        await rpc("setPluginEnabled", { pluginId: plugin.id, enabled: true, consentAccepted: true });
+        await rpc("setPluginEnabled", { pluginId: plugin.id, enabled: true, consentAccepted: true, installRevision: plugin.installRevision });
         modal.classList.add("hidden");
         showToast(`已启用插件：${plugin.name}`, "success");
       } catch (err) {
@@ -7494,7 +7562,7 @@ ${powerCtl ? `
   async function setPowerAndFanControl(enabled) {
     try {
       const res = await rpc("setPowerAndFanControl", { enabled });
-      if (res?.message) showToast(res.message, enabled ? "success" : "info");
+      if (res?.message) showToast(res.message, res.ok === false ? "error" : enabled ? "success" : "info");
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -7893,13 +7961,22 @@ ${powerCtl ? `
     document.getElementById("pluginDirectUrlInput")?.addEventListener("input", (e) => {
       state.pluginDirectUrlDraft = e.target.value || "";
     });
+    document.getElementById("pluginDirectSha256Input")?.addEventListener("input", (e) => {
+      state.pluginDirectSha256Draft = e.target.value || "";
+    });
 
     document.getElementById("btnInstallPluginFromUrl")?.addEventListener("click", async () => {
       const url = (document.getElementById("pluginDirectUrlInput")?.value || state.pluginDirectUrlDraft || "").trim();
       if (!url) { showToast("请输入插件 .zip 链接或 GitHub owner/repo", "warn"); return; }
       try {
-        const res = await rpc("installPluginFromUrl", { url, name: url });
+        const sha256 = (document.getElementById("pluginDirectSha256Input")?.value || "").trim();
+        if (!/^[a-f0-9]{64}$/i.test(sha256)) {
+          showToast("请输入发行方提供的 64 位 SHA-256 校验值", "warn");
+          return;
+        }
+        const res = await rpc("installPluginFromUrl", { url, sha256, name: url });
         state.pluginDirectUrlDraft = "";
+        state.pluginDirectSha256Draft = "";
         state.pluginsSubTab = "installed";
         showToast(res?.message || "插件安装完成", "success");
         render();
@@ -7953,12 +8030,12 @@ ${powerCtl ? `
         const pid = btn.dataset.pluginToggle;
         const p = (state.snapshot?.plugins || []).find((x) => x.id === pid);
         if (!p || !p.isValid) return;
-        if (!p.enabled && !p.consentAccepted) {
+        if (!p.enabled && (!p.consentAccepted || (p.hasBackend && !p.backendConsentAccepted))) {
           openPluginConsentModal(p);
           return;
         }
         try {
-          await rpc("setPluginEnabled", { pluginId: p.id, enabled: !p.enabled, consentAccepted: true });
+          await rpc("setPluginEnabled", { pluginId: p.id, enabled: !p.enabled });
           showToast(!p.enabled ? `已启用插件：${p.name}` : `已停用插件：${p.name}`, "info");
         } catch (err) {
           showToast(err.message, "error");
@@ -7969,12 +8046,12 @@ ${powerCtl ? `
     (state.snapshot?.plugins || []).forEach((p) => {
       if (!p.isValid) return;
       document.getElementById(`swPlugin_${p.id}`)?.addEventListener("click", async () => {
-        if (!p.enabled && !p.consentAccepted) {
+        if (!p.enabled && (!p.consentAccepted || (p.hasBackend && !p.backendConsentAccepted))) {
           openPluginConsentModal(p);
           return;
         }
         try {
-          await rpc("setPluginEnabled", { pluginId: p.id, enabled: !p.enabled, consentAccepted: true });
+          await rpc("setPluginEnabled", { pluginId: p.id, enabled: !p.enabled });
           showToast(!p.enabled ? `已启用插件：${p.name}` : `已停用插件：${p.name}`, "info");
         } catch (err) {
           showToast(err.message, "error");
@@ -9479,10 +9556,7 @@ ${powerCtl ? `
     document.getElementById("btnResetGamepadCombos")?.addEventListener("click", async () => {
       const s = state.snapshot?.settings;
       if (!s) return;
-      if (state.recordingTarget) {
-        state.recordingTarget = null;
-        await rpc("cancelRecordGamepadCombo");
-      }
+      if (state.recordingTarget) await cancelComboRecord();
       await rpc("saveSettings", {
         ...s,
         consoleGamepadCombo: { buttons: ["BACK", "LB"] },
@@ -10484,26 +10558,58 @@ ${powerCtl ? `
     renderModalContent();
   }
 
+  function comboRecordButton(target) {
+    return ({ console: "btnRecordConsoleCombo", qam: "btnRecordQamCombo", osd: "btnRecordOsdCombo", insert: "btnRecordInsCombo", mouse: "btnRecordMouseCombo" })[target];
+  }
+
+  function cancelComboRecord() {
+    const recordingId = state.recordingId;
+    state.recordingId = null;
+    state.recordingTarget = null;
+    if (!recordingId) return Promise.resolve();
+    return rpc("cancelRecordGamepadCombo", { recordingId }, 2500).catch(() => {});
+  }
+
   async function startRecordCombo(target) {
     if (state.recordingTarget === target) {
-      state.recordingTarget = null;
-      await rpc("cancelRecordGamepadCombo");
+      await cancelComboRecord();
       render();
       showToast("已取消组合键录制", "info");
       return;
     }
+    if (state.recordingId) await cancelComboRecord();
+    const recordingId = crypto.randomUUID();
+    state.recordingId = recordingId;
     state.recordingTarget = target;
     render();
-    await rpc("beginRecordGamepadCombo");
-    showToast("请在手柄上同时按下目标组合键后松开...", "info");
+    try {
+      await rpc("beginRecordGamepadCombo", { recordingId }, 2500);
+      if (state.recordingId === recordingId) showToast("请在手柄上同时按下目标组合键后松开", "info");
+    } catch (err) {
+      if (state.recordingId !== recordingId) return;
+      await cancelComboRecord();
+      render();
+      showToast(err.message, "error");
+    }
   }
+
+  window.addEventListener("pagehide", cancelComboRecord);
+  window.addEventListener("blur", () => {
+    if (state.recordingId) {
+      cancelComboRecord();
+      render();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && state.recordingId) {
+      cancelComboRecord();
+      render();
+    }
+  });
 
   async function clearGamepadCombo(target) {
     if (!state.snapshot?.settings) return;
-    if (state.recordingTarget === target) {
-      state.recordingTarget = null;
-      await rpc("cancelRecordGamepadCombo");
-    }
+    if (state.recordingTarget === target) await cancelComboRecord();
     const next = { ...state.snapshot.settings };
     const labels = {
       console: "打开主界面",
@@ -10527,6 +10633,12 @@ ${powerCtl ? `
   async function finishGamepadComboRecord(buttons) {
     const target = state.recordingTarget;
     state.recordingTarget = null;
+    state.recordingId = null;
+    if (target && !buttons) {
+      render();
+      showToast("手柄组合键录制超时", "warn");
+      return;
+    }
     if (target && buttons?.length && buttons.length < 2) {
       render();
       showToast("为避免占用游戏内单键（如 Start/A/B），全局快捷键请至少同时按下 2 个按键组合", "warn");
@@ -10539,8 +10651,13 @@ ${powerCtl ? `
       else if (target === "osd") next.osdGamepadCombo = { buttons };
       else if (target === "mouse") next.mouseModeGamepadCombo = { buttons };
       else if (target === "insert") next.insertGamepadCombo = { buttons };
-      await rpc("saveSettings", next);
-      showToast(`已保存手柄组合键：${buttons.join(" + ")}`, "success");
+      try {
+        await rpc("saveSettings", next);
+        showToast(`已保存手柄组合键：${buttons.join(" + ")}`, "success");
+      } catch (err) {
+        render();
+        showToast(err.message, "warn");
+      }
     } else {
       render();
     }

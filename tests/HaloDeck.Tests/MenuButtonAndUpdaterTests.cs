@@ -335,6 +335,8 @@ public sealed class MenuButtonAndUpdaterTests
             staged = await svc.DownloadAndStageUpdateAsync(info, mirrorPrefix: mirror);
             Assert.Equal(goodSha, staged.VerifiedSha256);
             Assert.True(File.Exists(Path.Combine(staged.PayloadDir, "HaloDeck.exe")));
+            Assert.Equal(directShaUrl, seenUrls[0]);
+            Assert.DoesNotContain(mirror + directShaUrl, seenUrls);
             Assert.Contains(mirror + directZipUrl, seenUrls);
             Assert.Contains(directZipUrl, seenUrls);
 

@@ -238,6 +238,8 @@ public sealed class PluginStateEntry
 {
     public bool Enabled { get; set; }
     public bool ConsentAccepted { get; set; }
+    public bool BackendConsentAccepted { get; set; }
+    public Guid InstallRevision { get; set; }
     public List<string> ApprovedPermissions { get; set; } = new();
     public bool RevokedByStore { get; set; }
     public string RevokedReason { get; set; } = string.Empty;
@@ -260,6 +262,8 @@ public sealed class InstalledPluginInfo
     public bool HasBackend { get; set; }
     public bool Enabled { get; set; }
     public bool ConsentAccepted { get; set; }
+    public bool BackendConsentAccepted { get; set; }
+    public Guid InstallRevision { get; set; }
     public bool RevokedByStore { get; set; }
     public string RevokedReason { get; set; } = string.Empty;
     public bool BackendRunning { get; set; }
