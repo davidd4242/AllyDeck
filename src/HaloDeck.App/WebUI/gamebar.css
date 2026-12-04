@@ -338,6 +338,8 @@ body.host-gamebar .gb-fg-screen,
 body.host-gamebar .gb-row-status { font-size: 11px; color: var(--gb-text2); white-space: nowrap; }
 body.host-gamebar .gb-row-status.is-link { color: var(--gb-red); }
 body.host-gamebar .gb-row-status.is-link::after { content: " ›"; }
+body.host-gamebar .gb-lossless.is-on { background: var(--gb-red); border-color: var(--gb-red); }
+body.host-gamebar .gb-lossless.is-on .gb-row-status { color: #ffffff; font-weight: 600 !important; }
 
 body.host-gamebar .gb-card { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; padding: 8px 10px 10px; }
 body.host-gamebar .gb-card-title { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; }

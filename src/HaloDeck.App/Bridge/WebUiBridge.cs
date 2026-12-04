@@ -68,6 +68,7 @@ public sealed class WebUiBridge : IDisposable
 
     private readonly UiChannelHub _channels = new(BridgeLog.Write);
     private readonly MultiScreenService _multiScreen;
+    private readonly LosslessScalingService _lossless = new();
     private readonly Dictionary<WebView2, WebView2UiChannel> _webViewChannels = new();
     private Task<CoreWebView2Environment>? _sharedEnvTask;
     private AppSettings _settings;
@@ -1212,6 +1213,8 @@ public sealed class WebUiBridge : IDisposable
                 "msDeleteRule" => await MsDeleteRuleAsync(payload),
                 "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
                 "runLosslessProbe" => await RunLosslessProbeAsync(payload),
+                "lsGetStatus" => await Task.Run(() => _lossless.GetStatus()),
+                "lsToggle" => await LsToggleAsync(payload),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
 
@@ -1270,6 +1273,7 @@ public sealed class WebUiBridge : IDisposable
             isPackaged = PackageIdentity.IsPackaged,
             powerControlEnabled = AllyDeckFeatureScope.PowerAndFanControlEnabled,
             multiScreen = MsSummarySafe(),
+            lossless = LosslessSummarySafe(),
             steadyEcoEnabled = AllyDeckFeatureScope.SteadyEcoEnabled,
             selfUpdateSupported = _appUpdater.SelfUpdateSupported,
             memoryHealth = Win32Interop.GetSystemMemoryHealth(),
@@ -4138,6 +4142,55 @@ public sealed class WebUiBridge : IDisposable
             });
         }
         return new { available = _armouryCrateAppId != null, launched = action == "launch" && _armouryCrateAppId != null };
+    }
+
+    private object LosslessSummarySafe()
+    {
+        try
+        {
+            var s = _lossless.GetStatus();
+            return new
+            {
+                installed = s.Installed,
+                running = s.Running,
+                scaling = s.Scaling,
+                hotkeyText = s.HotkeyText,
+                profileSummary = s.ProfileSummary,
+                multiDisplayMode = s.MultiDisplayMode
+            };
+        }
+        catch
+        {
+            return new { installed = false, running = false, scaling = false, hotkeyText = "Ctrl+Alt+S", profileSummary = "", multiDisplayMode = false };
+        }
+    }
+
+    private async Task<object> LsToggleAsync(JsonElement payload)
+    {
+        long? hwnd = null;
+        string? rawHwnd = MsReadString(payload, "hwnd");
+        if (!string.IsNullOrWhiteSpace(rawHwnd) && HwndText.TryParse(rawHwnd, out long parsed) && parsed != 0)
+        {
+            hwnd = parsed;
+        }
+        bool ensureStart = MsReadBool(payload, "ensureStart", false);
+        var res = await _lossless.ToggleAsync(hwnd, ensureStart, _multiScreen);
+        return new
+        {
+            ok = res.Ok,
+            action = res.Action,
+            errorCode = res.ErrorCode,
+            message = res.Message,
+            status = new
+            {
+                installed = res.Status.Installed,
+                running = res.Status.Running,
+                scaling = res.Status.Scaling,
+                hotkeyText = res.Status.HotkeyText,
+                profileSummary = res.Status.ProfileSummary,
+                multiDisplayMode = res.Status.MultiDisplayMode
+            }
+        };
     }
 
     private async Task<object> RunLosslessProbeAsync(JsonElement payload)

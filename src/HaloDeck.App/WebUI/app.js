@@ -5124,6 +5124,19 @@ ${isPowerControlEnabled() ? `
             </button>
           ` : "")}
 
+          ${(() => {
+            const ls = state.losslessStatus || snap.lossless;
+            if (!ls || !ls.installed) return "";
+            const sub = ls.profileSummary ? ` · ${esc(ls.profileSummary)}` : "";
+            const st = ls.scaling ? "缩放中" : (ls.running ? "待命" : "一键开启");
+            return `
+            <button class="gb-row gb-lossless ${ls.scaling ? "is-on" : ""}" data-ls-toggle="true" data-focusable="true">
+              <span class="gb-row-icon">${gbIcon("opti")}</span>
+              <span class="gb-row-title">Lossless 缩放${sub}</span>
+              <span class="gb-row-status">${st}</span>
+            </button>`;
+          })()}
+
           <div class="gb-card gb-refresh">
             <div class="gb-card-title"><span>刷新率</span>${resText ? `<span class="gb-card-sub">${esc(resText)}</span>` : ""}</div>
             ${renderSegmented("data-refresh-hz", hzOptions, activeRefreshVal, "compact full")}
@@ -5475,7 +5488,12 @@ ${isPowerControlEnabled() ? `
         <div class="gb-sheet-switch">
           <span>记住：以后自动放到这块屏幕</span>
           <button class="cw-switch ${ms.remember ? "on" : ""}" role="switch" aria-checked="${ms.remember}" aria-label="记住：以后自动放到这块屏幕" data-ms-remember="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
-        </div>`}
+        </div>
+        ${(state.losslessStatus?.installed || state.snapshot?.lossless?.installed) ? `
+        <div class="gb-sheet-switch">
+          <span>移动后开启 Lossless 缩放</span>
+          <button class="cw-switch ${ms.losslessAfterMove ? "on" : ""}" role="switch" aria-checked="${!!ms.losslessAfterMove}" aria-label="移动后开启 Lossless 缩放" data-ms-lossless="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
+        </div>` : ""}`}
         <div class="gb-sheet-actions">
           <button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button>
           <button class="btn btn-primary" data-ms-confirm="true" data-focusable="true" ${s.target ? "" : "disabled"}>${s.rule ? "保存规则" : "确认移动"}</button>
@@ -5595,7 +5613,17 @@ ${isPowerControlEnabled() ? `
         const res = await rpc("msMoveWindow", { hwnd: s.win.hwnd, displayId: s.target, mode: ms.mode, remember: ms.remember, titleContains: null });
         if (msFailed(res)) return failOut(res || "");
         const d = msDisplayById(s.target);
-        showToast(`已移到屏幕 ${d ? d.index : ""}`.trim(), "success");
+        if (ms.losslessAfterMove) {
+          const lsRes = await rpc("lsToggle", { hwnd: s.win.hwnd, ensureStart: true }, 15000).catch((e) => ({ ok: false, message: e?.message }));
+          if (lsRes?.status) state.losslessStatus = lsRes.status;
+          if (lsRes?.ok) {
+            showToast(`已移到屏幕 ${d ? d.index : ""} 并触发 Lossless 缩放`.trim(), "success");
+          } else {
+            showToast(`已移到屏幕 ${d ? d.index : ""}，但 Lossless 启动失败：${lsRes?.message || "未知错误"}`, "error");
+          }
+        } else {
+          showToast(`已移到屏幕 ${d ? d.index : ""}`.trim(), "success");
+        }
       }
       ms.sheet = null;
       state.focusIndex = ms.prevFocus || 0;
@@ -5657,6 +5685,7 @@ ${isPowerControlEnabled() ? `
       if (!w) return;
       ms.mode = "keep";
       ms.remember = false;
+      ms.losslessAfterMove = false;
       msOpenSheet({ type: "move", win: w, target: (ms.displays.find((d) => d.id !== w.displayId) || {}).id || "", rule: false });
     });
     on("[data-ms-target]", (el) => {
@@ -5675,6 +5704,13 @@ ${isPowerControlEnabled() ? `
     });
     on("[data-ms-remember]", () => {
       ms.remember = !ms.remember;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-lossless]", () => {
+      ms.losslessAfterMove = !ms.losslessAfterMove;
       const idx = state.focusIndex;
       render();
       state.focusIndex = idx;
@@ -5800,6 +5836,30 @@ ${isPowerControlEnabled() ? `
         if (!res?.launched) showToast("未找到 Armoury Crate SE", "error");
       } catch (err) {
         showToast(err.message, "error");
+      }
+    });
+    document.querySelector("[data-ls-toggle]")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn) btn.disabled = true;
+      const cur = state.losslessStatus || state.snapshot?.lossless;
+      showToast(cur?.scaling ? "正在关闭 Lossless 缩放…" : "正在触发 Lossless 缩放…", "info");
+      try {
+        const res = await rpc("lsToggle", {}, 15000);
+        if (res?.status) state.losslessStatus = res.status;
+        if (!res?.ok) {
+          showToast(res?.message || "Lossless Scaling 触发失败", "error");
+        } else if (res.action === "stopped") {
+          showToast("已关闭 Lossless 缩放", "success");
+        } else if (res.action === "launched_and_started") {
+          showToast(`已启动并开启 Lossless 缩放 (${res.status?.hotkeyText || "Ctrl+Alt+S"})`, "success");
+        } else {
+          showToast(`已开启 Lossless 缩放 (${res.status?.hotkeyText || "Ctrl+Alt+S"})`, "success");
+        }
+        if (IS_GAMEBAR && state.qamTab === "home") render();
+      } catch (err) {
+        showToast(err?.message || "Lossless Scaling 调用失败", "error");
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
   }
