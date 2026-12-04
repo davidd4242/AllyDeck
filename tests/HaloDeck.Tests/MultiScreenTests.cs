@@ -1,5 +1,7 @@
 using System.Text.Json;
 using HaloDeck.Core.MultiScreen;
+using HaloDeck.App.Bridge;
+using HaloDeck.App.Native.MultiScreen;
 using Xunit;
 
 namespace HaloDeck.Tests;
@@ -312,18 +314,33 @@ internal sealed class FakeWindowOps : IWindowOps
     public uint Style = 0x00CF0000; // WS_OVERLAPPEDWINDOW
     public uint ExStyle = 0x00000100;
     public int SetRectError;
+    public long Monitor = 1;
+    public int PartialStyleFailures;
+    public bool RefusesRestore;
+    public bool RestoreToMaximized;
+    public Action<long>? BeforeSetRect;
+    public Action? AfterMaximize;
     public Func<RectI, RectI>? AfterSetRect; // 模拟程序收到 WM_DPICHANGED 后自己改尺寸
 
+    public int CheckResponsive(long hwnd) => 0;
     public bool IsWindow(long hwnd) => Exists;
     public bool IsMinimized(long hwnd) => Minimized;
     public bool IsMaximized(long hwnd) => Maximized;
-    public int Restore(long hwnd) { Calls.Add("Restore"); Minimized = false; Maximized = false; return 0; }
-    public int Maximize(long hwnd) { Calls.Add("Maximize"); Maximized = true; return 0; }
+    public int Restore(long hwnd)
+    {
+        Calls.Add("Restore");
+        if (RefusesRestore) return 0;
+        Maximized = Minimized && RestoreToMaximized;
+        Minimized = false;
+        return 0;
+    }
+    public int Maximize(long hwnd) { Calls.Add("Maximize"); Maximized = true; AfterMaximize?.Invoke(); return 0; }
     public RectI GetRect(long hwnd) => Rect;
-    public long GetMonitor(long hwnd) => 1;
+    public long GetMonitor(long hwnd) => Monitor;
     public int GetDpiForMonitor(long monitor) => Dpi;
     public int SetRect(long hwnd, RectI rect, bool frameChanged)
     {
+        BeforeSetRect?.Invoke(hwnd);
         Calls.Add($"SetRect:{rect.X},{rect.Y},{rect.Width},{rect.Height}{(frameChanged ? ":frame" : "")}");
         if (SetRectError != 0) return SetRectError;
         Rect = AfterSetRect?.Invoke(rect) ?? rect;
@@ -331,7 +348,19 @@ internal sealed class FakeWindowOps : IWindowOps
         return 0;
     }
     public (uint Style, uint ExStyle) GetStyles(long hwnd) => (Style, ExStyle);
-    public int SetStyles(long hwnd, uint style, uint exStyle) { Calls.Add($"SetStyles:{style:X}"); Style = style; ExStyle = exStyle; return 0; }
+    public int SetStyles(long hwnd, uint style, uint exStyle, Action checkActive)
+    {
+        Calls.Add($"SetStyles:{style:X}");
+        Style = style;
+        if (PartialStyleFailures > 0)
+        {
+            PartialStyleFailures--;
+            return 87;
+        }
+        checkActive();
+        ExStyle = exStyle;
+        return 0;
+    }
     public bool IsTargetElevated(long hwnd) => Elevated;
     public bool IsSelfElevated => SelfElevated;
     public bool IsExclusiveFullscreen(long hwnd) => Exclusive;
@@ -342,6 +371,7 @@ public class MultiScreenPlacementEngineTests
     private static readonly DisplayInfo Target = new()
     {
         Id = "mon-ext",
+        MonitorHandles = new[] { 1L, 2L },
         Dpi = 96,
         Bounds = new RectI(1920, 0, 2560, 1440),
         WorkArea = new RectI(1920, 0, 2560, 1392)
@@ -437,6 +467,153 @@ public class MultiScreenPlacementEngineTests
         Assert.Equal(originalStyle, ops.Style);
         Assert.Equal(new RectI(2800, 396, 800, 600), k.Bounds); // 按进入无边框前的 800x600 居中
     }
+
+    [Theory]
+    [InlineData(PlacementMode.Keep)]
+    [InlineData(PlacementMode.Maximize)]
+    [InlineData(PlacementMode.Borderless)]
+    public void Successful_native_call_on_wrong_monitor_is_a_business_failure(PlacementMode mode)
+    {
+        var ops = new FakeWindowOps { Monitor = 3 };
+        Assert.Equal(MsErrorCodes.Unknown, new PlacementEngine(ops).Move(1, Target, mode).ErrorCode);
+    }
+
+    [Fact]
+    public void Recheck_monitor_after_maximize_and_existence_after_positioning()
+    {
+        var ops = new FakeWindowOps();
+        ops.AfterMaximize = () => ops.Monitor = 3;
+        Assert.Equal(MsErrorCodes.Unknown, new PlacementEngine(ops).Move(1, Target, PlacementMode.Maximize).ErrorCode);
+
+        ops.BeforeSetRect = _ => ops.Exists = false;
+        Assert.Equal(MsErrorCodes.WindowGone, new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep).ErrorCode);
+    }
+
+    [Fact]
+    public void Borderless_refusing_full_coverage_rolls_back()
+    {
+        var ops = new FakeWindowOps { AfterSetRect = rect => rect with { Width = rect.Width - 10 } };
+        var original = (ops.Style, ops.ExStyle, ops.Rect);
+        var engine = new PlacementEngine(ops);
+        Assert.Equal(MsErrorCodes.Unknown, engine.Move(1, Target, PlacementMode.Borderless).ErrorCode);
+        Assert.Equal(original, (ops.Style, ops.ExStyle, ops.Rect));
+        Assert.False(engine.HasSavedStyles(1));
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public void Partial_style_write_rolls_back_or_retains_original_for_retry(int failures, bool needsRetry)
+    {
+        var ops = new FakeWindowOps { PartialStyleFailures = failures };
+        var original = (ops.Style, ops.ExStyle);
+        var engine = new PlacementEngine(ops);
+        Assert.Equal(MsErrorCodes.Unknown, engine.Move(1, Target, PlacementMode.Borderless).ErrorCode);
+        Assert.Equal(needsRetry, engine.HasSavedStyles(1));
+        Assert.False(engine.IsBorderless(1));
+        Assert.True(engine.Move(1, Target, PlacementMode.Keep).Ok);
+        Assert.Equal(original, (ops.Style, ops.ExStyle));
+        Assert.False(engine.HasSavedStyles(1));
+    }
+
+    [Fact]
+    public void Failed_keep_preserves_source_dpi_and_rect_for_retry()
+    {
+        var ops = new FakeWindowOps { Dpi = 144, Rect = new RectI(0, 0, 1200, 900) };
+        var engine = new PlacementEngine(ops);
+        Assert.True(engine.Move(1, Target, PlacementMode.Borderless).Ok);
+        ops.Dpi = 96;
+        ops.SetRectError = 87;
+        Assert.False(engine.Move(1, Target, PlacementMode.Keep).Ok);
+        Assert.True(engine.HasSavedStyles(1));
+        ops.SetRectError = 0;
+        Assert.Equal(PlacementMath.CenterInWorkArea(800, 600, Target.WorkArea), engine.Move(1, Target, PlacementMode.Keep).Bounds);
+    }
+
+    [Fact]
+    public void Restore_to_maximized_takes_two_steps_and_refusal_is_unknown()
+    {
+        var ops = new FakeWindowOps { Minimized = true, RestoreToMaximized = true };
+        Assert.True(new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep).Ok);
+        Assert.Equal(2, ops.Calls.Count(c => c == "Restore"));
+        ops.Minimized = ops.RefusesRestore = true;
+        Assert.Equal(MsErrorCodes.Unknown, new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep).ErrorCode);
+    }
+
+    [Fact]
+    public async Task Hung_window_times_out_and_does_not_lock_queries_or_other_windows()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var finished = new ManualResetEventSlim();
+        var ops = new FakeWindowOps();
+        ops.BeforeSetRect = hwnd =>
+        {
+            if (hwnd != 1) return;
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(15));
+            finished.Set();
+        };
+        var engine = new PlacementEngine(ops, TimeSpan.FromSeconds(1));
+        var stalled = Task.Run(() => engine.Move(1, Target, PlacementMode.Maximize));
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(engine.IsBorderless(1));
+            Assert.True(engine.Move(2, Target, PlacementMode.Keep).Ok);
+            Assert.Equal(MsErrorCodes.Unknown, (await stalled.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
+            // 原生调用还没返回，同一个 HWND 不能再开一个工作线程写窗口。
+            Assert.Equal(MsErrorCodes.Unknown, engine.Move(1, Target, PlacementMode.Keep).ErrorCode);
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(finished.Wait(TimeSpan.FromSeconds(5)));
+        }
+        Assert.True(engine.Move(1, Target, PlacementMode.Keep).Ok);
+        Assert.DoesNotContain("Maximize", ops.Calls);
+    }
+
+    [Fact]
+    public async Task Replaced_rule_stops_between_native_steps_and_next_rule_sees_actual_window()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int revision = 1;
+        var ops = new FakeWindowOps();
+        ops.BeforeSetRect = _ =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+        var engine = new PlacementEngine(ops, TimeSpan.FromSeconds(10));
+        var old = Task.Run(() => engine.MoveWhen(1, PlacementMode.Maximize, () => Target, () => Volatile.Read(ref revision) == 1));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        Interlocked.Increment(ref revision);
+        var latest = Task.Run(() => engine.MoveWhen(1, PlacementMode.Borderless, () =>
+        {
+            Assert.Equal(PlacementMath.CenterInWorkArea(800, 600, Target.WorkArea), ops.Rect);
+            return Target;
+        }, () => Volatile.Read(ref revision) == 2));
+        release.Set();
+        Assert.Null(await old.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True((await latest.WaitAsync(TimeSpan.FromSeconds(5)))!.Ok);
+        Assert.DoesNotContain("Maximize", ops.Calls);
+        Assert.Equal(Target.Bounds, ops.Rect);
+    }
+
+    [Fact]
+    public void Destroy_clears_style_record_before_handle_reuse()
+    {
+        var ops = new FakeWindowOps();
+        var engine = new PlacementEngine(ops);
+        Assert.True(engine.Move(1, Target, PlacementMode.Borderless).Ok);
+        engine.Forget(1);
+        Assert.False(engine.HasSavedStyles(1));
+        ops.Rect = new RectI(0, 0, 400, 300);
+        Assert.Equal(PlacementMath.CenterInWorkArea(400, 300, Target.WorkArea), engine.Move(1, Target, PlacementMode.Keep).Bounds);
+    }
+
 }
 
 public class MultiScreenRuleTests
@@ -528,6 +705,20 @@ public class MultiScreenRuleTests
     }
 
     [Fact]
+    public void Destroyed_appearance_cannot_consume_reused_handles_pending_show()
+    {
+        var core = new RuleRunnerCore();
+        var rules = new[] { Rule("game") };
+        var snap = Displays("mon-ext");
+        Assert.True(core.OnWindowShown(42, out long old));
+        core.OnWindowGone(42);
+        Assert.True(core.OnWindowShown(42, out long live));
+        Assert.False(core.IsCurrentAppearance(42, old));
+        Assert.Null(core.EvaluateShown(42, Win(42, "game"), rules, snap, old));
+        Assert.NotNull(core.EvaluateShown(42, Win(42, "game"), rules, snap, live));
+    }
+
+    [Fact]
     public void Rules_pause_when_target_missing_and_skip_when_already_in_place()
     {
         var core = new RuleRunnerCore();
@@ -541,6 +732,17 @@ public class MultiScreenRuleTests
         Assert.NotNull(core.EvaluateShown(22, Win(22, "discord.exe", on: "mon-ext"), new[] { Rule("discord.exe", mode: "maximize") }, snap));
         core.OnWindowShown(23);
         Assert.Null(core.EvaluateShown(23, Win(23, "discord.exe", on: "mon-ext", max: true), new[] { Rule("discord.exe", mode: "maximize") }, snap));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void Same_screen_keep_runs_when_styles_need_restoring(bool borderless, bool saved)
+    {
+        var state = Win(30, "game", on: "mon-ext") with { IsBorderlessByUs = borderless, HasSavedStyles = saved };
+        var result = new RuleRunnerCore().EvaluateForRule(state, Rule("game"), Displays("mon-ext"));
+        Assert.Equal(PlacementMode.Keep, result!.Mode);
     }
 
     [Fact]
@@ -685,6 +887,77 @@ public class MultiScreenRuleStoreTests : IDisposable
     }
 
     [Fact]
+    public void Read_failure_is_retried_before_save()
+    {
+        new RuleStore(FilePath).Save(New("first"));
+        var store = new RuleStore(FilePath);
+        using (File.Open(FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Throws<IOException>(() => store.GetAll());
+        store.Save(New("second"));
+        Assert.Equal(2, new RuleStore(FilePath).GetAll().Count);
+    }
+
+    [Fact]
+    public void Failed_persistence_keeps_memory_disk_and_revision()
+    {
+        var store = new RuleStore(FilePath);
+        var first = store.Save(New("first")).Rule!;
+        var bytes = File.ReadAllBytes(FilePath);
+        int notifications = 0;
+        store.Changed += () => notifications++;
+        using (File.Open(FilePath + ".tmp", FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            Assert.Throws<IOException>(() => store.Save(New("first", mode: "maximize")));
+            Assert.Throws<IOException>(() => store.Delete(first.Id));
+        }
+        Assert.Equal(0, notifications);
+        Assert.Equal("keep", Assert.Single(store.GetAll()).Mode);
+        Assert.True(store.IsCurrent(first));
+        Assert.Equal(bytes, File.ReadAllBytes(FilePath));
+        Assert.True(store.Delete(first.Id));
+    }
+
+    [Fact]
+    public void Backup_failure_preserves_corrupt_original_and_retries_recovery()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(FilePath, "broken-json");
+        var store = new RuleStore(FilePath);
+        using (File.Open(FilePath + ".bad", FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            Assert.Throws<IOException>(() => store.Save(New("first")));
+        Assert.Equal("broken-json", File.ReadAllText(FilePath));
+        Assert.False(store.LastLoadRecoveredFromCorruption);
+        Assert.Empty(store.GetAll());
+        Assert.Equal("broken-json", File.ReadAllText(FilePath + ".bad"));
+    }
+
+    [Fact]
+    public void Superseded_disabled_and_deleted_revisions_cannot_move_or_publish()
+    {
+        var store = new RuleStore(FilePath, () => DateTimeOffset.UnixEpoch);
+        var engine = new PlacementEngine(new FakeWindowOps());
+        var a = store.Save(New("app")).Rule!;
+        var b = store.Save(New("app", mode: "maximize")).Rule!;
+        Assert.Equal(a.UpdatedAt, b.UpdatedAt);
+        Assert.True(store.IsCurrent(b));
+        void AssertSkipped(MultiScreenRule obsolete)
+        {
+            Assert.Null(engine.MoveWhen(1, PlacementMode.Keep, () => throw new InvalidOperationException(),
+                () => store.IsCurrent(obsolete)));
+            bool published = false;
+            store.IfCurrent(obsolete, () => published = true);
+            Assert.False(published);
+        }
+        AssertSkipped(a);
+        b.Enabled = false;
+        store.Save(b);
+        AssertSkipped(b);
+        var active = store.Save(New("app")).Rule!;
+        store.Delete(active.Id);
+        AssertSkipped(active);
+    }
+
+    [Fact]
     public void Changed_event_fires_on_save_and_delete()
     {
         var store = new RuleStore(FilePath);
@@ -745,6 +1018,32 @@ public class MultiScreenForegroundTests
     }
 
     [Fact]
+    public void Poll_and_zorder_fallback_do_not_consume_a_foreground_change()
+    {
+        var history = new ForegroundHistory();
+        var initial = new WindowInfo { Handle = 10, Hwnd = "0xA", DisplayId = "a" };
+        history.SetBaseline(MsForegroundResult.ForWindow(initial, "current"));
+        history.Observe(10, true);
+        Assert.False(history.RecordPublication(MsForegroundResult.ForWindow(initial, "last")));
+        var b = new WindowInfo { Handle = 20, Hwnd = "0x14", DisplayId = "a" };
+        var poll = ForegroundResolver.Pick(20, IsEligible, history.Last, Array.Empty<(long, bool)>());
+        Assert.Equal(20L, poll!.Value.Hwnd);
+        Assert.Equal(10L, history.Last);
+        history.Observe(20, true);
+        history.Observe(99, false);
+        Assert.Equal(20L, history.Last);
+        Assert.True(history.RecordPublication(MsForegroundResult.ForWindow(b, "last")));
+        Assert.False(history.RecordPublication(MsForegroundResult.ForWindow(b, "current")));
+        Assert.True(history.RecordPublication(MsForegroundResult.ForWindow(b with { DisplayId = "b" }, "last")));
+        Assert.True(history.NeedsRecheck(20, destroyed: true));
+        Assert.Equal(0L, history.Last);
+        var fallback = new WindowInfo { Handle = 30, Hwnd = "0x1E" };
+        history.RecordPublication(MsForegroundResult.ForWindow(fallback, "zorder"));
+        Assert.True(history.NeedsRecheck(30, destroyed: true));
+        Assert.Equal(0L, history.Last);
+    }
+
+    [Fact]
     public void Foreground_json_shape_matches_contract()
     {
         var w = new WindowInfo { Hwnd = "0x10", Name = "Google Chrome", Icon = "data:image/png;base64,AA==", DisplayId = "mon-a", ProcessName = "chrome.exe" };
@@ -767,5 +1066,162 @@ public class MultiScreenForegroundTests
             var c = new WindowCandidate { Handle = 1, Title = "x", ClassName = "c", ProcessId = 5, ProcessName = p, IsVisible = true };
             Assert.False(WindowFilter.IsEligible(c, 4242), p);
         }
+    }
+}
+
+public class MultiScreenDisplayPublicationTests
+{
+    private sealed class Source : IDisplaySource
+    {
+        public int Width = 800;
+        public Action? DuringRead;
+        public IReadOnlyList<DisplayTargetRaw> QueryTargets() => Array.Empty<DisplayTargetRaw>();
+        public IReadOnlyList<MonitorRaw> QueryMonitors()
+        {
+            int width = Width;
+            DuringRead?.Invoke();
+            return new[] { new MonitorRaw { Handle = 1, GdiDeviceName = "DISPLAY1",
+                Bounds = new RectI(0, 0, width, 600), WorkArea = new RectI(0, 0, width, 600) } };
+        }
+    }
+
+    [Fact]
+    public void Queries_and_superseded_samples_do_not_advance_the_publication_baseline()
+    {
+        var source = new Source();
+        var displays = new DisplayMonitor(source);
+        var commits = new List<(int Width, bool Changed)>();
+        void Commit(DisplaySnapshot snap, bool changed) => commits.Add((Assert.Single(snap.Displays).Bounds.Width, changed));
+        displays.Publish(() => true, Commit);
+        source.Width = 1000;
+        Assert.Equal(1000, displays.Query().Displays[0].Bounds.Width);
+        bool current = true;
+        source.DuringRead = () => current = false;
+        displays.Publish(() => current, Commit);
+        Assert.Single(commits);
+
+        source.DuringRead = null;
+        displays.Publish(() => true, Commit);
+        displays.Publish(() => true, Commit);
+        Assert.Equal(new[] { (800, false), (1000, true), (1000, false) }, commits.ToArray());
+    }
+
+    [Fact]
+    public async Task Concurrent_refresh_cannot_overtake_an_earlier_commit()
+    {
+        var source = new Source();
+        var displays = new DisplayMonitor(source);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var commits = new List<int>();
+        void Commit(DisplaySnapshot snap, bool _) => commits.Add(snap.Displays[0].Bounds.Width);
+        source.DuringRead = () =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        };
+        var first = Task.Run(() => displays.Publish(() => true, Commit));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        source.Width = 1200;
+        var second = Task.Run(() => displays.Publish(() => true, Commit));
+        release.Set();
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { 800, 1200 }, commits.ToArray());
+        Assert.Equal(1200, displays.Current.Displays[0].Bounds.Width);
+    }
+}
+
+public class MultiScreenNativeAndBridgeTests
+{
+    [Theory]
+    [InlineData("""{"rule":{"processName":"game"}}""")]
+    [InlineData("""{"rule":{"displayId":"screen"}}""")]
+    [InlineData("""{"rule":{"processName":null,"displayId":"screen"}}""")]
+    [InlineData("""{"rule":{"processName":"game","displayId":false}}""")]
+    [InlineData("""{"rule":{"processName":42,"displayId":"screen"}}""")]
+    public void Save_rule_rejects_missing_or_mistyped_required_fields(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        Assert.Throws<ArgumentException>(() => WebUiBridge.MsParseRule(doc.RootElement));
+    }
+
+    [Theory]
+    [InlineData("""{"rule":{"processName":"","displayId":"screen"}}""")]
+    [InlineData("""{"rule":{"processName":"game","displayId":""}}""")]
+    public void Explicit_empty_required_strings_reach_rule_validation(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var rule = WebUiBridge.MsParseRule(doc.RootElement);
+        Assert.NotNull(RuleStore.Validate(rule));
+    }
+
+    [Theory]
+    [InlineData(false, -1860, -138)]
+    [InlineData(true, -1900, -170)]
+    public void Minimized_restore_coordinates_respect_monitor_work_origin(bool toolWindow, int x, int y)
+    {
+        var normal = new RectI(-1900, -170, 800, 600);
+        var monitor = new RectI(-1920, -200, 1920, 1080);
+        var work = new RectI(-1880, -168, 1880, 1048);
+        Assert.Equal(new RectI(x, y, 800, 600), PlacementMath.NormalPositionToScreen(normal, monitor, work, toolWindow));
+    }
+
+    [Fact]
+    public void Destroy_of_invalid_hwnd_reaches_cleanup_only_for_window_object_itself()
+    {
+        using var host = new MultiScreenHost(_ => { });
+        var events = new List<long>();
+        host.WindowEvent += (_, h) => events.Add(h);
+        nint gone = -123;
+        host.OnWindowEvent(MultiScreenNative.EVENT_OBJECT_DESTROY, gone, 0, 0);
+        host.OnWindowEvent(MultiScreenNative.EVENT_OBJECT_DESTROY, gone, -4, 0);
+        host.OnWindowEvent(MultiScreenNative.EVENT_OBJECT_DESTROY, gone, 0, 1);
+        host.OnWindowEvent(MultiScreenNative.EVENT_OBJECT_SHOW, gone, 0, 0);
+        Assert.Equal(new[] { -123L }, events.ToArray());
+    }
+
+    [Fact]
+    public async Task Host_can_stop_during_startup_and_a_fresh_host_can_register_both_classes()
+    {
+        for (int i = 0; i < 5; i++)
+        {
+            using var host = new MultiScreenHost(_ => { });
+            await Task.WhenAll(Task.Run(host.Start), Task.Run(host.Dispose)).WaitAsync(TimeSpan.FromSeconds(5));
+            host.Start(); // 释放后延迟到达的启动调用也必须无效
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            using var ready = new ManualResetEventSlim();
+            using var host = new MultiScreenHost(_ => { });
+            host.DisplayChangeSignal += reason => { if (reason == "startup") ready.Set(); };
+            host.Start();
+            Assert.True(ready.Wait(TimeSpan.FromSeconds(5)));
+        }
+    }
+
+    [Fact]
+    public void Failed_region_transfer_releases_both_gdi_regions()
+    {
+        nint outer = MultiScreenNative.CreateRectRgn(0, 0, 100, 100);
+        nint inner = MultiScreenNative.CreateRectRgn(5, 5, 95, 95);
+        Assert.NotEqual((nint)0, outer);
+        Assert.NotEqual((nint)0, inner);
+        Assert.False(MultiScreenHost.TrySetOutline(0, outer, inner));
+        Assert.False(MultiScreenNative.DeleteObject(outer));
+        Assert.False(MultiScreenNative.DeleteObject(inner));
+    }
+
+    [Fact]
+    public void Unavailable_log_directory_skips_the_write_without_touching_the_temp_log()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "AllyDeck-multiscreen.log");
+        static (long Length, DateTime Modified)? State(string file)
+        {
+            var info = new FileInfo(file);
+            return info.Exists ? (info.Length, info.LastWriteTimeUtc) : null;
+        }
+        var before = (State(path), State(path + ".1"));
+        MultiScreenLog.Write("directory unavailable", () => throw new IOException());
+        Assert.Equal(before, (State(path), State(path + ".1")));
     }
 }

@@ -1,8 +1,13 @@
+using System.Diagnostics;
+
 namespace HaloDeck.Core.MultiScreen;
 
 /// <summary>放置相关的纯计算。</summary>
 public static class PlacementMath
 {
+    public static RectI NormalPositionToScreen(RectI normal, RectI monitor, RectI work, bool toolWindow)
+        => toolWindow ? normal : normal with { X = normal.X + work.X - monitor.X, Y = normal.Y + work.Y - monitor.Y };
+
     /// <summary>按 DPI 比例换算尺寸（物理像素）。</summary>
     public static (int Width, int Height) ScaleForDpi(int width, int height, int fromDpi, int toDpi)
     {
@@ -41,6 +46,7 @@ public static class PlacementMath
 public interface IWindowOps
 {
     bool IsWindow(long hwnd);
+    int CheckResponsive(long hwnd);
     bool IsMinimized(long hwnd);
     bool IsMaximized(long hwnd);
     int Restore(long hwnd);
@@ -50,7 +56,7 @@ public interface IWindowOps
     int GetDpiForMonitor(long monitor);
     int SetRect(long hwnd, RectI rect, bool frameChanged);
     (uint Style, uint ExStyle) GetStyles(long hwnd);
-    int SetStyles(long hwnd, uint style, uint exStyle);
+    int SetStyles(long hwnd, uint style, uint exStyle, Action checkActive);
     bool IsTargetElevated(long hwnd);
     bool IsSelfElevated { get; }
     bool IsExclusiveFullscreen(long hwnd);
@@ -63,24 +69,49 @@ public sealed class PlacementEngine
 {
     public const int ErrorAccessDenied = 5;
     public const int ErrorInvalidWindowHandle = 1400;
+    public const int ErrorTimeout = 1460;
 
     private const uint BorderStyleMask = 0x00C00000 /*CAPTION*/ | 0x00040000 /*THICKFRAME*/ | 0x00020000 /*MINIMIZEBOX*/ | 0x00010000 /*MAXIMIZEBOX*/ | 0x00080000 /*SYSMENU*/;
     private const uint BorderExStyleMask = 0x00000001 /*DLGMODALFRAME*/ | 0x00000200 /*CLIENTEDGE*/ | 0x00020000 /*STATICEDGE*/ | 0x00000100 /*WINDOWEDGE*/;
 
     private readonly IWindowOps _ops;
     private readonly object _gate = new();
-    private readonly Dictionary<long, (uint Style, uint ExStyle, RectI Rect)> _borderless = new();
+    private readonly Dictionary<long, WindowSlot> _windows = new();
+    private readonly TimeSpan _timeout;
 
-    public PlacementEngine(IWindowOps ops) => _ops = ops;
+    private sealed record Original(uint Style, uint ExStyle, RectI Rect, int Dpi);
+
+    private sealed class WindowSlot
+    {
+        public readonly SemaphoreSlim Turn = new(1, 1);
+        public int Users;
+        public volatile bool Destroyed;
+        public volatile Original? Saved;
+        public volatile bool Borderless;
+    }
+
+    public PlacementEngine(IWindowOps ops, TimeSpan? timeout = null)
+    {
+        _ops = ops;
+        _timeout = timeout ?? TimeSpan.FromSeconds(3);
+    }
 
     public bool IsBorderless(long hwnd)
     {
-        lock (_gate) return _borderless.ContainsKey(hwnd);
+        lock (_gate) return _windows.TryGetValue(hwnd, out var slot) && slot.Borderless;
+    }
+
+    public bool HasSavedStyles(long hwnd)
+    {
+        lock (_gate) return _windows.TryGetValue(hwnd, out var slot) && slot.Saved is not null;
     }
 
     public void Forget(long hwnd)
     {
-        lock (_gate) _borderless.Remove(hwnd);
+        lock (_gate)
+        {
+            if (_windows.Remove(hwnd, out var slot)) slot.Destroyed = true;
+        }
     }
 
     /// <summary>移动前的检查（不动窗口）。返回 null 表示可以移动。</summary>
@@ -96,17 +127,72 @@ public sealed class PlacementEngine
     }
 
     public PlacementResult Move(long hwnd, DisplayInfo? target, PlacementMode mode)
-    {
-        var pre = Precheck(hwnd, target);
-        if (pre is not null) return pre;
-        var display = target!;
+        => MoveWhen(hwnd, mode, () => target, null)!;
 
+    // 规则的状态判断与实际移动共用同一个 HWND 的执行顺序。null 表示排队期间决定已失效。
+    public PlacementResult? MoveWhen(long hwnd, PlacementMode mode, Func<DisplayInfo?> selectTarget, Func<bool>? ruleIsCurrent)
+    {
+        long start = Stopwatch.GetTimestamp();
+        TimeSpan Remaining()
+        {
+            var left = _timeout - Stopwatch.GetElapsedTime(start);
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+
+        WindowSlot slot;
         lock (_gate)
         {
+            if (!_windows.TryGetValue(hwnd, out var existing))
+            {
+                existing = new WindowSlot();
+                _windows.Add(hwnd, existing);
+            }
+            slot = existing;
+            slot.Users++;
+        }
+
+        void ReleaseUser()
+        {
+            lock (_gate)
+            {
+                if (--slot.Users == 0 && slot.Saved is null && !slot.Destroyed) _windows.Remove(hwnd);
+            }
+        }
+
+        if (!slot.Turn.Wait(Remaining()))
+        {
+            ReleaseUser();
+            return TimedOut();
+        }
+
+        PlacementResult? Execute()
+        {
+            void CheckActive()
+            {
+                if (slot.Destroyed || !_ops.IsWindow(hwnd)) throw new System.ComponentModel.Win32Exception(ErrorInvalidWindowHandle);
+                if (Remaining() == TimeSpan.Zero) throw new TimeoutException();
+                if (ruleIsCurrent?.Invoke() == false) throw new OperationCanceledException();
+            }
+
             try
             {
-                return MoveCore(hwnd, display, mode);
+                CheckActive();
+                var target = selectTarget();
+                if (target is null && ruleIsCurrent is not null) return null;
+                var pre = Precheck(hwnd, target);
+                if (pre is not null) return pre;
+                int error = _ops.CheckResponsive(hwnd);
+                if (error != 0) return MapError(hwnd, error);
+                var result = MoveCore(hwnd, target!, mode, slot, CheckActive);
+                if (slot.Destroyed) return PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
+                return result;
             }
+            catch (TimeoutException) { return TimeoutResult(); }
+            catch (OperationCanceledException)
+            {
+                return ruleIsCurrent is not null ? null : PlacementResult.Fail(MsErrorCodes.Unknown, "窗口操作被取消");
+            }
+            catch (System.ComponentModel.Win32Exception ex) { return MapError(hwnd, ex.NativeErrorCode); }
             catch (Exception ex)
             {
                 return _ops.IsWindow(hwnd)
@@ -114,81 +200,162 @@ public sealed class PlacementEngine
                     : PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
             }
         }
+
+        // 超时只结束调用方的等待；已进入窗口过程的线程仍独占该 HWND。
+        var work = Task.Factory.StartNew(() =>
+        {
+            try
+            {
+                var result = Execute();
+                if (result?.ErrorCode == MsErrorCodes.WindowGone)
+                {
+                    lock (_gate)
+                    {
+                        // Destroy 钩子可能已经为复用的句柄移除了旧一代。
+                        if (!slot.Destroyed)
+                        {
+                            slot.Destroyed = true;
+                            _windows.Remove(hwnd);
+                        }
+                    }
+                }
+                return result;
+            }
+            finally
+            {
+                slot.Turn.Release();
+                ReleaseUser();
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        return work.Wait(Remaining()) ? work.GetAwaiter().GetResult() : TimedOut();
+
+        PlacementResult TimedOut() => slot.Destroyed || !_ops.IsWindow(hwnd)
+            ? PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭") : TimeoutResult();
     }
 
-    private PlacementResult MoveCore(long hwnd, DisplayInfo display, PlacementMode mode)
-    {
-        // 之前由 AllyDeck 设为无边框的窗口：非 borderless 模式先还原样式
-        bool wasBorderless = _borderless.TryGetValue(hwnd, out var saved);
-        if (wasBorderless && mode != PlacementMode.Borderless)
-        {
-            int e = _ops.SetStyles(hwnd, saved.Style, saved.ExStyle);
-            if (e != 0) return MapError(hwnd, e);
-            _borderless.Remove(hwnd);
-        }
+    private static PlacementResult TimeoutResult() => PlacementResult.Fail(MsErrorCodes.Unknown, "等待窗口响应超时");
 
-        // 1) 还原最小化 / 最大化
+    private PlacementResult MoveCore(long hwnd, DisplayInfo display, PlacementMode mode, WindowSlot slot, Action check)
+    {
         if (_ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd))
         {
-            int e = _ops.Restore(hwnd);
-            if (e != 0) return MapError(hwnd, e);
-        }
-
-        // 2) DPI 换算 + 目标矩形
-        // 无边框窗口还原时用进入无边框前记下的矩形（DPI 按当前所在屏近似）
-        RectI current = wasBorderless && mode != PlacementMode.Borderless ? saved.Rect : _ops.GetRect(hwnd);
-        int fromDpi = _ops.GetDpiForMonitor(_ops.GetMonitor(hwnd));
-
-        RectI keepRect = PlacementMath.KeepTarget(current, fromDpi, display);
-
-        if (mode == PlacementMode.Borderless)
-        {
-            if (!wasBorderless)
+            bool wasMinimized = _ops.IsMinimized(hwnd);
+            check();
+            int err = _ops.Restore(hwnd);
+            if (err != 0) return MapError(hwnd, err);
+            // WPF_RESTORETOMAXIMIZED：第一次还原只从最小化回到最大化。
+            if (wasMinimized && !_ops.IsMinimized(hwnd) && _ops.IsMaximized(hwnd))
             {
-                var (style, ex) = _ops.GetStyles(hwnd);
-                _borderless[hwnd] = (style, ex, current);
-                int se = _ops.SetStyles(hwnd, style & ~BorderStyleMask, ex & ~BorderExStyleMask);
-                if (se != 0)
-                {
-                    _borderless.Remove(hwnd);
-                    return MapError(hwnd, se);
-                }
+                check();
+                err = _ops.Restore(hwnd);
+                if (err != 0) return MapError(hwnd, err);
             }
-            int e = _ops.SetRect(hwnd, display.Bounds, frameChanged: true);
-            if (e != 0) return MapError(hwnd, e);
-            return PlacementResult.Success(display.Bounds);
+            if (_ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd)) return Unmet(hwnd);
         }
 
-        // 3) SetWindowPos 到目标屏（keep / maximize 都先移过去，最大化才会落在目标屏）
-        int err = _ops.SetRect(hwnd, keepRect, frameChanged: wasBorderless);
-        if (err != 0) return MapError(hwnd, err);
+        var before = _ops.GetRect(hwnd);
+        if (before.Area == 0) return Unmet(hwnd);
+        var saved = slot.Saved;
+        int sourceDpi = saved?.Dpi ?? _ops.GetDpiForMonitor(_ops.GetMonitor(hwnd));
+        var keep = PlacementMath.KeepTarget(saved?.Rect ?? before, sourceDpi, display);
+        if (mode != PlacementMode.Borderless && saved is null)
+            return Position(hwnd, display, mode, keep, false, check);
 
+        // 写第一项样式之前保存完整状态。失败时回到本次操作之前的样式和矩形；
+        // 长期保存的原始记录用于跨屏 DPI 换算，以及回滚失败后的下一次恢复。
+        var beforeStyles = _ops.GetStyles(hwnd);
+        var original = saved ?? new Original(beforeStyles.Style, beforeStyles.ExStyle, before, sourceDpi);
+        bool wasBorderless = slot.Borderless;
+        bool borderless = mode == PlacementMode.Borderless;
+        uint style = borderless ? original.Style & ~BorderStyleMask : original.Style;
+        uint exStyle = borderless ? original.ExStyle & ~BorderExStyleMask : original.ExStyle;
+        check();
+        slot.Saved = original;
+        slot.Borderless = false;
+        int error = _ops.SetStyles(hwnd, style, exStyle, check);
+        var result = error == 0 ? Position(hwnd, display, mode, keep, true, check) : MapError(hwnd, error);
+        if (result.Ok && !HasBorderStyles(hwnd, style, exStyle)) result = Unmet(hwnd);
+        if (result.Ok)
+        {
+            slot.Borderless = borderless;
+            if (!borderless) slot.Saved = null;
+        }
+        else if (result.ErrorCode != MsErrorCodes.WindowGone)
+        {
+            check();
+            if (_ops.IsMaximized(hwnd) && _ops.Restore(hwnd) != 0) return result;
+            check();
+            if (_ops.SetStyles(hwnd, beforeStyles.Style, beforeStyles.ExStyle, check) != 0) return result;
+            check();
+            if (_ops.SetRect(hwnd, before, frameChanged: true) == 0 && _ops.GetRect(hwnd) == before
+                && HasBorderStyles(hwnd, beforeStyles.Style, beforeStyles.ExStyle))
+            {
+                slot.Saved = saved;
+                slot.Borderless = wasBorderless;
+            }
+        }
+        return result;
+    }
+
+    private PlacementResult Position(long hwnd, DisplayInfo display, PlacementMode mode, RectI keep, bool frameChanged, Action check)
+    {
+        check();
+        int error = _ops.SetRect(hwnd, mode == PlacementMode.Borderless ? display.Bounds : keep, frameChanged);
+        if (error != 0) return MapError(hwnd, error);
+        if (mode == PlacementMode.Borderless) return Verify(hwnd, display, mode);
         if (mode == PlacementMode.Maximize)
         {
-            int me = _ops.Maximize(hwnd);
-            if (me != 0) return MapError(hwnd, me);
-            return PlacementResult.Success(_ops.GetRect(hwnd));
+            if (!display.MonitorHandles.Contains(_ops.GetMonitor(hwnd))) return Unmet(hwnd);
+            check();
+            error = _ops.Maximize(hwnd);
         }
-
-        // keep：每屏 DPI 感知的程序收到 WM_DPICHANGED 后会自己改尺寸；按实际尺寸再居中 / 夹到工作区一次
-        RectI after = _ops.GetRect(hwnd);
-        if (after != keepRect && after.Width > 0 && after.Height > 0)
+        else
         {
-            RectI fixedRect = PlacementMath.CenterInWorkArea(after.Width, after.Height, display.WorkArea);
-            if (fixedRect != after)
+            var after = _ops.GetRect(hwnd);
+            if (after != keep && after.Area > 0)
             {
-                int e2 = _ops.SetRect(hwnd, fixedRect, frameChanged: false);
-                if (e2 != 0) return MapError(hwnd, e2);
-                after = _ops.GetRect(hwnd);
+                var centered = PlacementMath.CenterInWorkArea(after.Width, after.Height, display.WorkArea);
+                if (after != centered)
+                {
+                    check();
+                    error = _ops.SetRect(hwnd, centered, frameChanged: false);
+                }
             }
         }
-        return PlacementResult.Success(after);
+        if (error != 0) return MapError(hwnd, error);
+        return Verify(hwnd, display, mode);
     }
+
+    private PlacementResult Verify(long hwnd, DisplayInfo display, PlacementMode mode)
+    {
+        var rect = _ops.GetRect(hwnd);
+        long monitor = _ops.GetMonitor(hwnd);
+        bool matches = rect.Area > 0 && monitor != 0 && display.MonitorHandles.Contains(monitor) && !_ops.IsMinimized(hwnd);
+        matches &= mode switch
+        {
+            PlacementMode.Borderless => rect == display.Bounds,
+            PlacementMode.Maximize => _ops.IsMaximized(hwnd) && rect.X < display.Bounds.Right && rect.Right > display.Bounds.X
+                && rect.Y < display.Bounds.Bottom && rect.Bottom > display.Bounds.Y,
+            _ => !_ops.IsMaximized(hwnd) && rect == PlacementMath.CenterInWorkArea(rect.Width, rect.Height, display.WorkArea)
+        };
+        return matches && _ops.IsWindow(hwnd) ? PlacementResult.Success(rect) : Unmet(hwnd);
+    }
+
+    private bool HasBorderStyles(long hwnd, uint style, uint exStyle)
+    {
+        var actual = _ops.GetStyles(hwnd);
+        return ((actual.Style ^ style) & BorderStyleMask) == 0 && ((actual.ExStyle ^ exStyle) & BorderExStyleMask) == 0;
+    }
+
+    private PlacementResult Unmet(long hwnd) => _ops.IsWindow(hwnd)
+        ? PlacementResult.Fail(MsErrorCodes.Unknown, "窗口未达到请求的位置或状态")
+        : PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
 
     private PlacementResult MapError(long hwnd, int win32Error)
     {
         if (!_ops.IsWindow(hwnd) || win32Error == ErrorInvalidWindowHandle)
             return PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
+        if (win32Error == ErrorTimeout) return TimeoutResult();
         if (win32Error == ErrorAccessDenied)
             return PlacementResult.Fail(MsErrorCodes.ElevationRequired, "访问被拒绝（目标程序权限更高），请以管理员身份运行 AllyDeck");
         return PlacementResult.Fail(MsErrorCodes.Unknown, $"Win32 错误 {win32Error}");

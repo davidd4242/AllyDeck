@@ -30,6 +30,9 @@ public sealed class RuleStore
     private readonly object _gate = new();
     private List<MultiScreenRule> _rules = new();
     private bool _loaded;
+    private long _revision;
+    private volatile bool _mayHaveEnabledRules = true;
+    public bool MayHaveEnabledRules => _mayHaveEnabledRules;
 
     public RuleStore(string filePath, Func<DateTimeOffset>? clock = null)
     {
@@ -39,7 +42,7 @@ public sealed class RuleStore
 
     public string FilePath => _path;
 
-    /// <summary>最近一次加载时文件损坏（已改名为 .bad 备份并以空规则启动）。</summary>
+    /// <summary>最近一次加载时文件损坏（已复制为 .bad 备份并以空规则启动）。</summary>
     public bool LastLoadRecoveredFromCorruption { get; private set; }
 
     public event Action? Changed;
@@ -62,11 +65,30 @@ public sealed class RuleStore
         }
     }
 
+    public bool IsCurrent(MultiScreenRule rule)
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            return _rules.Any(r => r.Id == rule.Id && r.Enabled && r.Revision == rule.Revision);
+        }
+    }
+
+    /// <summary>与规则写入串行检查并发布结果，避免删除返回后才广播旧版本。</summary>
+    public void IfCurrent(MultiScreenRule rule, Action publish)
+    {
+        lock (_gate)
+        {
+            if (IsCurrent(rule)) publish();
+        }
+    }
+
     public void Reload()
     {
         lock (_gate)
         {
             _loaded = false;
+            _mayHaveEnabledRules = true;
             EnsureLoaded();
         }
     }
@@ -110,18 +132,19 @@ public sealed class RuleStore
         lock (_gate)
         {
             EnsureLoaded();
+            var next = new List<MultiScreenRule>(_rules);
             var now = _clock();
             MultiScreenRule? existing;
             if (!string.IsNullOrWhiteSpace(rule.Id))
             {
-                existing = _rules.FirstOrDefault(r => r.Id == rule.Id);
+                existing = next.FirstOrDefault(r => r.Id == rule.Id);
                 if (existing is null) return (SaveStatus.NotFound, null, $"规则不存在: {rule.Id}");
                 // 改成了和另一条规则相同的键：合并到这条，删掉另一条
-                _rules.RemoveAll(r => r.Id != rule.Id && SameKey(r, rule));
+                next.RemoveAll(r => r.Id != rule.Id && SameKey(r, rule));
             }
             else
             {
-                existing = _rules.FirstOrDefault(r => SameKey(r, rule));
+                existing = next.FirstOrDefault(r => SameKey(r, rule));
             }
 
             if (existing is null)
@@ -129,16 +152,18 @@ public sealed class RuleStore
                 rule.Id = "r-" + Guid.NewGuid().ToString("N")[..8];
                 rule.CreatedAt = now;
                 rule.UpdatedAt = now;
-                _rules.Add(rule);
+                next.Add(rule);
             }
             else
             {
                 rule.Id = existing.Id;
                 rule.CreatedAt = existing.CreatedAt;
                 rule.UpdatedAt = now;
-                _rules[_rules.IndexOf(existing)] = rule;
+                next[next.IndexOf(existing)] = rule;
             }
-            Persist();
+            rule.Revision = ++_revision;
+            Persist(next);
+            SetRules(next);
         }
         Changed?.Invoke();
         return (SaveStatus.Ok, rule.Clone(), null);
@@ -150,8 +175,13 @@ public sealed class RuleStore
         lock (_gate)
         {
             EnsureLoaded();
-            removed = _rules.RemoveAll(r => r.Id == id) > 0;
-            if (removed) Persist();
+            var next = new List<MultiScreenRule>(_rules);
+            removed = next.RemoveAll(r => r.Id == id) > 0;
+            if (removed)
+            {
+                Persist(next);
+                SetRules(next);
+            }
         }
         if (removed) Changed?.Invoke();
         return removed;
@@ -160,10 +190,8 @@ public sealed class RuleStore
     private void EnsureLoaded()
     {
         if (_loaded) return;
-        _loaded = true;
-        LastLoadRecoveredFromCorruption = false;
-        _rules = new List<MultiScreenRule>();
-        if (!File.Exists(_path)) return;
+        var loaded = new List<MultiScreenRule>();
+        bool recovered = false;
 
         try
         {
@@ -175,23 +203,35 @@ public sealed class RuleStore
                 if (r is null || Validate(r) is not null) continue;
                 Normalize(r);
                 if (string.IsNullOrWhiteSpace(r.Id)) r.Id = "r-" + Guid.NewGuid().ToString("N")[..8];
-                if (_rules.Any(x => x.Id == r.Id || SameKey(x, r))) continue;
-                _rules.Add(r);
+                if (loaded.Any(x => x.Id == r.Id || SameKey(x, r))) continue;
+                r.Revision = ++_revision;
+                loaded.Add(r);
             }
         }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
         catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
         {
-            LastLoadRecoveredFromCorruption = true;
-            try { File.Copy(_path, _path + ".bad", overwrite: true); } catch { }
-            _rules = new List<MultiScreenRule>();
+            File.Copy(_path, _path + ".bad", overwrite: true);
+            loaded.Clear();
+            recovered = true;
         }
+        SetRules(loaded);
+        LastLoadRecoveredFromCorruption = recovered;
+        _loaded = true;
     }
 
-    private void Persist()
+    private void SetRules(List<MultiScreenRule> rules)
+    {
+        _rules = rules;
+        _mayHaveEnabledRules = rules.Any(r => r.Enabled);
+    }
+
+    private void Persist(List<MultiScreenRule> rules)
     {
         string? dir = Path.GetDirectoryName(_path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        var file = new RuleFile { SchemaVersion = CurrentSchemaVersion, Rules = _rules };
+        var file = new RuleFile { SchemaVersion = CurrentSchemaVersion, Rules = rules };
         string json = JsonSerializer.Serialize(file, JsonOptions);
         string tmp = _path + ".tmp";
         File.WriteAllText(tmp, json);

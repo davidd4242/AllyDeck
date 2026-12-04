@@ -8,18 +8,18 @@ internal static class MultiScreenLog
 {
     private const long MaxBytes = 1024 * 1024;
     private static readonly object Gate = new();
-    private static string? _path;
+    private static string? _directory;
 
-    public static string LogPath => _path ??= ResolvePath();
+    public static void Write(string message) => Write(message, () => _directory ??= HaloDeckPaths.ResolveLogsDirectory());
 
-    public static void Write(string message)
+    internal static void Write(string message, Func<string> resolveDirectory)
     {
         try
         {
             string line = $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff} [pid {Environment.ProcessId}] {message}{Environment.NewLine}";
             lock (Gate)
             {
-                string path = LogPath;
+                string path = Path.Combine(resolveDirectory(), "multiscreen.log");
                 var info = new FileInfo(path);
                 if (info.Exists && info.Length > MaxBytes)
                 {
@@ -31,18 +31,6 @@ internal static class MultiScreenLog
         catch
         {
             // 日志失败不能影响功能
-        }
-    }
-
-    private static string ResolvePath()
-    {
-        try
-        {
-            return Path.Combine(HaloDeckPaths.ResolveLogsDirectory(), "multiscreen.log");
-        }
-        catch
-        {
-            return Path.Combine(Path.GetTempPath(), "AllyDeck-multiscreen.log");
         }
     }
 }

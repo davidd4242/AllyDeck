@@ -56,6 +56,7 @@ public sealed record RuleWindowState
     public string? DisplayId { get; init; }
     public bool IsMaximized { get; init; }
     public bool IsBorderlessByUs { get; init; }
+    public bool HasSavedStyles { get; init; }
 }
 
 /// <summary>
@@ -68,18 +69,21 @@ public sealed record RuleWindowState
 public sealed class RuleRunnerCore
 {
     private readonly object _gate = new();
-    private readonly HashSet<long> _pending = new();
-    private readonly HashSet<long> _handled = new();
+    private readonly Dictionary<long, (long Generation, bool Handled)> _appearances = new();
+    private long _nextAppearance;
     private HashSet<string>? _connectedIds;
 
     /// <summary>窗口出现。返回 true 表示需要排队（延迟后调用 <see cref="EvaluateShown"/>）。</summary>
-    public bool OnWindowShown(long hwnd)
+    public bool OnWindowShown(long hwnd) => OnWindowShown(hwnd, out _);
+
+    public bool OnWindowShown(long hwnd, out long generation)
     {
-        if (hwnd == 0) return false;
         lock (_gate)
         {
-            if (_handled.Contains(hwnd) || _pending.Contains(hwnd)) return false;
-            _pending.Add(hwnd);
+            generation = 0;
+            if (hwnd == 0 || _appearances.ContainsKey(hwnd)) return false;
+            generation = ++_nextAppearance;
+            _appearances.Add(hwnd, (generation, false));
             return true;
         }
     }
@@ -87,28 +91,30 @@ public sealed class RuleRunnerCore
     /// <summary>窗口隐藏或销毁：下次再出现算新的一次出现。</summary>
     public void OnWindowGone(long hwnd)
     {
-        lock (_gate)
-        {
-            _pending.Remove(hwnd);
-            _handled.Remove(hwnd);
-        }
+        lock (_gate) _appearances.Remove(hwnd);
     }
 
     public bool IsHandled(long hwnd)
     {
-        lock (_gate) return _handled.Contains(hwnd);
+        lock (_gate) return _appearances.TryGetValue(hwnd, out var entry) && entry.Handled;
+    }
+
+    public bool IsCurrentAppearance(long hwnd, long generation)
+    {
+        lock (_gate) return _appearances.TryGetValue(hwnd, out var entry) && entry.Generation == generation;
     }
 
     /// <summary>
     /// 延迟到期后评估新窗口。无论是否命中，都把窗口标为“本次出现已处理”。
     /// state 为 null（窗口已消失或不合格）时只结束排队。
     /// </summary>
-    public RuleDecision? EvaluateShown(long hwnd, RuleWindowState? state, IReadOnlyList<MultiScreenRule> rules, DisplaySnapshot displays)
+    public RuleDecision? EvaluateShown(long hwnd, RuleWindowState? state, IReadOnlyList<MultiScreenRule> rules, DisplaySnapshot displays, long? generation = null)
     {
         lock (_gate)
         {
-            if (!_pending.Remove(hwnd)) return null; // 期间已隐藏 / 已处理
-            _handled.Add(hwnd);
+            if (!_appearances.TryGetValue(hwnd, out var entry) || entry.Handled
+                || (generation.HasValue && generation.Value != entry.Generation)) return null;
+            _appearances[hwnd] = (entry.Generation, true);
         }
         if (state is null) return null;
         return Decide(state, rules, displays, onlyTargets: null);
@@ -154,8 +160,8 @@ public sealed class RuleRunnerCore
         bool onTarget = string.Equals(state.DisplayId, target.Id, StringComparison.OrdinalIgnoreCase);
         if (onTarget)
         {
-            if (mode == PlacementMode.Keep) return null;
-            if (mode == PlacementMode.Maximize && state.IsMaximized) return null;
+            if (mode == PlacementMode.Keep && !state.IsBorderlessByUs && !state.HasSavedStyles) return null;
+            if (mode == PlacementMode.Maximize && state.IsMaximized && !state.HasSavedStyles) return null;
             if (mode == PlacementMode.Borderless && state.IsBorderlessByUs) return null;
         }
         return new RuleDecision(rule, target, mode);

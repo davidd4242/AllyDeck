@@ -315,11 +315,7 @@ public sealed class WebUiBridge : IDisposable
         if (!IsVerifyOrCaptureCliRun)
         {
             _ = Task.Run(() => _gyroService.InitializeProbe());
-            _ = Task.Run(() =>
-            {
-                try { _multiScreen.Start(); }
-                catch (Exception ex) { MultiScreenLog.Write($"multiscreen start failed: {ex.Message}"); }
-            });
+            _ = _multiScreen.StartAsync();
             // 把开关同步给硬件服务：上次会话（开关打开时）留下的 TDP 锁回 / 风扇续写在关闭状态下要停掉
             bool powerControl = _settings.EnablePowerAndFanControl;
             _ = Task.Run(() =>
@@ -5232,20 +5228,25 @@ public sealed class WebUiBridge : IDisposable
 
     private async Task<object> MsSaveRuleAsync(JsonElement payload)
     {
+        var rule = MsParseRule(payload);
+        return await Task.Run(() => _multiScreen.SaveRule(rule));
+    }
+
+    internal static MultiScreenRule MsParseRule(JsonElement payload)
+    {
         if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("rule", out var r) || r.ValueKind != JsonValueKind.Object)
             throw new ArgumentException("缺少 rule");
-        var rule = new MultiScreenRule
+        return new MultiScreenRule
         {
             Id = MsReadString(r, "id") ?? "",
-            ProcessName = MsReadString(r, "processName") ?? "",
+            ProcessName = MsReadString(r, "processName") ?? throw new ArgumentException("缺少 processName 字符串"),
             TitleContains = MsReadString(r, "titleContains"),
-            DisplayId = MsReadString(r, "displayId") ?? "",
+            DisplayId = MsReadString(r, "displayId") ?? throw new ArgumentException("缺少 displayId 字符串"),
             DisplayName = MsReadString(r, "displayName") ?? "",
             DisplayEdidKey = MsReadString(r, "displayEdidKey"),
             Mode = MsReadString(r, "mode") ?? "keep",
             Enabled = MsReadBool(r, "enabled", true)
         };
-        return await Task.Run(() => _multiScreen.SaveRule(rule));
     }
 
     private void BroadcastEvent(string eventName, object data)

@@ -339,7 +339,7 @@ internal static class MultiScreenNative
     public const int GCLP_HICON = -14;
     public const uint SMTO_ABORTIFHUNG = 0x0002;
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
     public static extern nint SendMessageTimeout(nint hwnd, uint msg, nint wParam, nint lParam, uint flags, uint timeout, out nint result);
 
     [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]

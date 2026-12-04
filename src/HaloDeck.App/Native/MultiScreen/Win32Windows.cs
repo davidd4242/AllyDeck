@@ -22,17 +22,22 @@ internal sealed class Win32WindowOps : IWindowOps
     public bool IsMinimized(long hwnd) => IsIconic((nint)hwnd);
     public bool IsMaximized(long hwnd) => IsZoomed((nint)hwnd);
 
+    // 在同步窗口操作前先探测消息泵，已挂起的游戏不会长期占用工作线程。
+    public int CheckResponsive(long hwnd) =>
+        SendMessageTimeout((nint)hwnd, 0 /* WM_NULL */, 0, 0, SMTO_ABORTIFHUNG | 0x0001 /* SMTO_BLOCK */,
+            250, out _) != 0 ? 0 : LastErrorOr(PlacementEngine.ErrorTimeout);
+
     public int Restore(long hwnd)
     {
         ShowWindow((nint)hwnd, SW_RESTORE);
-        // ShowWindow 的返回值是“之前是否可见”，不是成功与否；用状态判断
-        return IsIconic((nint)hwnd) || IsZoomed((nint)hwnd) ? LastErrorOr(PlacementEngine.ErrorAccessDenied) : 0;
+        // ShowWindow 返回此前可见性，调用方按实际状态判断是否需要再次还原。
+        return 0;
     }
 
     public int Maximize(long hwnd)
     {
         ShowWindow((nint)hwnd, SW_SHOWMAXIMIZED);
-        return IsZoomed((nint)hwnd) ? 0 : LastErrorOr(PlacementEngine.ErrorAccessDenied);
+        return 0;
     }
 
     public RectI GetRect(long hwnd)
@@ -44,7 +49,15 @@ internal sealed class Win32WindowOps : IWindowOps
             if (GetWindowPlacement((nint)hwnd, ref wp))
             {
                 var r = wp.rcNormalPosition;
-                return RectI.FromLtrb(r.Left, r.Top, r.Right, r.Bottom);
+                var normal = RectI.FromLtrb(r.Left, r.Top, r.Right, r.Bottom);
+                bool toolWindow = (ReadStyle(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
+                var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>(), szDevice = "" };
+                if (!GetMonitorInfo((nint)GetMonitor(hwnd), ref mi)) return toolWindow ? normal : default;
+                var monitor = mi.rcMonitor;
+                var work = mi.rcWork;
+                return PlacementMath.NormalPositionToScreen(normal,
+                    RectI.FromLtrb(monitor.Left, monitor.Top, monitor.Right, monitor.Bottom),
+                    RectI.FromLtrb(work.Left, work.Top, work.Right, work.Bottom), toolWindow);
             }
         }
         return GetWindowRect((nint)hwnd, out var rc) ? RectI.FromLtrb(rc.Left, rc.Top, rc.Right, rc.Bottom) : default;
@@ -56,6 +69,7 @@ internal sealed class Win32WindowOps : IWindowOps
     {
         try
         {
+            using var dpiScope = PerMonitorDpi();
             return MultiScreenNative.GetDpiForMonitor((nint)monitor, 0, out uint dx, out _) == 0 && dx > 0 ? (int)dx : 96;
         }
         catch
@@ -71,18 +85,27 @@ internal sealed class Win32WindowOps : IWindowOps
         if (frameChanged) flags |= SWP_FRAMECHANGED;
         Marshal.SetLastPInvokeError(0);
         if (SetWindowPos((nint)hwnd, 0, rect.X, rect.Y, rect.Width, rect.Height, flags)) return 0;
-        return LastErrorOr(PlacementEngine.ErrorAccessDenied);
+        return LastErrorOr(31); // ERROR_GEN_FAILURE
     }
 
     public (uint Style, uint ExStyle) GetStyles(long hwnd)
-        => ((uint)(long)GetWindowLongPtr((nint)hwnd, GWL_STYLE), (uint)(long)GetWindowLongPtr((nint)hwnd, GWL_EXSTYLE));
+        => (ReadStyle(hwnd, GWL_STYLE), ReadStyle(hwnd, GWL_EXSTYLE));
 
-    public int SetStyles(long hwnd, uint style, uint exStyle)
+    private static uint ReadStyle(long hwnd, int index)
+    {
+        var value = GetWindowLongPtr((nint)hwnd, index);
+        int error = Marshal.GetLastPInvokeError();
+        if (value == 0 && error != 0) throw new System.ComponentModel.Win32Exception(error);
+        return (uint)(long)value;
+    }
+
+    public int SetStyles(long hwnd, uint style, uint exStyle, Action checkActive)
     {
         MultiScreenNative.SetLastError(0);
         nint a = SetWindowLongPtr((nint)hwnd, GWL_STYLE, (nint)(int)style);
         int e1 = Marshal.GetLastPInvokeError();
         if (a == 0 && e1 != 0) return e1;
+        checkActive();
         MultiScreenNative.SetLastError(0);
         nint b = SetWindowLongPtr((nint)hwnd, GWL_EXSTYLE, (nint)(int)exStyle);
         int e2 = Marshal.GetLastPInvokeError();
@@ -281,10 +304,12 @@ internal sealed class Win32WindowEnumerator
     /// <summary>32px PNG 图标（data URI），按 exe 路径缓存；取不到 exe 图标时退回窗口图标（按 hwnd 缓存）。</summary>
     public string? GetIconDataUri(long hwnd, string? exePath)
     {
-        string key = !string.IsNullOrEmpty(exePath) ? exePath! : "hwnd:" + hwnd;
-        lock (_iconGate)
+        if (!string.IsNullOrEmpty(exePath))
         {
-            if (_iconCache.TryGetValue(key, out var hit)) return hit;
+            lock (_iconGate)
+            {
+                if (_iconCache.TryGetValue(exePath, out var hit)) return hit;
+            }
         }
 
         string? uri = null;
@@ -322,11 +347,14 @@ internal sealed class Win32WindowEnumerator
             }
         }
 
-        lock (_iconGate)
+        // HWND 可在异步读取图标期间被回收；只为可识别的程序缓存图标。
+        if (!string.IsNullOrEmpty(exePath))
         {
-            if (_iconCache.Count >= IconCacheMax) _iconCache.Clear();
-            // 窗口图标失败时不缓存 null，以免程序稍后才设置图标
-            if (uri is not null || key[0] != 'h') _iconCache[key] = uri;
+            lock (_iconGate)
+            {
+                if (_iconCache.Count >= IconCacheMax) _iconCache.Clear();
+                _iconCache[exePath] = uri;
+            }
         }
         return uri;
     }

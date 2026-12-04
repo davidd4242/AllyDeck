@@ -1,4 +1,5 @@
 using System.IO;
+using System.Threading.Channels;
 using HaloDeck.Core.Config;
 using HaloDeck.Core.MultiScreen;
 using static HaloDeck.App.Native.MultiScreen.MultiScreenNative;
@@ -17,7 +18,7 @@ internal sealed class MultiScreenService : IDisposable
     private const int ForegroundDebounceMs = 300;
 
     private readonly Action<string> _log;
-    private readonly IDisplaySource _displaySource;
+    private readonly DisplayMonitor _displays = new(new Win32DisplaySource());
     private readonly Win32WindowEnumerator _enumerator = new();
     private readonly Win32WindowOps _ops;
     private readonly PlacementEngine _placement;
@@ -26,14 +27,15 @@ internal sealed class MultiScreenService : IDisposable
     private readonly MultiScreenHost _host;
     private readonly System.Threading.Timer _debounce;
     private readonly System.Threading.Timer _fgDebounce;
-    private readonly object _fgGate = new();
-    private string _lastForegroundKey = "";
-    private readonly object _snapGate = new();
+    private readonly object _lifetime = new();
+    private Task? _startup;
+    private readonly Channel<Action> _foregroundQueue = Channel.CreateUnbounded<Action>(
+        new UnboundedChannelOptions { SingleReader = true });
+    private readonly Task _foregroundPump;
+    private long _displayDue;
+    private long _foregroundDue;
+    private readonly ForegroundHistory _history = new();
     private readonly int _selfPid = Environment.ProcessId;
-    private DisplaySnapshot? _snapshot;
-    private string _snapshotSig = "";
-    private long _lastEligibleForeground;
-    private volatile bool _hasEnabledRules;
     private volatile bool _disposed;
 
     public event Action<MsDisplaysChangedEvent>? DisplaysChanged;
@@ -43,35 +45,42 @@ internal sealed class MultiScreenService : IDisposable
     public MultiScreenService(Action<string> log, string? rulesPath = null)
     {
         _log = log;
-        _displaySource = new Win32DisplaySource();
-        _ops = new Win32WindowOps(() => Interlocked.Read(ref _lastEligibleForeground));
+        _ops = new Win32WindowOps(() => _history.Last);
         _placement = new PlacementEngine(_ops);
         _rules = new RuleStore(rulesPath ?? Path.Combine(HaloDeckPaths.ResolveAppDataRoot(), RuleStore.FileName));
-        _rules.Changed += UpdateRuleFlag;
         _host = new MultiScreenHost(log);
         _host.DisplayChangeSignal += reason => RequestDisplayRefresh(reason);
         _host.WindowEvent += OnWindowEvent;
-        _debounce = new System.Threading.Timer(_ => SafeRun("display refresh", () => RefreshDisplays(fromEvent: true)), null, Timeout.Infinite, Timeout.Infinite);
-        _fgDebounce = new System.Threading.Timer(_ => SafeRun("foreground broadcast", BroadcastForegroundIfChanged), null, Timeout.Infinite, Timeout.Infinite);
+        _debounce = new System.Threading.Timer(_ => SafeRun("display refresh", PublishDisplays), null, Timeout.Infinite, Timeout.Infinite);
+        _fgDebounce = new System.Threading.Timer(_ => _foregroundQueue.Writer.TryWrite(BroadcastForegroundIfChanged),
+            null, Timeout.Infinite, Timeout.Infinite);
+        _foregroundPump = Task.Run(async () =>
+        {
+            await foreach (var action in _foregroundQueue.Reader.ReadAllAsync().ConfigureAwait(false))
+                SafeRun("foreground", action);
+        });
     }
 
     public string RulesPath => _rules.FilePath;
 
-    public void Start()
+    public Task StartAsync()
     {
-        UpdateRuleFlag();
-        if (_rules.LastLoadRecoveredFromCorruption) _log("multiscreen: rules file was corrupt, backed up to .bad");
-        SafeRun("initial display query", () => RefreshDisplays(fromEvent: false));
-        _host.Start();
-        long fg = GetForegroundWindow();
-        if (fg != 0) TrackForeground(fg);
-        SafeRun("initial foreground", () => _lastForegroundKey = GetForeground().ChangeKey());
-    }
-
-    private void UpdateRuleFlag()
-    {
-        try { _hasEnabledRules = _rules.GetAll().Any(r => r.Enabled); }
-        catch (Exception ex) { _log($"multiscreen: load rules failed {ex.Message}"); }
+        lock (_lifetime)
+        {
+            if (_disposed) return Task.CompletedTask;
+            return _startup ??= Task.Run(() => SafeRun("start", () =>
+            {
+                SafeRun("load rules", () => _rules.GetAll());
+                if (_rules.LastLoadRecoveredFromCorruption) _log("multiscreen: rules file was corrupt, backed up to .bad");
+                SafeRun("initial display query", () => _displays.Publish(() => !_disposed, CommitDisplays));
+                SafeRun("initial foreground", () =>
+                {
+                    var initial = GetForeground();
+                    _foregroundQueue.Writer.TryWrite(() => _history.SetBaseline(initial));
+                });
+                _host.Start();
+            }));
+        }
     }
 
     // ───────────── 显示器 ─────────────
@@ -80,40 +89,44 @@ internal sealed class MultiScreenService : IDisposable
     {
         get
         {
-            var s = _snapshot ?? SafeQuery();
-            return new MultiScreenSummary(s.DisplayCount, s.Mirrored);
+            var snap = CurrentDisplays();
+            return new MultiScreenSummary(snap.DisplayCount, snap.Mirrored);
         }
     }
 
-    private DisplaySnapshot SafeQuery()
-    {
-        try { return RefreshDisplays(fromEvent: false); }
-        catch { return DisplaySnapshot.Empty; }
-    }
+    public MsDisplaysResult GetDisplays() => MsDisplaysResult.From(_displays.Query());
 
-    public MsDisplaysResult GetDisplays() => MsDisplaysResult.From(RefreshDisplays(fromEvent: false));
-
-    private DisplaySnapshot CurrentDisplays() => _snapshot ?? RefreshDisplays(fromEvent: false);
+    private DisplaySnapshot CurrentDisplays() => _displays.Current;
 
     public void RequestDisplayRefresh(string reason)
     {
-        if (_disposed) return;
-        _debounce.Change(DisplayDebounceMs, Timeout.Infinite);
+        lock (_lifetime)
+        {
+            if (_disposed) return;
+            Interlocked.Exchange(ref _displayDue, Environment.TickCount64 + DisplayDebounceMs);
+            _debounce.Change(DisplayDebounceMs, Timeout.Infinite);
+        }
     }
 
-    /// <summary>重新查询显示器；内容变化时广播 msDisplaysChanged，并对新接上的屏补套规则。</summary>
-    private DisplaySnapshot RefreshDisplays(bool fromEvent)
+    private void PublishDisplays()
     {
-        var snap = DisplayResolver.Resolve(_displaySource.QueryTargets(), _displaySource.QueryMonitors());
-        bool changed;
-        lock (_snapGate)
+        long due;
+        lock (_lifetime)
         {
-            string sig = snap.Signature();
-            changed = _snapshot is not null && sig != _snapshotSig;
-            _snapshot = snap;
-            _snapshotSig = sig;
+            due = _displayDue;
+            if (_disposed || due == 0) return;
+            long remaining = due - Environment.TickCount64;
+            if (remaining > 0)
+            {
+                _debounce.Change(remaining, Timeout.Infinite);
+                return;
+            }
         }
+        _displays.Publish(() => !_disposed && Interlocked.CompareExchange(ref _displayDue, 0, due) == due, CommitDisplays);
+    }
 
+    private void CommitDisplays(DisplaySnapshot snap, bool changed)
+    {
         var reconnected = _runner.OnDisplaysChanged(snap);
         if (changed)
         {
@@ -121,11 +134,10 @@ internal sealed class MultiScreenService : IDisposable
             try { DisplaysChanged?.Invoke(MsDisplaysChangedEvent.From(snap)); } catch { }
             ScheduleForegroundCheck();
         }
-        if (reconnected.Count > 0 && _hasEnabledRules)
+        if (reconnected.Count > 0 && _rules.MayHaveEnabledRules)
         {
             _ = Task.Delay(ReconnectSettleMs).ContinueWith(_ => SafeRun("reconnect reapply", () => ReapplyForReconnect(reconnected)));
         }
-        return snap;
     }
 
     public MsSimpleResult SetTopologyExtend()
@@ -142,6 +154,9 @@ internal sealed class MultiScreenService : IDisposable
     private bool TryReadEligible(long hwnd, Dictionary<int, string?>? exeCache, out Win32WindowEnumerator.RawWindow raw)
     {
         raw = null!;
+        // 同进程 GetWindowText 会同步发送 WM_GETTEXT；退出时 UI 线程可能正在等待前台消费者。
+        GetWindowThreadProcessId((nint)hwnd, out uint ownerPid);
+        if (ownerPid == _selfPid) return false;
         var r = _enumerator.Read(hwnd, exeCache);
         if (r is null || !WindowFilter.IsEligible(r.Candidate, _selfPid)) return false;
         raw = r;
@@ -221,7 +236,7 @@ internal sealed class MultiScreenService : IDisposable
         }
 
         long fg = GetForegroundWindow();
-        var pick = ForegroundResolver.Pick(fg, IsEligible, Interlocked.Read(ref _lastEligibleForeground), ZOrder());
+        var pick = ForegroundResolver.Pick(fg, IsEligible, _history.Last, ZOrder());
         if (pick is null)
         {
             string? primary = (snap.Displays.FirstOrDefault(d => d.IsPrimary) ?? snap.Displays.FirstOrDefault())?.Id;
@@ -229,32 +244,43 @@ internal sealed class MultiScreenService : IDisposable
         }
 
         var (hwnd, source) = pick.Value;
-        Interlocked.Exchange(ref _lastEligibleForeground, hwnd);
         return MsForegroundResult.ForWindow(BuildInfo(eligible[hwnd]!, snap, true), source);
     }
 
     private void ScheduleForegroundCheck()
     {
-        if (_disposed) return;
-        try { _fgDebounce.Change(ForegroundDebounceMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+        lock (_lifetime)
+        {
+            if (_disposed) return;
+            Interlocked.Exchange(ref _foregroundDue, Environment.TickCount64 + ForegroundDebounceMs);
+            _fgDebounce.Change(ForegroundDebounceMs, Timeout.Infinite);
+        }
     }
 
+    // 与前台钩子共用一个有序消费者，发布只按上次广播的 kind/hwnd/displayId 去重。
     private void BroadcastForegroundIfChanged()
     {
-        var result = GetForeground();
-        string key = result.ChangeKey();
-        lock (_fgGate)
+        long due;
+        lock (_lifetime)
         {
-            if (key == _lastForegroundKey) return;
-            _lastForegroundKey = key;
+            if (_disposed) return;
+            due = _foregroundDue;
+            long remaining = due - Environment.TickCount64;
+            if (remaining > 0)
+            {
+                _fgDebounce.Change(remaining, Timeout.Infinite);
+                return;
+            }
         }
+        var result = GetForeground();
+        if (_disposed || due != Interlocked.Read(ref _foregroundDue) || !_history.RecordPublication(result)) return;
         try { ForegroundChanged?.Invoke(result); } catch { }
     }
 
     public MsMoveResult MoveWindow(long hwnd, string displayId, PlacementMode mode, bool remember, string? titleContains)
     {
         string hText = HwndText.Format(hwnd);
-        var snap = RefreshDisplays(fromEvent: false);
+        var snap = _displays.Query();
         var raw = _enumerator.Read(hwnd);
         if (raw is null)
         {
@@ -362,37 +388,40 @@ internal sealed class MultiScreenService : IDisposable
         switch (eventType)
         {
             case EVENT_SYSTEM_FOREGROUND:
-                ThreadPool.QueueUserWorkItem(_ => SafeRun("foreground", () => TrackForeground(hwnd)));
+                _foregroundQueue.Writer.TryWrite(() => TrackForeground(hwnd));
                 break;
             case EVENT_SYSTEM_MOVESIZEEND:
-                if (hwnd == Interlocked.Read(ref _lastEligibleForeground)) ScheduleForegroundCheck();
+                _foregroundQueue.Writer.TryWrite(() => RecheckWindow(hwnd, destroyed: false));
                 break;
             case EVENT_OBJECT_SHOW:
             case EVENT_OBJECT_UNCLOAKED:
-                if (_hasEnabledRules && _runner.OnWindowShown(hwnd))
+                if (_rules.MayHaveEnabledRules && _runner.OnWindowShown(hwnd, out long appearance))
                 {
-                    _ = Task.Delay(RuleDelayMs).ContinueWith(_ => SafeRun("rule evaluate", () => EvaluateShown(hwnd)));
+                    _ = Task.Delay(RuleDelayMs).ContinueWith(_ => SafeRun("rule evaluate", () => EvaluateShown(hwnd, appearance)));
                 }
                 break;
             case EVENT_OBJECT_HIDE:
             case EVENT_OBJECT_CLOAKED:
                 _runner.OnWindowGone(hwnd);
-                if (hwnd == Interlocked.Read(ref _lastEligibleForeground)) ScheduleForegroundCheck();
+                _foregroundQueue.Writer.TryWrite(() => RecheckWindow(hwnd, destroyed: false));
                 break;
             case EVENT_OBJECT_DESTROY:
                 _runner.OnWindowGone(hwnd);
                 _placement.Forget(hwnd);
-                if (hwnd == Interlocked.Read(ref _lastEligibleForeground)) ScheduleForegroundCheck();
+                _foregroundQueue.Writer.TryWrite(() => RecheckWindow(hwnd, destroyed: true));
                 break;
         }
     }
 
     private void TrackForeground(long hwnd)
     {
-        // 只有切到“真实程序”才更新；切到 Game Bar / 小组件 / shell 时保留上一个，也就不会广播
-        if (!TryReadEligible(hwnd, null, out _)) return;
-        long prev = Interlocked.Exchange(ref _lastEligibleForeground, hwnd);
-        if (prev != hwnd) ScheduleForegroundCheck();
+        _history.Observe(hwnd, hwnd != 0 && TryReadEligible(hwnd, null, out _));
+        ScheduleForegroundCheck();
+    }
+
+    private void RecheckWindow(long hwnd, bool destroyed)
+    {
+        if (_history.NeedsRecheck(hwnd, destroyed)) ScheduleForegroundCheck();
     }
 
     private RuleWindowState ToState(Win32WindowEnumerator.RawWindow raw, DisplaySnapshot snap)
@@ -405,11 +434,12 @@ internal sealed class MultiScreenService : IDisposable
             Title = raw.Candidate.Title,
             DisplayId = snap.FindByMonitor(_ops.GetMonitor(h))?.Id,
             IsMaximized = _ops.IsMaximized(h),
-            IsBorderlessByUs = _placement.IsBorderless(h)
+            IsBorderlessByUs = _placement.IsBorderless(h),
+            HasSavedStyles = _placement.HasSavedStyles(h)
         };
     }
 
-    private void EvaluateShown(long hwnd)
+    private void EvaluateShown(long hwnd, long appearance)
     {
         var snap = CurrentDisplays();
         RuleWindowState? state = null;
@@ -419,8 +449,8 @@ internal sealed class MultiScreenService : IDisposable
             raw = r;
             state = ToState(r, snap);
         }
-        var decision = _runner.EvaluateShown(hwnd, state, _rules.GetAll(), snap);
-        if (decision is not null && raw is not null) Apply(decision, raw, RuleTriggers.WindowShown);
+        var decision = _runner.EvaluateShown(hwnd, state, _rules.GetAll(), snap, appearance);
+        if (decision is not null && raw is not null) Apply(decision, raw, RuleTriggers.WindowShown, appearance);
     }
 
     private void ReapplyForReconnect(IReadOnlyList<DisplayInfo> reconnected)
@@ -439,19 +469,40 @@ internal sealed class MultiScreenService : IDisposable
     private void ApplyRuleToOpenWindows(MultiScreenRule rule)
     {
         var snap = CurrentDisplays();
+        var target = DisplayResolver.ResolveRuleTarget(snap, rule.DisplayId, rule.DisplayEdidKey);
+        if (target is null) return;
+        PlacementModes.TryParse(rule.Mode, out var mode);
+        var decision = new RuleDecision(rule, target, mode);
         var cache = new Dictionary<int, string?>();
         foreach (var h in _enumerator.EnumerateTopLevel())
         {
+            if (!_rules.IsCurrent(rule)) return;
             if (!TryReadEligible(h, cache, out var raw)) continue;
-            var decision = _runner.EvaluateForRule(ToState(raw, snap), rule, snap);
-            if (decision is not null) Apply(decision, raw, RuleTriggers.RuleSaved);
+            if (RuleMatcher.Match(new[] { rule }, raw.Candidate.ProcessName, raw.Candidate.Title) is not null)
+                Apply(decision, raw, RuleTriggers.RuleSaved);
         }
     }
 
-    private void Apply(RuleDecision decision, Win32WindowEnumerator.RawWindow raw, string trigger)
+    private void Apply(RuleDecision decision, Win32WindowEnumerator.RawWindow raw, string trigger, long? appearance = null)
     {
         long h = raw.Candidate.Handle;
-        var result = _placement.Move(h, decision.Target, decision.Mode);
+        bool Current() => !_disposed && _rules.IsCurrent(decision.Rule)
+            && (appearance is null || _runner.IsCurrentAppearance(h, appearance.Value));
+        DisplayInfo? SelectTarget()
+        {
+            if (!TryReadEligible(h, null, out var live) || live.Candidate.ProcessId != raw.Candidate.ProcessId) return null;
+            var snap = CurrentDisplays();
+            var fresh = _runner.EvaluateForRule(ToState(live, snap), decision.Rule, snap);
+            return fresh is not null && fresh.Target.Id == decision.Target.Id ? fresh.Target : null;
+        }
+        var result = _placement.MoveWhen(h, decision.Mode, SelectTarget, Current);
+        if (result?.Ok == true) ScheduleForegroundCheck();
+        if (result is null || _disposed) return;
+        _rules.IfCurrent(decision.Rule, () => PublishRuleApplied(decision, raw, trigger, result));
+    }
+
+    private void PublishRuleApplied(RuleDecision decision, Win32WindowEnumerator.RawWindow raw, string trigger, PlacementResult result)
+    {
         _log($"multiscreen: rule {decision.Rule.Id} ({trigger}) {raw.Candidate.ProcessName} -> {decision.Target.Id}: {(result.Ok ? "ok" : result.ErrorCode)}");
         try
         {
@@ -462,7 +513,7 @@ internal sealed class MultiScreenService : IDisposable
                 Message = result.Message,
                 RuleId = decision.Rule.Id,
                 ProcessName = raw.Candidate.ProcessName,
-                Hwnd = HwndText.Format(h),
+                Hwnd = HwndText.Format(raw.Candidate.Handle),
                 Title = raw.Candidate.Title,
                 DisplayId = decision.Target.Id,
                 DisplayName = decision.Target.Name,
@@ -491,11 +542,18 @@ internal sealed class MultiScreenService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _rules.Changed -= UpdateRuleFlag;
+        Task? startup;
+        lock (_lifetime)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            startup = _startup;
+        }
+        _host.Dispose();
+        startup?.GetAwaiter().GetResult();
+        _foregroundQueue.Writer.TryComplete();
+        _foregroundPump.GetAwaiter().GetResult();
         _debounce.Dispose();
         _fgDebounce.Dispose();
-        _host.Dispose();
     }
 }

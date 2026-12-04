@@ -225,6 +225,8 @@ public sealed class MultiScreenRule
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 
+    internal long Revision { get; set; }
+
     public MultiScreenRule Clone() => (MultiScreenRule)MemberwiseClone();
 }
 

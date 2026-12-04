@@ -35,7 +35,7 @@
 |---|---|
 | `keep` | 保持窗口大小（按两块屏的 DPI 比例换算），居中于目标屏**工作区**；放不下时等比缩小到工作区内 |
 | `maximize` | 移到目标屏后最大化 |
-| `borderless` | 去掉标题栏和边框，覆盖目标屏整块 **bounds**（无边框全屏）；内核记住原样式，之后再用 `keep` / `maximize` 移动同一窗口会先还原样式 |
+| `borderless` | 去掉标题栏和边框，覆盖目标屏整块 **bounds**（无边框全屏）；内核记住原样式、外框和源 DPI，之后用 `keep` / `maximize` 移动同一窗口时恢复样式并按源 DPI 换算尺寸 |
 
 ## 1. 数据结构
 
@@ -151,6 +151,8 @@
 { "hwnd": "0x1A2B3C", "displayId": "mon-…", "mode": "keep", "remember": false, "titleContains": null }
 ```
   - `mode` 省略时为 `keep`；`remember` 省略为 false；`titleContains` 只在 `remember: true` 时用。
+- 同一 HWND 的移动依次执行。内核回读窗口外框、实际显示器和放置状态后才返回成功。
+- 等待窗口超时或窗口拒绝目标位置时返回 `Unknown`。超时涵盖同一 HWND 的排队时间。已经进入窗口过程的原生调用可能稍后才结束，在此期间该 HWND 的后续移动仍需等待。
 - result 成功：
 ```jsonc
 { "ok": true, "hwnd": "0x1A2B3C", "displayId": "mon-…", "mode": "keep",
@@ -175,10 +177,12 @@
 
 ### `msSaveRule`
 - payload：`{ "rule": { "id": null | "r-…", "processName": "…", "titleContains": null, "displayId": "mon-…", "displayName": "…", "mode": "keep", "enabled": true } }`
+  - `processName` 和 `displayId` 必须是字符串。缺字段、传入 `null` 或类型错误会使 Promise reject。显式传入空串或纯空白时，返回业务错误 `InvalidRule`。
+  - `mode` 与 `enabled` 省略时分别取 `keep` 与 `true`。
   - `displayName` / `displayEdidKey` 可省略：屏幕已连接时内核自动补；未连接时用传入值。
   - 有 `id` 时更新该规则（不存在 → `NotFound`）；无 `id` 时新建，若已有同 `processName + titleContains` 的规则则更新那条。
 - result：`{ "ok": true, "rule": Rule }` 或 `{ "ok": false, "errorCode": "InvalidRule" | "NotFound", "message": "…" }`
-  - 保存成功后，如果规则启用且目标屏已连接，内核会立即对已经开着的匹配窗口套用一次（结果通过 `msRuleApplied` 推送）。
+  - 保存成功后，如果规则启用且目标屏已连接，内核会立即对已经开着的匹配窗口套用一次（结果通过 `msRuleApplied` 推送）。规则更新、禁用或删除会使旧版本的排队任务失效，旧版本的结果也会停止推送。
 
 ### `msDeleteRule`
 - payload：`{ "id": "r-…" }`
@@ -197,7 +201,7 @@
 ```jsonc
 { "displays": [Display], "displayCount": 2, "mirrored": false, "canExtend": false }
 ```
-与 `msGetDisplays` 的 result 相同（无 `ok` 字段）。屏幕插拔、分辨率 / DPI / 拓扑变化后防抖 500ms 发出；内容没有实际变化时不发。前端收到后建议同时重新拉 `msGetRules`（`status` 可能变化）和 `msGetWindows`。
+与 `msGetDisplays` 的 result 相同（无 `ok` 字段）。屏幕插拔、分辨率 / DPI / 拓扑变化后防抖 500ms。只有到期时的稳定快照发生变化才推送。`msGetDisplays` 可提前读到当前布局，查询本身不会触发广播或重连补套。前端收到后建议同时重新拉 `msGetRules`（`status` 可能变化）和 `msGetWindows`。
 
 ### `msRuleApplied`
 ```jsonc
@@ -217,7 +221,7 @@
 ```
 
 ### `msForegroundChanged`
-载荷与 `msGetForeground` 的 result 完全相同（含 `ok: true`）。前台程序（`kind` / `hwnd`）或它所在的屏（`displayId`）变化后防抖约 300ms 发出；只是切到 Game Bar 时不发（因为“最近的程序”没变）。触发来源：前台切换、被跟踪窗口关闭 / 隐藏、窗口拖动结束、屏幕变化、`msMoveWindow` 之后。
+载荷与 `msGetForeground` 的 result 完全相同（含 `ok: true`）。前台程序（`kind` / `hwnd`）或它所在的屏（`displayId`）变化后防抖约 300ms 发出；只是切到 Game Bar 时不发（因为“最近的程序”没变）。触发来源：前台切换、被跟踪或正在展示的窗口关闭 / 隐藏、窗口拖动结束、屏幕变化、手动移动及规则移动成功。查询当前程序和按 Z 序回退均不会写入真实前台历史。
 
 ## 4. 快照字段
 

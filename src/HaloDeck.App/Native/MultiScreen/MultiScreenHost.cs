@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using HaloDeck.Core.MultiScreen;
 using static HaloDeck.App.Native.MultiScreen.MultiScreenNative;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("HaloDeck.Tests")]
+
 namespace HaloDeck.App.Native.MultiScreen;
 
 /// <summary>
@@ -22,11 +24,11 @@ internal sealed class MultiScreenHost : IDisposable
 
     private readonly Action<string> _log;
     private readonly ConcurrentQueue<RectI> _flashQueue = new();
-    private readonly ManualResetEventSlim _ready = new(false);
+    private readonly object _lifetime = new();
+    private volatile bool _stopping;
     private Thread? _thread;
     private nint _hwnd;
     private nint _overlay;
-    private nint _overlayBrush;
     private readonly List<nint> _hooks = new();
 
     // 委托必须保持引用，否则会被 GC 回收导致回调崩溃
@@ -41,38 +43,37 @@ internal sealed class MultiScreenHost : IDisposable
 
     public MultiScreenHost(Action<string> log) => _log = log;
 
-    public bool IsRunning => _hwnd != 0;
-
     public void Start()
     {
-        if (_thread is not null) return;
-        _thread = new Thread(Run) { IsBackground = true, Name = "AllyDeck.MultiScreen" };
-        _thread.SetApartmentState(ApartmentState.STA);
-        _thread.Start();
-        _ready.Wait(TimeSpan.FromSeconds(5));
+        lock (_lifetime)
+        {
+            if (_stopping || _thread is not null) return;
+            var thread = new Thread(Run) { IsBackground = true, Name = "AllyDeck.MultiScreen" };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            _thread = thread;
+        }
     }
 
     public void Flash(RectI rect)
     {
-        if (_hwnd == 0) return;
-        _flashQueue.Enqueue(rect);
-        PostMessage(_hwnd, WM_APP_FLASH, 0, 0);
+        lock (_lifetime)
+        {
+            if (_stopping || _hwnd == 0) return;
+            _flashQueue.Enqueue(rect);
+            PostMessage(_hwnd, WM_APP_FLASH, 0, 0);
+        }
     }
 
     private void Run()
     {
+        nint hInst = 0, brush = 0, hwnd = 0;
+        bool hostRegistered = false, overlayRegistered = false;
         try
         {
-            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-        catch
-        {
-            // 旧系统没有这个 API
-        }
-
-        nint hInst = GetModuleHandle(null);
-        try
-        {
+            if (_stopping) return;
+            using var dpi = PerMonitorDpi();
+            hInst = GetModuleHandle(null);
             _hostProc = HostWndProc;
             var wc = new WNDCLASSEX
             {
@@ -81,61 +82,61 @@ internal sealed class MultiScreenHost : IDisposable
                 hInstance = hInst,
                 lpszClassName = HostClassName
             };
-            RegisterClassEx(ref wc);
+            hostRegistered = RegisterClassEx(ref wc) != 0;
+            if (!hostRegistered) throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
 
             _overlayProc = (h, m, w, l) => DefWindowProc(h, m, w, l);
-            _overlayBrush = CreateSolidBrush(0x003C28FF); // BGR：ROG 红 (255, 40, 60)
+            brush = CreateSolidBrush(0x003C28FF); // BGR：ROG 红 (255, 40, 60)
             var oc = new WNDCLASSEX
             {
                 cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
                 lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_overlayProc),
                 hInstance = hInst,
-                hbrBackground = _overlayBrush,
+                hbrBackground = brush,
                 lpszClassName = OverlayClassName
             };
-            RegisterClassEx(ref oc);
+            overlayRegistered = RegisterClassEx(ref oc) != 0;
+            if (!overlayRegistered) throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
 
-            _hwnd = CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HostClassName, "AllyDeck MultiScreen", WS_POPUP,
+            hwnd = CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HostClassName, "AllyDeck MultiScreen", WS_POPUP,
                 0, 0, 0, 0, 0, 0, hInst, 0);
-            if (_hwnd == 0)
+            if (hwnd == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+            lock (_lifetime)
             {
-                _log($"multiscreen host: CreateWindowEx failed {Marshal.GetLastPInvokeError()}");
-                _ready.Set();
-                return;
+                if (_stopping) return;
+                _hwnd = hwnd;
             }
 
-            _winEventProc = OnWinEvent;
+            _winEventProc = (hook, type, window, obj, child, thread, time) => OnWindowEvent(type, window, obj, child);
             uint flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             AddHook(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, _winEventProc, 0, 0, flags));
             AddHook(SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, 0, _winEventProc, 0, 0, flags));
             AddHook(SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, 0, _winEventProc, 0, 0, flags));
             AddHook(SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, 0, _winEventProc, 0, 0, flags));
             _log($"multiscreen host: started, hooks={_hooks.Count}");
+            WindowEvent?.Invoke(EVENT_SYSTEM_FOREGROUND, GetForegroundWindow());
+            DisplayChangeSignal?.Invoke("startup");
+            while (!_stopping && GetMessage(out var msg, 0, 0, 0) > 0)
+            {
+                TranslateMessage(ref msg);
+                DispatchMessage(ref msg);
+            }
         }
         catch (Exception ex)
         {
-            _log($"multiscreen host: init failed {ex.Message}");
+            _log($"multiscreen host: {ex.Message}");
         }
         finally
         {
-            _ready.Set();
+            foreach (var h in _hooks) UnhookWinEvent(h);
+            _hooks.Clear();
+            lock (_lifetime) _hwnd = 0;
+            DestroyOverlay();
+            if (hwnd != 0) DestroyWindow(hwnd);
+            if (overlayRegistered) UnregisterClass(OverlayClassName, hInst);
+            else if (brush != 0) DeleteObject(brush);
+            if (hostRegistered) UnregisterClass(HostClassName, hInst);
         }
-
-        while (GetMessage(out var msg, 0, 0, 0) > 0)
-        {
-            TranslateMessage(ref msg);
-            DispatchMessage(ref msg);
-        }
-
-        foreach (var h in _hooks) UnhookWinEvent(h);
-        _hooks.Clear();
-        DestroyOverlay();
-        if (_hwnd != 0) DestroyWindow(_hwnd);
-        _hwnd = 0;
-        UnregisterClass(HostClassName, hInst);
-        UnregisterClass(OverlayClassName, hInst);
-        if (_overlayBrush != 0) DeleteObject(_overlayBrush);
-        _overlayBrush = 0;
     }
 
     private void AddHook(nint h)
@@ -143,10 +144,10 @@ internal sealed class MultiScreenHost : IDisposable
         if (h != 0) _hooks.Add(h);
     }
 
-    private void OnWinEvent(nint hook, uint eventType, nint hwnd, int idObject, int idChild, uint thread, uint time)
+    internal void OnWindowEvent(uint eventType, nint hwnd, int idObject, int idChild)
     {
         if (hwnd == 0 || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
-        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return; // 只关心顶层窗口
+        if (eventType != EVENT_OBJECT_DESTROY && GetAncestor(hwnd, GA_ROOT) != hwnd) return;
         try
         {
             WindowEvent?.Invoke(eventType, hwnd);
@@ -219,11 +220,23 @@ internal sealed class MultiScreenHost : IDisposable
         SetLayeredWindowAttributes(_overlay, 0, 235, LWA_ALPHA);
         nint outer = CreateRectRgn(0, 0, w, h);
         nint inner = CreateRectRgn(thickness, thickness, w - thickness, h - thickness);
-        CombineRgn(outer, outer, inner, RGN_DIFF);
-        DeleteObject(inner);
-        SetWindowRgn(_overlay, outer, true); // 系统接管 outer，不要再删除
+        if (!TrySetOutline(_overlay, outer, inner))
+        {
+            DestroyOverlay();
+            return;
+        }
         SetWindowPos(_overlay, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(_hwnd, FlashTimerId, 1000, 0);
+    }
+
+    // 接手两个 HRGN；成功时系统取得 outer，失败时调用方也无需回收。
+    internal static bool TrySetOutline(nint window, nint outer, nint inner)
+    {
+        bool transferred = outer != 0 && inner != 0 && CombineRgn(outer, outer, inner, RGN_DIFF) != 0
+            && SetWindowRgn(window, outer, true) != 0;
+        if (inner != 0) DeleteObject(inner);
+        if (!transferred && outer != 0) DeleteObject(outer);
+        return transferred;
     }
 
     private void DestroyOverlay()
@@ -237,9 +250,13 @@ internal sealed class MultiScreenHost : IDisposable
 
     public void Dispose()
     {
-        if (_hwnd != 0) PostMessage(_hwnd, WM_APP_STOP, 0, 0);
-        _thread?.Join(TimeSpan.FromSeconds(2));
-        _thread = null;
-        _ready.Dispose();
+        Thread? thread;
+        lock (_lifetime)
+        {
+            _stopping = true;
+            if (_hwnd != 0) PostMessage(_hwnd, WM_APP_STOP, 0, 0);
+            thread = _thread;
+        }
+        thread?.Join();
     }
 }
