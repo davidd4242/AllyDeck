@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 using System.Windows.Threading;
 using HaloDeck.App.Bridge.Channels;
 using HaloDeck.App.Native;
+using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.App.Plugins;
 using HaloDeck.Core.Analysis;
 using HaloDeck.Core.Components;
@@ -15,6 +16,7 @@ using HaloDeck.Core.Config;
 using HaloDeck.Core.Discovery;
 using HaloDeck.Core.Injection;
 using HaloDeck.Core.Models;
+using HaloDeck.Core.MultiScreen;
 using HaloDeck.Core.Plugins;
 using HaloDeck.Core.Process;
 using HaloDeck.Core.Services;
@@ -65,6 +67,7 @@ public sealed class WebUiBridge : IDisposable
     private readonly object _steadyEcoLock = new();
 
     private readonly UiChannelHub _channels = new(BridgeLog.Write);
+    private readonly MultiScreenService _multiScreen;
     private readonly Dictionary<WebView2, WebView2UiChannel> _webViewChannels = new();
     private Task<CoreWebView2Environment>? _sharedEnvTask;
     private AppSettings _settings;
@@ -186,6 +189,11 @@ public sealed class WebUiBridge : IDisposable
         _pluginHost.PluginBackendEvent += (pluginId, eventName, data) =>
             BroadcastEvent("pluginEvent", new { pluginId, eventName, data });
 
+        _multiScreen = new MultiScreenService(MultiScreenLog.Write);
+        _multiScreen.DisplaysChanged += ev => BroadcastEvent("msDisplaysChanged", ev);
+        _multiScreen.RuleApplied += ev => BroadcastEvent("msRuleApplied", ev);
+        _multiScreen.ForegroundChanged += ev => BroadcastEvent("msForegroundChanged", ev);
+
         if (!IsVerifyOrCaptureCliRun)
         {
             SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
@@ -296,6 +304,7 @@ public sealed class WebUiBridge : IDisposable
         }
         _toolbox.Dispose();
         _systemControl.Dispose();
+        _multiScreen.Dispose();
     }
 
     public async Task InitializeAsync()
@@ -306,6 +315,7 @@ public sealed class WebUiBridge : IDisposable
         if (!IsVerifyOrCaptureCliRun)
         {
             _ = Task.Run(() => _gyroService.InitializeProbe());
+            _ = _multiScreen.StartAsync();
             // 把开关同步给硬件服务：上次会话（开关打开时）留下的 TDP 锁回 / 风扇续写在关闭状态下要停掉
             bool powerControl = _settings.EnablePowerAndFanControl;
             _ = Task.Run(() =>
@@ -1190,6 +1200,15 @@ public sealed class WebUiBridge : IDisposable
                 "checkAppUpdate" => await CheckAppUpdateAsync(payload),
                 "downloadAndApplyAppUpdate" => await DownloadAndApplyAppUpdateAsync(payload),
                 "pluginHostApi" => await DispatchPluginHostApiAsync(payload),
+                "msGetDisplays" => await Task.Run(() => _multiScreen.GetDisplays()),
+                "msGetWindows" => await Task.Run(() => _multiScreen.GetWindows(MsReadBool(payload, "includeIcons", true))),
+                "msGetForeground" => await Task.Run(() => _multiScreen.GetForeground()),
+                "msMoveWindow" => await MsMoveWindowAsync(payload),
+                "msFlashWindow" => await MsFlashWindowAsync(payload),
+                "msGetRules" => await Task.Run(() => _multiScreen.GetRules()),
+                "msSaveRule" => await MsSaveRuleAsync(payload),
+                "msDeleteRule" => await MsDeleteRuleAsync(payload),
+                "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
 
@@ -1247,6 +1266,7 @@ public sealed class WebUiBridge : IDisposable
             latestUpdate = _latestUpdateInfo,
             isPackaged = PackageIdentity.IsPackaged,
             powerControlEnabled = AllyDeckFeatureScope.PowerAndFanControlEnabled,
+            multiScreen = MsSummarySafe(),
             steadyEcoEnabled = AllyDeckFeatureScope.SteadyEcoEnabled,
             selfUpdateSupported = _appUpdater.SelfUpdateSupported,
             memoryHealth = Win32Interop.GetSystemMemoryHealth(),
@@ -5130,6 +5150,103 @@ public sealed class WebUiBridge : IDisposable
     {
         var payload = JsonSerializer.Serialize(new { type = "response", id, ok, result, error }, JsonOptions);
         _channels.Reply(sender, payload);
+    }
+
+    // ───────────── 多屏（契约：docs/plans/multiscreen-rpc.md） ─────────────
+
+    private object MsSummarySafe()
+    {
+        try
+        {
+            var s = _multiScreen.Summary;
+            return new { displayCount = s.DisplayCount, mirrored = s.Mirrored };
+        }
+        catch
+        {
+            return new { displayCount = 0, mirrored = false };
+        }
+    }
+
+    private static string? MsReadString(JsonElement payload, string name)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty(name, out var v)) return null;
+        return v.ValueKind switch
+        {
+            JsonValueKind.String => v.GetString(),
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            _ => throw new ArgumentException($"{name} 必须是字符串")
+        };
+    }
+
+    private static bool MsReadBool(JsonElement payload, string name, bool fallback)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty(name, out var v)) return fallback;
+        return v.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Null or JsonValueKind.Undefined => fallback,
+            _ => throw new ArgumentException($"{name} 必须是布尔值")
+        };
+    }
+
+    private static long MsReadHwnd(JsonElement payload)
+    {
+        string? text = MsReadString(payload, "hwnd");
+        if (!HwndText.TryParse(text, out long hwnd)) throw new ArgumentException($"hwnd 无效: {text}");
+        return hwnd;
+    }
+
+    private static PlacementMode MsReadMode(JsonElement payload, string name)
+    {
+        string? text = MsReadString(payload, name);
+        if (!PlacementModes.TryParse(text, out var mode)) throw new ArgumentException($"未知的放置方式: {text}");
+        return mode;
+    }
+
+    private async Task<object> MsMoveWindowAsync(JsonElement payload)
+    {
+        long hwnd = MsReadHwnd(payload);
+        string displayId = MsReadString(payload, "displayId") ?? throw new ArgumentException("缺少 displayId");
+        var mode = MsReadMode(payload, "mode");
+        bool remember = MsReadBool(payload, "remember", false);
+        string? titleContains = MsReadString(payload, "titleContains");
+        return await Task.Run(() => _multiScreen.MoveWindow(hwnd, displayId, mode, remember, titleContains));
+    }
+
+    private async Task<object> MsFlashWindowAsync(JsonElement payload)
+    {
+        long hwnd = MsReadHwnd(payload);
+        return await Task.Run(() => _multiScreen.FlashWindow(hwnd));
+    }
+
+    private async Task<object> MsDeleteRuleAsync(JsonElement payload)
+    {
+        string id = MsReadString(payload, "id") ?? throw new ArgumentException("缺少 id");
+        return await Task.Run(() => _multiScreen.DeleteRule(id));
+    }
+
+    private async Task<object> MsSaveRuleAsync(JsonElement payload)
+    {
+        var rule = MsParseRule(payload);
+        return await Task.Run(() => _multiScreen.SaveRule(rule));
+    }
+
+    internal static MultiScreenRule MsParseRule(JsonElement payload)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("rule", out var r) || r.ValueKind != JsonValueKind.Object)
+            throw new ArgumentException("缺少 rule");
+        return new MultiScreenRule
+        {
+            Id = MsReadString(r, "id") ?? "",
+            ProcessName = MsReadString(r, "processName") ?? throw new ArgumentException("缺少 processName 字符串"),
+            TitleContains = MsReadString(r, "titleContains"),
+            DisplayId = MsReadString(r, "displayId") ?? throw new ArgumentException("缺少 displayId 字符串"),
+            DisplayName = MsReadString(r, "displayName") ?? "",
+            DisplayEdidKey = MsReadString(r, "displayEdidKey"),
+            Mode = MsReadString(r, "mode") ?? "keep",
+            Enabled = MsReadBool(r, "enabled", true)
+        };
     }
 
     private void BroadcastEvent(string eventName, object data)
