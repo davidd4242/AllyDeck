@@ -362,12 +362,12 @@ internal sealed class Win32WindowEnumerator
     private static string ToPngDataUri(Icon icon)
     {
         using var src = icon.ToBitmap();
-        using var bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
+        using var bmp = new Bitmap(24, 24, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.Transparent);
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(src, new Rectangle(0, 0, 32, 32));
+            g.DrawImage(src, new Rectangle(0, 0, 24, 24));
         }
         using var ms = new MemoryStream();
         bmp.Save(ms, ImageFormat.Png);

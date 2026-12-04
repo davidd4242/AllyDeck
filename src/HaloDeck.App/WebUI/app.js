@@ -458,14 +458,21 @@
   let reqSeq = 0;
   const pendingRpc = new Map();
 
-  function rpc(method, payload = {}) {
+  function rpc(method, payload = {}, timeoutMs = 0) {
     return new Promise((resolve, reject) => {
       if (!window.chrome || !window.chrome.webview) {
         reject(new Error("WebView2 通道尚未就绪"));
         return;
       }
       const id = `r_${++reqSeq}`;
-      pendingRpc.set(id, { resolve, reject });
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            if (!pendingRpc.has(id)) return;
+            pendingRpc.delete(id);
+            reject(new Error(`请求超时 (${method})`));
+          }, timeoutMs)
+        : null;
+      pendingRpc.set(id, { resolve, reject, timer });
       window.chrome.webview.postMessage({ id, method, payload });
     });
   }
@@ -475,7 +482,8 @@
       const msg = event.data;
       if (!msg) return;
       if (msg.type === "response" && msg.id && pendingRpc.has(msg.id)) {
-        const { resolve, reject } = pendingRpc.get(msg.id);
+        const { resolve, reject, timer } = pendingRpc.get(msg.id);
+        if (timer) clearTimeout(timer);
         pendingRpc.delete(msg.id);
         if (msg.ok) resolve(msg.result);
         else reject(new Error(msg.error || "操作失败"));
@@ -1583,6 +1591,7 @@
   function showToast(message, kind = "info") {
     const stack = document.getElementById("toastStack");
     if (!stack) return;
+    if (IS_GAMEBAR) stack.innerHTML = "";
     const el = document.createElement("div");
     el.className = `toast-item ${kind}`;
     el.textContent = tr(message);
@@ -5013,7 +5022,7 @@ ${isPowerControlEnabled() ? `
   // ---------------- QAM Overlay Views (Strictly <= 440px total width, Tab 1 Zero-Scroll) ----------------
   // ---------------- Game Bar 小组件（host-gamebar）：Armoury Crate 风格首页 + 详细页外壳 ----------------
   const GB_PAGE_TITLES = {
-    handheld: "总控",
+    handheld: "快捷总控",
     opti: "超分插帧",
     osd: "性能浮窗",
     controls: "陀螺仪与设置",
@@ -5128,11 +5137,7 @@ ${isPowerControlEnabled() ? `
             ${tile("opti", "opti", target ? (injected ? "已注入" : "未注入") : "无游戏", "超分插帧", injected ? "is-on" : "is-off")}
             ${tile("controls", "gyro", gyroOn ? "开" : "关", "陀螺仪", gyroOn ? "is-on" : "is-off")}
             ${tile("plugins", "plugins", `<span>${pluginCount}</span>`, "插件")}
-            <button class="gb-tile" data-gb-console="true" data-focusable="true">
-              <span class="gb-tile-icon">${gbIcon("console")}</span>
-              <span class="gb-tile-status">&nbsp;</span>
-              <span class="gb-tile-name">主控台</span>
-            </button>
+            ${tile("handheld", "console", sys.cpuBoostMode === "aggressive" ? "满血" : (sys.cpuBoostMode === "efficient" ? "平衡" : "快捷操作"), "快捷总控")}
           </div>
 
           <div class="gb-foot">
@@ -5262,24 +5267,30 @@ ${isPowerControlEnabled() ? `
     ms.loading = true;
     if (!silent) ms.error = "";
     try {
-      const [d, w, r, f] = await Promise.all([
-        rpc("msGetDisplays"),
-        rpc("msGetWindows", { includeIcons: true }).catch(() => ({ windows: [] })),
-        rpc("msGetRules").catch(() => ({ rules: [] })),
-        rpc("msGetForeground").catch(() => null)
-      ]);
+      const d = await rpc("msGetDisplays", {}, 8000);
+      if (msFailed(d)) throw d;
       msApplyDisplays(d);
+      ms.loaded = true;
+      ms.error = "";
+      if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
+
+      const [w, r, f] = await Promise.all([
+        rpc("msGetWindows", { includeIcons: true }, 8000)
+          .catch(() => rpc("msGetWindows", { includeIcons: false }, 6000))
+          .catch(() => ({ windows: [] })),
+        rpc("msGetRules", {}, 6000).catch(() => ({ rules: [] })),
+        rpc("msGetForeground", {}, 6000).catch(() => null)
+      ]);
       ms.windows = msNormWindows(w);
       ms.selfElevated = !!w?.selfElevated;
       ms.rules = msNormRules(r);
       ms.foreground = msNormForeground(f);
-      ms.loaded = true;
-      ms.error = "";
     } catch (err) {
       ms.error = msErrorText(err);
+    } finally {
+      ms.loading = false;
+      if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
     }
-    ms.loading = false;
-    if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
   }
 
   // 首页“当前程序”右侧的屏幕名：节流，仅在变化时重绘
@@ -6090,6 +6101,11 @@ ${powerCtl ? `
             `).join("")}
             <button class="custom-app-chip is-manage" data-open-custom-apps="true" data-focusable="true">${svgIcon("customapp")}<span>${customApps.length > 0 ? "管理" : "+ 自定义程序"}</span></button>
           </div>
+          ${IS_GAMEBAR ? `
+            <div class="gb-console-foot">
+              <button class="btn btn-sm" data-gb-console="true" data-focusable="true">打开桌面主控台窗口</button>
+            </div>
+          ` : ""}
         </div>
       `;
     }

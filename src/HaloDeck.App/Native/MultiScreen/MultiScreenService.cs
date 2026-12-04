@@ -190,16 +190,34 @@ internal sealed class MultiScreenService : IDisposable
         };
     }
 
+    // AppService ValueSet 单条消息有体积上限（约 64–100 KB），限制窗口列表图标总字符数，避免整包超限断连。
+    private const int MaxWindowsIconBudgetChars = 32_000;
+
     public MsWindowsResult GetWindows(bool includeIcons)
     {
         var snap = CurrentDisplays();
         var cache = new Dictionary<int, string?>();
         var list = new List<WindowInfo>();
+        int iconChars = 0;
         foreach (var h in _enumerator.EnumerateTopLevel())
         {
             try
             {
-                if (TryReadEligible(h, cache, out var raw)) list.Add(BuildInfo(raw, snap, includeIcons));
+                if (!TryReadEligible(h, cache, out var raw)) continue;
+                bool wantIcon = includeIcons && iconChars < MaxWindowsIconBudgetChars;
+                var info = BuildInfo(raw, snap, wantIcon);
+                if (info.Icon is not null)
+                {
+                    if (iconChars + info.Icon.Length > MaxWindowsIconBudgetChars)
+                    {
+                        info = info with { Icon = null };
+                    }
+                    else
+                    {
+                        iconChars += info.Icon.Length;
+                    }
+                }
+                list.Add(info);
             }
             catch (Exception ex)
             {

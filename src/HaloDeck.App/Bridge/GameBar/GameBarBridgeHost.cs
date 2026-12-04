@@ -146,7 +146,12 @@ public sealed class GameBarBridgeHost : IDisposable
     private static async Task<bool> SendToWidgetAsync(AppServiceConnection connection, string json, CancellationToken ct)
     {
         var response = await connection.SendMessageAsync(new ValueSet { { JsonKey, json } }).AsTask(ct).ConfigureAwait(false);
-        return response.Status == AppServiceResponseStatus.Success;
+        if (response.Status != AppServiceResponseStatus.Success)
+        {
+            BridgeLog.Write($"game bar send failed: status={response.Status}, chars={json.Length}");
+            return false;
+        }
+        return true;
     }
 
     private async void OnRequestReceived(GameBarUiChannel channel, AppServiceRequestReceivedEventArgs args)
