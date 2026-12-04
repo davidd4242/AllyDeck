@@ -191,9 +191,15 @@ jobs:
           # 简体中文语言文件不在 Inno 默认包里：从 Inno Setup 官方仓库取；失败就用英文界面
           $installerDir = Join-Path $env:SPIKE_DIR 'installer'
           $isl = Join-Path $installerDir 'ChineseSimplified.isl'
+          $bundled = Join-Path (Split-Path -Parent $iscc) 'Languages\ChineseSimplified.isl'
           try {
-            Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl' -OutFile $isl -UseBasicParsing
-            Write-Host "Chinese language file: $((Get-Item $isl).Length) bytes"
+            if (Test-Path $bundled) {
+              Copy-Item $bundled $isl -Force
+              Write-Host "Chinese language file: bundled with Inno Setup"
+            } else {
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl' -OutFile $isl -UseBasicParsing
+              Write-Host "Chinese language file: downloaded, $((Get-Item $isl).Length) bytes"
+            }
           } catch {
             Write-Host "::warning::ChineseSimplified.isl download failed, installer UI falls back to English: $($_.Exception.Message)"
             Remove-Item $isl -ErrorAction SilentlyContinue
