@@ -418,3 +418,47 @@ body.host-gamebar .gb-sheet-actions .btn:disabled { opacity: .45; }
 
 /* ================== 浅色主题 ==================
  * 目前只做深色：Game Bar 浅色主题下文字为白色但背景半透明偏亮，可读性靠 1px 白边 + 灰卡片底保证。 */
+
+/* ---- 超分插帧页：分组卡片（Armoury 风格） ---- */
+body.host-gamebar .gb-opti-card {
+  background: var(--gb-card) !important;
+  border: 1px solid var(--gb-line) !important;
+  border-radius: 10px !important;
+  padding: 12px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+body.host-gamebar .gb-opti-group { display: flex; flex-direction: column; gap: 8px; }
+body.host-gamebar .gb-opti-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+body.host-gamebar .gb-opti-title { font-size: 13px; color: var(--gb-text); }
+body.host-gamebar .gb-opti-hint { font-size: 11px; color: var(--gb-text2); text-align: right; }
+body.host-gamebar .gb-opti-sub {
+  margin-left: 4px; padding-left: 10px;
+  border-left: 2px solid var(--gb-red);
+  display: flex; flex-direction: column; gap: 12px;
+}
+body.host-gamebar .gb-opti-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+body.host-gamebar .gb-opti-switch-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+body.host-gamebar .gb-seg { display: flex; gap: 6px; }
+body.host-gamebar .gb-seg-btn {
+  flex: 1 1 0; min-width: 0; min-height: 34px; padding: 4px 6px;
+  font-size: 12px; color: var(--gb-text) !important; text-align: center;
+  background: var(--gb-card) !important;
+  border: 1px solid var(--gb-line) !important;
+  border-radius: 10px !important;
+}
+body.host-gamebar .gb-seg-btn:hover { background: var(--gb-card-hover) !important; }
+body.host-gamebar .gb-seg-btn.is-on {
+  background: var(--gb-red) !important; border-color: var(--gb-red) !important; font-weight: 600 !important;
+}
+body.host-gamebar .gb-seg-btn.is-on.is-off {
+  background: #5a5d65 !important; border-color: #5a5d65 !important;
+}
+/* 焦点：白色 2px 外描边（offset 2px），与选中的填充色互不混淆 */
+body.host-gamebar .gb-seg-btn.gp-focused,
+body.host-gamebar .gb-opti-card .cw-switch.gp-focused {
+  outline: 2px solid #ffffff !important; outline-offset: 2px !important;
+}
+body.host-gamebar .gb-opti-summary {
+  font-size: 12px; color: var(--gb-text2); line-height: 1.4; padding: 0 2px;
+}
+body.host-gamebar .gb-opti-summary.is-empty { color: var(--gb-red); }
