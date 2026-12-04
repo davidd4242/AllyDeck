@@ -88,6 +88,11 @@ public sealed class HardwareServiceClient
 
     public (bool Ok, string Error, HardwareDaemonStatus Status) SetTdp(int stapmWatts, int? slowWatts = null, int? fastWatts = null)
     {
+        if (!HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
+        {
+            // AllyDeck：TDP 交给 Armoury Crate，任何调用方都不会真正写入 SMU
+            return (false, HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, _cachedStatus);
+        }
         bool v1Daemon = _cachedStatus.ServiceRunning && _cachedStatus.DaemonVersion < 2;
         int w = v1Daemon ? Math.Clamp(stapmWatts, 12, 85) : Math.Clamp(stapmWatts, 8, 120);
         int slow = Math.Clamp(slowWatts ?? w, 8, 130);
@@ -104,6 +109,11 @@ public sealed class HardwareServiceClient
         int tempC,
         IEnumerable<FanCurvePoint>? curvePoints = null)
     {
+        if (!HaloDeck.Core.Services.AllyDeckFeatureScope.PowerAndFanControlEnabled)
+        {
+            // AllyDeck：风扇 / EC 交给 Armoury Crate
+            return (false, HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, _cachedStatus);
+        }
         bool v1Daemon = _cachedStatus.ServiceRunning && _cachedStatus.DaemonVersion < 2;
         string normalized = (mode ?? "auto").Trim().ToLowerInvariant();
         if (v1Daemon && normalized == "curve")
@@ -123,6 +133,17 @@ public sealed class HardwareServiceClient
             tempC,
             curvePoints = pts
         });
+        ApplyControlStatus(res.Status);
+        return (res.Ok, res.Error, _cachedStatus);
+    }
+
+    /// <summary>
+    /// 把“由 AllyDeck 管理功耗与风扇”开关同步给硬件服务进程（SYSTEM）。关闭时服务停止 TDP 锁回和风扇续写，
+    /// 不回滚已写入的数值；旧版服务不认识这个操作时返回失败，调用方忽略即可（客户端侧本来就不会再发写请求）。
+    /// </summary>
+    public (bool Ok, string Error, HardwareDaemonStatus Status) SetPowerControl(bool enabled)
+    {
+        var res = SendPipeRequest(new { op = "set_power_control", enabled });
         ApplyControlStatus(res.Status);
         return (res.Ok, res.Error, _cachedStatus);
     }

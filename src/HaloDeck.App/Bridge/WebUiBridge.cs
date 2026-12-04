@@ -6,7 +6,9 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows.Threading;
+using HaloDeck.App.Bridge.Channels;
 using HaloDeck.App.Native;
+using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.App.Plugins;
 using HaloDeck.Core.Analysis;
 using HaloDeck.Core.Components;
@@ -14,6 +16,7 @@ using HaloDeck.Core.Config;
 using HaloDeck.Core.Discovery;
 using HaloDeck.Core.Injection;
 using HaloDeck.Core.Models;
+using HaloDeck.Core.MultiScreen;
 using HaloDeck.Core.Plugins;
 using HaloDeck.Core.Process;
 using HaloDeck.Core.Services;
@@ -63,7 +66,10 @@ public sealed class WebUiBridge : IDisposable
     private readonly BackgroundEcoIsolator _steadyEcoIsolator = new();
     private readonly object _steadyEcoLock = new();
 
-    private readonly List<WebView2> _registeredViews = new();
+    private readonly UiChannelHub _channels = new(BridgeLog.Write);
+    private readonly MultiScreenService _multiScreen;
+    private readonly LosslessScalingService _lossless = new();
+    private readonly Dictionary<WebView2, WebView2UiChannel> _webViewChannels = new();
     private Task<CoreWebView2Environment>? _sharedEnvTask;
     private AppSettings _settings;
     private IReadOnlyList<GameEntry> _cachedGames = Array.Empty<GameEntry>();
@@ -141,6 +147,7 @@ public sealed class WebUiBridge : IDisposable
         _inputHub = inputHub;
         _dispatcher = dispatcher;
         _settings = _settingsStore.Load();
+        AllyDeckFeatureScope.SetPowerAndFanControl(_settings.EnablePowerAndFanControl);
         Win32Interop.IsProcessFrozenPredicate = _toolbox.IsPidFrozen;
         _settings.UiTheme = UiThemeCatalog.Normalize(_settings.UiTheme);
         _settings.UiLayout = string.Equals(_settings.UiLayout, "cockpit", StringComparison.OrdinalIgnoreCase) ? "cockpit" : "bento";
@@ -182,6 +189,11 @@ public sealed class WebUiBridge : IDisposable
 
         _pluginHost.PluginBackendEvent += (pluginId, eventName, data) =>
             BroadcastEvent("pluginEvent", new { pluginId, eventName, data });
+
+        _multiScreen = new MultiScreenService(MultiScreenLog.Write);
+        _multiScreen.DisplaysChanged += ev => BroadcastEvent("msDisplaysChanged", ev);
+        _multiScreen.RuleApplied += ev => BroadcastEvent("msRuleApplied", ev);
+        _multiScreen.ForegroundChanged += ev => BroadcastEvent("msForegroundChanged", ev);
 
         if (!IsVerifyOrCaptureCliRun)
         {
@@ -278,7 +290,7 @@ public sealed class WebUiBridge : IDisposable
                 _powerOptimizer.Dispose();
             }
 
-            if (!SuppressHardwareCleanupOnDispose && _settings.FanMode != "auto")
+            if (AllyDeckFeatureScope.PowerAndFanControlEnabled && !SuppressHardwareCleanupOnDispose && _settings.FanMode != "auto")
             {
                 var st = _systemControl.HardwareClient.GetStatus();
                 if (st.ServiceRunning && st.EcReady)
@@ -293,6 +305,7 @@ public sealed class WebUiBridge : IDisposable
         }
         _toolbox.Dispose();
         _systemControl.Dispose();
+        _multiScreen.Dispose();
     }
 
     public async Task InitializeAsync()
@@ -303,10 +316,36 @@ public sealed class WebUiBridge : IDisposable
         if (!IsVerifyOrCaptureCliRun)
         {
             _ = Task.Run(() => _gyroService.InitializeProbe());
+            _ = _multiScreen.StartAsync();
+            // 把开关同步给硬件服务：上次会话（开关打开时）留下的 TDP 锁回 / 风扇续写在关闭状态下要停掉
+            bool powerControl = _settings.EnablePowerAndFanControl;
+            _ = Task.Run(() =>
+            {
+                try { _systemControl.HardwareClient.SetPowerControl(powerControl); } catch { }
+            });
         }
-        if (_settings.LaunchAtWindowsStartup && _settings.RunAsAdministrator && Win32Interop.IsCurrentProcessElevated())
+        if (_settingsStore.LastLoadWasFreshInstall && _settings.LaunchAtWindowsStartup && !IsVerifyOrCaptureCliRun)
+        {
+            // 全新安装（settings.json 不存在）：默认开启开机自启并立即注册（打包时走 appExecutionAlias），
+            // 然后落盘，之后的启动按已保存的值处理。
+            ApplyWindowsStartup(enabled: true, runAsAdmin: _settings.RunAsAdministrator);
+            try
+            {
+                _settingsStore.Save(_settings);
+            }
+            catch
+            {
+                // 配置目录不可写时下次启动会再次按全新安装处理，不影响本次运行。
+            }
+        }
+        else if (_settings.LaunchAtWindowsStartup && _settings.RunAsAdministrator && Win32Interop.IsCurrentProcessElevated())
         {
             ApplyWindowsStartup(enabled: true, runAsAdmin: true);
+        }
+        else if (_settings.LaunchAtWindowsStartup && !_settings.RunAsAdministrator && PackageIdentity.IsPackaged && !IsVerifyOrCaptureCliRun)
+        {
+            // MSIX：把旧版本写入的 WindowsApps 物理路径修正为稳定的 appExecutionAlias 路径（包更新后仍有效）
+            ApplyWindowsStartup(enabled: true, runAsAdmin: false);
         }
         _ = RefreshComponentsCatalogSilentAsync();
         _ = SyncBackButtonHardwareSilentAsync();
@@ -419,18 +458,23 @@ public sealed class WebUiBridge : IDisposable
         core.Settings.AreDevToolsEnabled = true;
         core.Settings.IsStatusBarEnabled = false;
 
-        lock (_registeredViews)
+        WebView2UiChannel channel;
+        bool isNewChannel;
+        lock (_webViewChannels)
         {
-            if (!_registeredViews.Contains(webView))
-            {
-                _registeredViews.Add(webView);
-            }
+            isNewChannel = !_webViewChannels.TryGetValue(webView, out var existing);
+            channel = existing ?? new WebView2UiChannel(webView, mode, _dispatcher);
+            _webViewChannels[webView] = channel;
         }
+        _channels.Register(channel);
 
-        core.WebMessageReceived += async (_, args) =>
+        if (isNewChannel)
         {
-            await HandleWebMessageAsync(webView, args.WebMessageAsJson);
-        };
+            core.WebMessageReceived += async (_, args) =>
+            {
+                await HandleChannelMessageAsync(channel, args.WebMessageAsJson);
+            };
+        }
 
         core.Navigate($"https://app.halodeck.local/index.html?mode={mode}");
     }
@@ -505,7 +549,7 @@ public sealed class WebUiBridge : IDisposable
         // Fan heartbeat when daemon is online:
         // - Curve mode: push temperature every >=3.5s or >=2°C delta
         // - Manual mode: sync on startup/mode drift (e.g. after app restart) and refresh temp every >=5s so thermal floor never stays stale
-        if (sys.HardwareService.ServiceRunning && sys.HardwareService.EcReady)
+        if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning && sys.HardwareService.EcReady)
         {
             int peakTemp = Math.Max(sys.GpuTempC, sys.CpuTempC);
             if (_settings.FanMode is "curve" or "silent" or "balanced")
@@ -541,7 +585,8 @@ public sealed class WebUiBridge : IDisposable
         ApplyDynamicPowerAutomation(sys, updatedRunning);
 
         // Ensure hardware SMU TDP lock stays active on startup, after sleep/hibernate resume, and on SMU drift
-        if (!IsVerifyOrCaptureCliRun)
+        // AllyDeck：TDP 交给 Armoury Crate，不再自动锁回 / 重新套用
+        if (!IsVerifyOrCaptureCliRun && AllyDeckFeatureScope.PowerAndFanControlEnabled)
         {
             ReconcileHardwareTdpLock(sys, updatedRunning, nowUtc);
         }
@@ -643,7 +688,7 @@ public sealed class WebUiBridge : IDisposable
                 int fallbackWatts = _settings.PowerLinkageEnabled
                     ? (sys.IsAcOnline ? _settings.AcTdpWatts : _settings.BatteryTdpWatts)
                     : _settings.CurrentTdpWatts;
-                if (sys.HardwareService.ServiceRunning)
+                if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning)
                 {
                     var fallbackTarget = TdpLockPolicy.ComputeStageLimits(
                         fallbackWatts,
@@ -677,7 +722,7 @@ public sealed class WebUiBridge : IDisposable
                 {
                     try { _systemControl.SetRefreshRate(prof.RefreshRateHz, false); } catch { }
                 }
-                if (sys.HardwareService.ServiceRunning && prof.TdpWatts is >= 8 and <= 120)
+                if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning && prof.TdpWatts is >= 8 and <= 120)
                 {
                     var profTarget = TdpLockPolicy.ComputeStageLimits(
                         prof.TdpWatts,
@@ -700,7 +745,9 @@ public sealed class WebUiBridge : IDisposable
                 BroadcastEvent("toast", new
                 {
                     kind = "info",
-                    message = $"已应用《{running!.Title}》专属档：{prof.TdpWatts}W{hzTag}{gyroTag}"
+                    message = AllyDeckFeatureScope.PowerAndFanControlEnabled
+                        ? $"已应用《{running!.Title}》专属档：{prof.TdpWatts}W{hzTag}{gyroTag}"
+                        : $"已应用《{running!.Title}》专属档{hzTag}{gyroTag}"
                 });
             }
             else
@@ -708,6 +755,12 @@ public sealed class WebUiBridge : IDisposable
                 _appliedProfileGameId = runningId;
                 SyncGyroEffectiveProfile(running);
             }
+        }
+
+        if (!AllyDeckFeatureScope.PowerAndFanControlEnabled)
+        {
+            // AllyDeck：插拔电自动切换 TDP 交给 Armoury Crate
+            return;
         }
 
         // 2. AC/Battery Power Linkage when not overridden by an active per-game TDP profile.
@@ -999,7 +1052,33 @@ public sealed class WebUiBridge : IDisposable
         return true;
     }
 
-    private async Task HandleWebMessageAsync(WebView2 sender, string json)
+    /// <summary>所有已连接的前端通道（主控台、旧 QAM、Game Bar 小组件）。</summary>
+    public UiChannelHub Channels => _channels;
+
+    /// <summary>接入一个非 WPF 的前端通道（例如 Game Bar 小组件）。</summary>
+    public void AttachChannel(IUiChannel channel) => _channels.Register(channel);
+
+    public void DetachChannel(IUiChannel channel) => _channels.Unregister(channel);
+
+    /// <summary>只给指定通道推一份最新快照（小组件重新连上 / 重新可见时用）。</summary>
+    public void PushSnapshotTo(IUiChannel channel)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new { type = "event", eventName = "stateChanged", data = BuildSnapshot() }, JsonOptions);
+            _channels.Reply(channel, payload);
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write($"push snapshot to {channel.Id} failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 处理任意通道发来的 RPC 请求 {id, method, payload}。回复只发回 <paramref name="sender"/>，
+    /// 方法分发表与改造前完全相同。
+    /// </summary>
+    public async Task HandleChannelMessageAsync(IUiChannel sender, string json)
     {
         string? requestId = null;
         try
@@ -1036,6 +1115,7 @@ public sealed class WebUiBridge : IDisposable
                 "toggleCustomExtension" => ToggleCustomExtension(payload),
                 "deleteCustomExtension" => DeleteCustomExtension(payload),
                 "saveSettings" => SaveSettings(payload),
+                "setPowerAndFanControl" => await SetPowerAndFanControlAsync(payload),
                 "beginRecordGamepadCombo" => BeginRecordGamepadCombo(),
                 "cancelRecordGamepadCombo" => CancelRecordGamepadCombo(),
                 "beginRecordBackButton" => InvokeBeginRecordBackButton(),
@@ -1048,6 +1128,7 @@ public sealed class WebUiBridge : IDisposable
                 "hideQam" => InvokeUiAction(() => RequestHideQam?.Invoke()),
                 "toggleQam" => InvokeUiAction(() => RequestToggleQam?.Invoke()),
                 "showConsole" => ShowConsoleAndNavigate(payload),
+                "armouryCrate" => await ArmouryCrateAsync(payload),
                 "toggleFullscreen" => InvokeUiAction(() => RequestToggleFullscreen?.Invoke()),
                 "minimizeToTray" => InvokeUiAction(() => RequestMinimizeToTray?.Invoke()),
                 "runAutoInjectNow" => await RunBackgroundAutoInjectAsync(),
@@ -1059,13 +1140,15 @@ public sealed class WebUiBridge : IDisposable
                 "setBrightness" => await SetBrightnessFastAsync(payload),
                 "setVolume" => await SetVolumeFastAsync(payload),
                 "setMute" => BroadcastSystemState(_systemControl.SetMute(payload.GetProperty("muted").GetBoolean())),
-                "setCpuBoost" => BroadcastSystemState(_systemControl.SetCpuBoostMode(payload.GetProperty("mode").GetString() ?? "aggressive")),
-                "setCpuMaxFreq" => SetCpuMaxFreq(payload),
-                "setTdp" => await SetTdpAsync(payload),
-                "savePowerConfig" => SavePowerConfig(payload),
-                "setPowerLinkage" => SetPowerLinkage(payload),
-                "setFanMode" => SetFanMode(payload),
-                "saveFanCurves" => SaveFanCurves(payload),
+                "setCpuBoost" => AllyDeckFeatureScope.PowerAndFanControlEnabled
+                    ? BroadcastSystemState(_systemControl.SetCpuBoostMode(payload.GetProperty("mode").GetString() ?? "aggressive"))
+                    : PowerManagedExternallyResult(),
+                "setCpuMaxFreq" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetCpuMaxFreq(payload) : PowerManagedExternallyResult(),
+                "setTdp" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? await SetTdpAsync(payload) : PowerManagedExternallyResult(),
+                "savePowerConfig" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SavePowerConfig(payload) : PowerManagedExternallyResult(),
+                "setPowerLinkage" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetPowerLinkage(payload) : PowerManagedExternallyResult(),
+                "setFanMode" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetFanMode(payload) : PowerManagedExternallyResult(),
+                "saveFanCurves" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SaveFanCurves(payload) : PowerManagedExternallyResult(),
                 "openSettingsJson" => OpenSettingsJson(),
                 "reloadSettingsJson" => ReloadSettingsJson(),
                 "setOverlayHud" => await SetOverlayHudAsync(payload),
@@ -1086,7 +1169,7 @@ public sealed class WebUiBridge : IDisposable
                 "getGpdController" => await ReadGpdControllerAsync(payload),
                 "saveGpdController" => await SaveGpdControllerAsync(payload),
                 "saveGamePerfProfile" => SaveGamePerfProfile(payload),
-                "setSteadyEco" => await SetSteadyEcoAsync(payload),
+                "setSteadyEco" => AllyDeckFeatureScope.SteadyEcoEnabled ? await SetSteadyEcoAsync(payload) : PowerManagedExternallyResult(),
                 "toggleOfflineWifi" => await ToggleOfflineWifiAsync(payload),
                 "setUiTheme" => SetUiTheme(payload),
                 "setUiLayout" => SetUiLayout(payload),
@@ -1120,6 +1203,18 @@ public sealed class WebUiBridge : IDisposable
                 "checkAppUpdate" => await CheckAppUpdateAsync(payload),
                 "downloadAndApplyAppUpdate" => await DownloadAndApplyAppUpdateAsync(payload),
                 "pluginHostApi" => await DispatchPluginHostApiAsync(payload),
+                "msGetDisplays" => await Task.Run(() => _multiScreen.GetDisplays()),
+                "msGetWindows" => await Task.Run(() => _multiScreen.GetWindows(MsReadBool(payload, "includeIcons", true))),
+                "msGetForeground" => await Task.Run(() => _multiScreen.GetForeground()),
+                "msMoveWindow" => await MsMoveWindowAsync(payload),
+                "msFlashWindow" => await MsFlashWindowAsync(payload),
+                "msGetRules" => await Task.Run(() => _multiScreen.GetRules()),
+                "msSaveRule" => await MsSaveRuleAsync(payload),
+                "msDeleteRule" => await MsDeleteRuleAsync(payload),
+                "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
+                "runLosslessProbe" => await RunLosslessProbeAsync(payload),
+                "lsGetStatus" => await Task.Run(() => _lossless.GetStatus()),
+                "lsToggle" => await LsToggleAsync(payload),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
 
@@ -1175,6 +1270,12 @@ public sealed class WebUiBridge : IDisposable
             isElevated = Win32Interop.IsCurrentProcessElevated(),
             appVersion = CurrentAppVersion,
             latestUpdate = _latestUpdateInfo,
+            isPackaged = PackageIdentity.IsPackaged,
+            powerControlEnabled = AllyDeckFeatureScope.PowerAndFanControlEnabled,
+            multiScreen = MsSummarySafe(),
+            lossless = LosslessSummarySafe(),
+            steadyEcoEnabled = AllyDeckFeatureScope.SteadyEcoEnabled,
+            selfUpdateSupported = _appUpdater.SelfUpdateSupported,
             memoryHealth = Win32Interop.GetSystemMemoryHealth(),
             vrrWindowedEnabled = IsWindowedVrrEnabled(),
             systemControl = sysState,
@@ -1621,6 +1722,8 @@ public sealed class WebUiBridge : IDisposable
                               updated.RunAsAdministrator != _settings.RunAsAdministrator;
         string prevEffectiveLanguage = EffectiveLanguage;
         updated.UiLanguage = UiLanguageResolver.NormalizeUiLanguage(updated.UiLanguage);
+        // “由 AllyDeck 管理功耗与风扇”只通过 setPowerAndFanControl 切换（带确认和运行时同步），通用保存不改它
+        updated.EnablePowerAndFanControl = _settings.EnablePowerAndFanControl;
         _settings = updated;
         _settings.BackButtonHotkeysSchemaVersion = 1;
         _settings.GuideMenuButtonSchemaVersion = 1;
@@ -1675,7 +1778,7 @@ public sealed class WebUiBridge : IDisposable
             return new { ok = true, alreadyElevated = true, message = "HaloDeck 当前已处于管理员权限模式" };
         }
 
-        string? exePath = Environment.ProcessPath;
+        string? exePath = PackageIdentity.ResolveSelfLaunchPath(Environment.ProcessPath);
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
         {
             throw new InvalidOperationException("无法定位当前 HaloDeck 可执行文件路径。");
@@ -2107,6 +2210,10 @@ public sealed class WebUiBridge : IDisposable
 
     private void UpdateSteadyEcoAutomation(GameEntry? running, bool allowAutoToast, bool forceImmediate = false)
     {
+        if (!AllyDeckFeatureScope.SteadyEcoEnabled)
+        {
+            return;
+        }
         lock (_steadyEcoLock)
         {
             string mode = (_settings.SteadyEcoMode ?? "off").Trim().ToLowerInvariant();
@@ -2715,6 +2822,7 @@ public sealed class WebUiBridge : IDisposable
     {
         string prevEffectiveLanguage = EffectiveLanguage;
         _settings = _settingsStore.Load();
+        ApplyPowerAndFanControlSwitch(_settings.EnablePowerAndFanControl, syncHardwareService: true);
         Win32Interop.IsProcessFrozenPredicate = _toolbox.IsPidFrozen;
         _settings.UiTheme = UiThemeCatalog.Normalize(_settings.UiTheme);
         _settings.UiLayout = string.Equals(_settings.UiLayout, "cockpit", StringComparison.OrdinalIgnoreCase) ? "cockpit" : "bento";
@@ -3313,7 +3421,7 @@ public sealed class WebUiBridge : IDisposable
             GameId = gameId,
             GameName = payload.TryGetProperty("gameName", out var np) ? (np.GetString() ?? gameId) : gameId,
             Enabled = payload.TryGetProperty("enabled", out var ep) && ep.GetBoolean(),
-            TdpWatts = payload.TryGetProperty("tdpWatts", out var tp) ? Math.Clamp(tp.GetInt32(), 8, 120) : 25,
+            TdpWatts = payload.TryGetProperty("tdpWatts", out var tp) ? Math.Clamp(tp.GetInt32(), 8, 120) : (prevProfile?.TdpWatts ?? 25),
             RefreshRateHz = payload.TryGetProperty("refreshRateHz", out var hp) ? hp.GetInt32() : 0,
             CpuMaxFreqMhz = payload.TryGetProperty("cpuMaxFreqMhz", out var cp) ? (cp.GetInt32() <= 0 ? 0 : Math.Clamp(cp.GetInt32(), 1600, 5500)) : 0,
             GyroModeOverride = gyroModeOverride,
@@ -3338,7 +3446,7 @@ public sealed class WebUiBridge : IDisposable
                 try { _systemControl.SetRefreshRate(profile.RefreshRateHz, false); } catch { }
             }
             var hw = _systemControl.HardwareClient.GetStatus();
-            if (hw.ServiceRunning)
+            if (AllyDeckFeatureScope.PowerAndFanControlEnabled && hw.ServiceRunning)
             {
                 int fastW = _settings.FlatPowerLock ? profile.TdpWatts : Math.Min(140, profile.TdpWatts + 2);
                 _systemControl.HardwareClient.SetTdp(profile.TdpWatts, profile.TdpWatts, fastW);
@@ -3732,7 +3840,9 @@ public sealed class WebUiBridge : IDisposable
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
             key?.DeleteValue("HandheldOpti", throwOnMissingValue: false);
 
-            var exePath = Environment.ProcessPath;
+            // 打包运行时用 appExecutionAlias（%LOCALAPPDATA%\Microsoft\WindowsApps\AllyDeck.exe）：
+            // 路径不随包版本变化，且经别名启动的进程带包身份；便携版仍是 exe 实际路径。
+            var exePath = PackageIdentity.ResolveSelfLaunchPath(Environment.ProcessPath);
             if (enabled && runAsAdmin && !string.IsNullOrWhiteSpace(exePath) && Win32Interop.IsCurrentProcessElevated())
             {
                 // HKCU\Run cannot launch elevated apps without UAC prompts; register an ONLOGON HIGHEST task instead.
@@ -3985,6 +4095,138 @@ public sealed class WebUiBridge : IDisposable
         return new { ok = true, message = $"已重启插件「{plugin.Name}」的独立后端进程（下次调用自动拉起）" };
     }
 
+    // Game Bar 小组件首页的“开启 Armoury Crate SE”入口。
+    // 用 Get-StartApps 按名称找开始菜单里的 Armoury Crate（拿到 AppUserModelID），再用 explorer.exe shell:AppsFolder\<AUMID> 启动；
+    // 找不到时 available=false，前端隐藏这一行。探测结果缓存（装/卸 Armoury Crate 后重启 AllyDeck 生效）。
+    private string? _armouryCrateAppId;
+    private bool _armouryCrateProbed;
+
+    private async Task<object> ArmouryCrateAsync(JsonElement payload)
+    {
+        if (!_armouryCrateProbed)
+        {
+            _armouryCrateProbed = true;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -Command \"(Get-StartApps | Where-Object { $_.Name -like '*Armoury Crate*' } | Select-Object -First 1).AppID\"",
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using var proc = Process.Start(psi);
+                if (proc != null)
+                {
+                    string output = await proc.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
+                    await proc.WaitForExitAsync().ConfigureAwait(false);
+                    string id = output.Trim();
+                    if (id.Length > 0 && !id.Contains('\n')) _armouryCrateAppId = id;
+                }
+            }
+            catch
+            {
+                // 探测失败视为未安装
+            }
+        }
+
+        string action = (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("action", out var ap) ? ap.GetString() : null) ?? "probe";
+        if (action == "launch" && _armouryCrateAppId != null)
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = "shell:AppsFolder\\" + _armouryCrateAppId,
+                UseShellExecute = true
+            });
+        }
+        return new { available = _armouryCrateAppId != null, launched = action == "launch" && _armouryCrateAppId != null };
+    }
+
+    private object LosslessSummarySafe()
+    {
+        try
+        {
+            var s = _lossless.GetStatus();
+            return new
+            {
+                installed = s.Installed,
+                running = s.Running,
+                scaling = s.Scaling,
+                hotkeyText = s.HotkeyText,
+                profileSummary = s.ProfileSummary,
+                multiDisplayMode = s.MultiDisplayMode
+            };
+        }
+        catch
+        {
+            return new { installed = false, running = false, scaling = false, hotkeyText = "Ctrl+Alt+S", profileSummary = "", multiDisplayMode = false };
+        }
+    }
+
+    private async Task<object> LsToggleAsync(JsonElement payload)
+    {
+        long? hwnd = null;
+        string? rawHwnd = MsReadString(payload, "hwnd");
+        if (!string.IsNullOrWhiteSpace(rawHwnd) && HwndText.TryParse(rawHwnd, out long parsed) && parsed != 0)
+        {
+            hwnd = parsed;
+        }
+        bool ensureStart = MsReadBool(payload, "ensureStart", false);
+        var res = await _lossless.ToggleAsync(hwnd, ensureStart, _multiScreen);
+        return new
+        {
+            ok = res.Ok,
+            action = res.Action,
+            errorCode = res.ErrorCode,
+            message = res.Message,
+            status = new
+            {
+                installed = res.Status.Installed,
+                running = res.Status.Running,
+                scaling = res.Status.Scaling,
+                hotkeyText = res.Status.HotkeyText,
+                profileSummary = res.Status.ProfileSummary,
+                multiDisplayMode = res.Status.MultiDisplayMode
+            }
+        };
+    }
+
+    private async Task<object> RunLosslessProbeAsync(JsonElement payload)
+    {
+        bool openIssue = MsReadBool(payload, "openIssue", true);
+        var result = await Task.Run(LosslessProbe.Run);
+        try
+        {
+            System.Windows.Clipboard.SetText(result.Report);
+        }
+        catch { }
+
+        bool opened = false;
+        if (openIssue && PluginRegistryClient.IsAllowedHttpsUrl(result.IssueUrl))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = result.IssueUrl,
+                    UseShellExecute = true
+                });
+                opened = true;
+            }
+            catch { }
+        }
+        return new
+        {
+            ok = true,
+            report = result.Report,
+            savedPath = result.SavedPath,
+            issueUrl = result.IssueUrl,
+            openedIssue = opened
+        };
+    }
+
     private object OpenExternalUrl(JsonElement payload)
     {
         string url = (payload.TryGetProperty("url", out var up) ? up.GetString() : null)?.Trim() ?? "";
@@ -4025,6 +4267,30 @@ public sealed class WebUiBridge : IDisposable
         bool includePrerelease = payload.TryGetProperty("includePrerelease", out var pp) &&
                                  pp.ValueKind == JsonValueKind.True;
         string mirrorPrefix = _settings.PluginDownloadMirrorPrefix;
+
+        if (!_appUpdater.SelfUpdateSupported)
+        {
+            // MSIX 打包运行：安装目录只读，不走原地替换 exe 的流程，只打开 Release 页面。
+            string url = _latestUpdateInfo?.HtmlUrl is { Length: > 0 } html && PluginRegistryClient.IsAllowedHttpsUrl(html)
+                ? html
+                : AppUpdateService.ReleasesPageUrl;
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+            }
+            catch
+            {
+                // Browser launch failure is surfaced through the message below
+            }
+            BroadcastEvent("appUpdateProgress", new { version = "", percent = 0.0, status = "idle" });
+            return new
+            {
+                ok = false,
+                packaged = true,
+                url,
+                message = "MSIX 安装版不支持一键原地更新：已打开 Release 页面，下载新的 .msix 双击覆盖安装即可（配置会保留）"
+            };
+        }
 
         return await Task.Run<object>(async () =>
         {
@@ -4908,45 +5174,175 @@ public sealed class WebUiBridge : IDisposable
         BroadcastEvent("stateChanged", BuildSnapshot());
     }
 
-    private void ReplyToSender(WebView2 sender, string id, bool ok, object? result, string? error)
+    private async Task<object> SetPowerAndFanControlAsync(JsonElement payload)
+    {
+        bool enabled = payload.ValueKind == JsonValueKind.Object &&
+                       payload.TryGetProperty("enabled", out var ep) &&
+                       ep.ValueKind == JsonValueKind.True;
+        _settings.EnablePowerAndFanControl = enabled;
+        _settingsStore.Save(_settings);
+        // 打开时先同步硬件服务再放开客户端写入，避免第一次 set_tdp 被服务拒绝
+        if (enabled && !IsVerifyOrCaptureCliRun)
+        {
+            await Task.Run(() =>
+            {
+                try { _systemControl.HardwareClient.SetPowerControl(true); } catch { }
+            }).ConfigureAwait(false);
+        }
+        ApplyPowerAndFanControlSwitch(enabled, syncHardwareService: !enabled);
+        BroadcastStateSnapshot();
+        return new
+        {
+            ok = true,
+            enabled,
+            message = enabled
+                ? "已由 AllyDeck 管理功耗与风扇"
+                : "功耗与风扇已交还 Armoury Crate"
+        };
+    }
+
+    /// <summary>
+    /// 运行时切换“由 AllyDeck 管理功耗与风扇”，无需重启。
+    /// 开→关：客户端与硬件服务的所有自动套用立即停止（TDP 锁回、插拔电联动、单游戏瓦数、风扇心跳、稳帧省电、CPU 限频），
+    /// 不回滚已经写入的数值，交还给 Armoury Crate。
+    /// 关→开：清掉初始同步与插拔电状态，下一轮轮询按 HaloDeck 原逻辑重新套用设置里的 TDP / 风扇。
+    /// </summary>
+    private void ApplyPowerAndFanControlSwitch(bool enabled, bool syncHardwareService)
+    {
+        bool changed = AllyDeckFeatureScope.SetPowerAndFanControl(enabled);
+        if (changed && enabled)
+        {
+            _wasHardwareServiceReady = false;
+            _lastObservedAcOnline = null;
+            _pendingAcOnline = null;
+            _pendingAcConfirmCount = 0;
+            _lastFanCurvePushUtc = DateTime.MinValue;
+        }
+
+        if (syncHardwareService && !IsVerifyOrCaptureCliRun)
+        {
+            _ = Task.Run(() =>
+            {
+                try { _systemControl.HardwareClient.SetPowerControl(enabled); } catch { }
+            });
+        }
+    }
+
+    /// <summary>开关关闭时 TDP / 风扇 / 稳帧省电 / CPU 限频相关 RPC 的统一回复：不写任何设置，也不报错。</summary>
+    private static object PowerManagedExternallyResult() => new
+    {
+        ok = false,
+        managedExternally = true,
+        message = AllyDeckFeatureScope.PowerManagedExternallyMessage
+    };
+
+    private void ReplyToSender(IUiChannel sender, string id, bool ok, object? result, string? error)
     {
         var payload = JsonSerializer.Serialize(new { type = "response", id, ok, result, error }, JsonOptions);
-        _dispatcher.InvokeAsync(() =>
+        _channels.Reply(sender, payload);
+    }
+
+    // ───────────── 多屏（契约：docs/plans/multiscreen-rpc.md） ─────────────
+
+    private object MsSummarySafe()
+    {
+        try
         {
-            try
-            {
-                sender.CoreWebView2?.PostWebMessageAsJson(payload);
-            }
-            catch
-            {
-                // Ignore disposed WebView
-            }
-        });
+            var s = _multiScreen.Summary;
+            return new { displayCount = s.DisplayCount, mirrored = s.Mirrored };
+        }
+        catch
+        {
+            return new { displayCount = 0, mirrored = false };
+        }
+    }
+
+    private static string? MsReadString(JsonElement payload, string name)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty(name, out var v)) return null;
+        return v.ValueKind switch
+        {
+            JsonValueKind.String => v.GetString(),
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            _ => throw new ArgumentException($"{name} 必须是字符串")
+        };
+    }
+
+    private static bool MsReadBool(JsonElement payload, string name, bool fallback)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty(name, out var v)) return fallback;
+        return v.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Null or JsonValueKind.Undefined => fallback,
+            _ => throw new ArgumentException($"{name} 必须是布尔值")
+        };
+    }
+
+    private static long MsReadHwnd(JsonElement payload)
+    {
+        string? text = MsReadString(payload, "hwnd");
+        if (!HwndText.TryParse(text, out long hwnd)) throw new ArgumentException($"hwnd 无效: {text}");
+        return hwnd;
+    }
+
+    private static PlacementMode MsReadMode(JsonElement payload, string name)
+    {
+        string? text = MsReadString(payload, name);
+        if (!PlacementModes.TryParse(text, out var mode)) throw new ArgumentException($"未知的放置方式: {text}");
+        return mode;
+    }
+
+    private async Task<object> MsMoveWindowAsync(JsonElement payload)
+    {
+        long hwnd = MsReadHwnd(payload);
+        string displayId = MsReadString(payload, "displayId") ?? throw new ArgumentException("缺少 displayId");
+        var mode = MsReadMode(payload, "mode");
+        bool remember = MsReadBool(payload, "remember", false);
+        string? titleContains = MsReadString(payload, "titleContains");
+        return await Task.Run(() => _multiScreen.MoveWindow(hwnd, displayId, mode, remember, titleContains));
+    }
+
+    private async Task<object> MsFlashWindowAsync(JsonElement payload)
+    {
+        long hwnd = MsReadHwnd(payload);
+        return await Task.Run(() => _multiScreen.FlashWindow(hwnd));
+    }
+
+    private async Task<object> MsDeleteRuleAsync(JsonElement payload)
+    {
+        string id = MsReadString(payload, "id") ?? throw new ArgumentException("缺少 id");
+        return await Task.Run(() => _multiScreen.DeleteRule(id));
+    }
+
+    private async Task<object> MsSaveRuleAsync(JsonElement payload)
+    {
+        var rule = MsParseRule(payload);
+        return await Task.Run(() => _multiScreen.SaveRule(rule));
+    }
+
+    internal static MultiScreenRule MsParseRule(JsonElement payload)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("rule", out var r) || r.ValueKind != JsonValueKind.Object)
+            throw new ArgumentException("缺少 rule");
+        return new MultiScreenRule
+        {
+            Id = MsReadString(r, "id") ?? "",
+            ProcessName = MsReadString(r, "processName") ?? throw new ArgumentException("缺少 processName 字符串"),
+            TitleContains = MsReadString(r, "titleContains"),
+            DisplayId = MsReadString(r, "displayId") ?? throw new ArgumentException("缺少 displayId 字符串"),
+            DisplayName = MsReadString(r, "displayName") ?? "",
+            DisplayEdidKey = MsReadString(r, "displayEdidKey"),
+            Mode = MsReadString(r, "mode") ?? "keep",
+            Enabled = MsReadBool(r, "enabled", true)
+        };
     }
 
     private void BroadcastEvent(string eventName, object data)
     {
         var payload = JsonSerializer.Serialize(new { type = "event", eventName, data }, JsonOptions);
-        List<WebView2> views;
-        lock (_registeredViews)
-        {
-            views = _registeredViews.ToList();
-        }
-
-        _dispatcher.InvokeAsync(() =>
-        {
-            foreach (var v in views)
-            {
-                try
-                {
-                    v.CoreWebView2?.PostWebMessageAsJson(payload);
-                }
-                catch
-                {
-                    // Ignore unready/disposed view
-                }
-            }
-        });
+        _channels.Broadcast(payload);
     }
 
     private async Task<object> RunMenuKeyDiagnosticAsync(JsonElement payload)

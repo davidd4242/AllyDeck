@@ -1,0 +1,324 @@
+name: AllyDeck - MSIX (Game Bar widget + HaloDeck)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 'feat/**', 'main', 'dev' ]
+
+permissions:
+  contents: write   # 发布 alpha 预发布版需要
+
+concurrency:
+  group: allydeck-msix-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-msix:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PUBLISHER: CN=AllyDeck Dev
+      PACKAGE_DIR: src/AllyDeck.Package
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore, build and run unit tests
+        shell: pwsh
+        run: |
+          dotnet restore HaloDeck.sln
+          if ($LASTEXITCODE -ne 0) { throw 'restore failed' }
+          dotnet build HaloDeck.sln -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          dotnet test HaloDeck.sln -c Release --no-build --logger "console;verbosity=normal"
+          if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+
+      - name: Stamp versions
+        id: ver
+        shell: pwsh
+        run: |
+          $version = "0.7.0.$($env:GITHUB_RUN_NUMBER)"
+          $manifest = Join-Path $env:PACKAGE_DIR 'Package.appxmanifest'
+          $text = Get-Content -Raw -Path $manifest
+          $text = [regex]::Replace($text, '(<Identity\b[^>]*\bVersion=")[^"]+(")', "`${1}$version`${2}")
+          [IO.File]::WriteAllText((Resolve-Path $manifest), $text, (New-Object Text.UTF8Encoding($false)))
+          [xml]$xml = $text
+          if ($xml.Package.Identity.Publisher -ne $env:PUBLISHER) { throw "Manifest publisher '$($xml.Package.Identity.Publisher)' != '$env:PUBLISHER'" }
+          if ($xml.Package.Identity.Name -ne 'AllyDeck') { throw "Manifest identity name '$($xml.Package.Identity.Name)' != 'AllyDeck'" }
+          Write-Host "Package version: $version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=alpha-v$version" >> $env:GITHUB_OUTPUT
+
+      - name: Publish HaloDeck.App (self-contained win-x64) into the package payload
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:PACKAGE_DIR 'HaloDeck'
+          dotnet publish src/HaloDeck.App/HaloDeck.App.csproj -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=false -p:Version=${{ steps.ver.outputs.version }} -o $out
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
+          foreach ($required in @('HaloDeck.exe', 'WebUI\index.html', 'WebUI\app.js')) {
+            if (-not (Test-Path (Join-Path $out $required))) { throw "publish output missing $required" }
+          }
+          $files = Get-ChildItem $out -Recurse -File
+          Write-Host ("HaloDeck payload: {0} files, {1:N1} MB" -f $files.Count, (($files | Measure-Object Length -Sum).Sum / 1MB))
+
+      - name: Locate Visual Studio, UWP workload and Windows SDK
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio with MSBuild not found' }
+          Write-Host "Visual Studio: $vsPath"
+
+          function Test-UwpTooling {
+            $xaml = Get-ChildItem -Path (Join-Path $vsPath 'MSBuild\Microsoft\WindowsXaml') -Recurse -Filter 'Microsoft.Windows.UI.Xaml.CSharp.targets' -ErrorAction SilentlyContinue | Select-Object -First 1
+            $wap = Test-Path (Join-Path $vsPath 'MSBuild\Microsoft\DesktopBridge\Microsoft.DesktopBridge.targets')
+            Write-Host "UWP XAML targets: $([bool]$xaml)  DesktopBridge (wapproj) targets: $wap"
+            return ([bool]$xaml -and $wap)
+          }
+
+          if (-not (Test-UwpTooling)) {
+            Write-Host '::warning::UWP / MSIX packaging tooling missing, installing via vs_installer (takes a while)'
+            $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vs_installer.exe'
+            $installArgs = @(
+              'modify', '--installPath', "`"$vsPath`"",
+              '--add', 'Microsoft.VisualStudio.Workload.Universal',
+              '--add', 'Microsoft.VisualStudio.ComponentGroup.MSIX.Packaging',
+              '--includeRecommended', '--quiet', '--norestart', '--nocache'
+            )
+            $proc = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+            Write-Host "vs_installer exit code: $($proc.ExitCode)"
+            if (-not (Test-UwpTooling)) { throw 'UWP tooling still missing after vs_installer' }
+          }
+
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe' | Select-Object -First 1
+          Write-Host "MSBuild: $msbuild"
+
+          # 选同时具备 UAP 平台和 “Windows Desktop Extensions for the UWP” 的最高 SDK 版本
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $uap = Get-ChildItem (Join-Path $kits 'Platforms\UAP') -Directory |
+            Where-Object { $_.Name -match '^10\.0\.\d+\.0$' -and (Test-Path (Join-Path $kits "Extension SDKs\WindowsDesktop\$($_.Name)")) } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $uap) { throw 'No Windows SDK with WindowsDesktop extension SDK found' }
+          Write-Host "Using Windows SDK $($uap.Name)"
+
+          "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
+          "uap=$($uap.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Import fixed signing certificate from secrets
+        id: cert
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.ALLYDECK_SIGNING_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.ALLYDECK_SIGNING_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:PFX_PASSWORD)) {
+            throw 'Secrets ALLYDECK_SIGNING_PFX_BASE64 / ALLYDECK_SIGNING_PFX_PASSWORD are not available'
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'allydeck-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_BASE64))
+            $secure = ConvertTo-SecureString -String $env:PFX_PASSWORD -AsPlainText -Force
+            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My' -Password $secure
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+          $cert = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          if (-not $cert) { throw 'PFX import produced no certificate with a private key' }
+          if ($cert.Subject -ne $env:PUBLISHER) { throw "Signing certificate subject '$($cert.Subject)' != '$env:PUBLISHER'" }
+
+          # 必须与仓库里的 packaging/AllyDeck.cer 是同一张证书（用户只导入一次）
+          $public = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path 'packaging/AllyDeck.cer').Path)
+          if ($public.Thumbprint -ne $cert.Thumbprint) { throw "Secret PFX ($($cert.Thumbprint)) does not match packaging/AllyDeck.cer ($($public.Thumbprint))" }
+          Write-Host "Signing certificate: $($cert.Subject) $($cert.Thumbprint), expires $($cert.NotAfter)"
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+
+      - name: Build and package MSIX (msbuild)
+        shell: pwsh
+        run: |
+          $pkgOut = Join-Path $env:RUNNER_TEMP 'AppPackages'
+          $wapproj = Join-Path $env:PACKAGE_DIR 'AllyDeck.Package.wapproj'
+          $msbuildArgs = @(
+            $wapproj, '/restore', '/m', '/nr:false',
+            '/p:Configuration=Release', '/p:Platform=x64',
+            "/p:AllyDeckUapVersion=${{ steps.vs.outputs.uap }}",
+            '/p:AppxBundle=Never', '/p:UapAppxPackageBuildMode=SideloadOnly',
+            '/p:GenerateAppxPackageOnBuild=true',
+            "/p:AppxPackageDir=$($pkgOut.Replace('\','/'))/",
+            '/p:AppxPackageSigningEnabled=true',
+            '/p:PackageCertificateThumbprint=${{ steps.cert.outputs.thumbprint }}',
+            "/bl:$env:RUNNER_TEMP/allydeck-msix.binlog",
+            '/v:minimal', '/clp:Summary'
+          )
+          & '${{ steps.vs.outputs.msbuild }}' @msbuildArgs
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed with exit code $LASTEXITCODE" }
+
+      - name: Verify package and stage release files
+        shell: pwsh
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $pkgOut = Join-Path $env:RUNNER_TEMP 'AppPackages'
+          $msix = Get-ChildItem $pkgOut -Recurse -File -Filter '*.msix' | Select-Object -First 1
+          if (-not $msix) { throw 'No .msix produced' }
+
+          # 解开检查实际布局和最终 AppxManifest
+          $peek = Join-Path $env:RUNNER_TEMP 'msix-peek'
+          $zip = Join-Path $env:RUNNER_TEMP 'peek.zip'
+          Copy-Item $msix.FullName $zip -Force
+          Expand-Archive -Path $zip -DestinationPath $peek -Force
+          Get-Content (Join-Path $peek 'AppxManifest.xml') | Write-Host
+          foreach ($required in @('HaloDeck\HaloDeck.exe', 'HaloDeck\WebUI\index.html', 'HaloDeck\WebUI\app.js', 'AllyDeck.GameBarWidget.exe')) {
+            $hit = Get-ChildItem $peek -Recurse -File | Where-Object { $_.FullName.Substring($peek.Length + 1) -ieq $required -or $_.FullName.EndsWith('\' + $required) } | Select-Object -First 1
+            if (-not $hit) { throw "package is missing $required" }
+            Write-Host "found $($hit.FullName.Substring($peek.Length + 1))"
+          }
+          [xml]$final = Get-Content -Raw (Join-Path $peek 'AppxManifest.xml')
+          foreach ($app in $final.Package.Applications.Application) {
+            Write-Host "Application $($app.Id) Executable=$($app.Executable) EntryPoint=$($app.EntryPoint)"
+            if (-not (Test-Path (Join-Path $peek $app.Executable))) { throw "Executable not found in package: $($app.Executable)" }
+          }
+
+          # 签名必须来自固定证书
+          $sig = Get-AuthenticodeSignature $msix.FullName
+          Write-Host "Signature: $($sig.Status) $($sig.SignerCertificate.Subject) $($sig.SignerCertificate.Thumbprint)"
+          if ($sig.SignerCertificate.Thumbprint -ne '${{ steps.cert.outputs.thumbprint }}') { throw 'MSIX is not signed with the fixed AllyDeck certificate' }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $msix.FullName (Join-Path $stage "AllyDeck_${version}_x64.msix")
+          Copy-Item 'packaging/AllyDeck.cer' (Join-Path $stage 'AllyDeck.cer')
+          Copy-Item 'packaging/install.ps1' (Join-Path $stage 'install.ps1')
+          $deps = Join-Path $msix.DirectoryName 'Dependencies\x64'
+          if (-not (Test-Path $deps)) { throw 'No Dependencies\x64 folder produced' }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'Dependencies\x64') | Out-Null
+          Copy-Item (Join-Path $deps '*') (Join-Path $stage 'Dependencies\x64')
+          Write-Host 'Staged:'; Get-ChildItem $stage -Recurse -File | ForEach-Object { Write-Host ("  {0} ({1:N0})" -f $_.FullName.Substring($stage.Length + 1), $_.Length) }
+
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory -Force -Path $release | Out-Null
+          Copy-Item (Join-Path $stage "AllyDeck_${version}_x64.msix") $release
+          Copy-Item (Join-Path $stage 'AllyDeck.cer') $release
+          Copy-Item (Join-Path $stage 'install.ps1') $release
+          Compress-Archive -Path (Join-Path $stage 'Dependencies') -DestinationPath (Join-Path $release 'Dependencies-x64.zip') -Force
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $release "AllyDeck-$version-x64.zip") -Force
+          Get-ChildItem $release | ForEach-Object { Write-Host ("  {0} ({1:N0} bytes)" -f $_.Name, $_.Length) }
+
+      - name: Build Setup exe (Inno Setup) and sign it
+        shell: pwsh
+        run: |
+          $version = '${{ steps.ver.outputs.version }}'
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 not found, installing via choco'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
+            $iscc = @(
+              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) { throw 'ISCC.exe still not found' }
+          }
+          Write-Host "ISCC: $iscc"
+
+          # 简体中文语言文件：优先用 Inno 自带的 Languages 目录，没有就取官方仓库 Files/Languages；都失败则英文界面
+          $installerDir = 'packaging/installer'
+          $isl = Join-Path $installerDir 'ChineseSimplified.isl'
+          $bundled = Join-Path (Split-Path -Parent $iscc) 'Languages\ChineseSimplified.isl'
+          try {
+            if (Test-Path $bundled) {
+              Copy-Item $bundled $isl -Force
+              Write-Host 'Chinese language file: bundled with Inno Setup'
+            } else {
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl' -OutFile $isl -UseBasicParsing
+              Write-Host "Chinese language file: downloaded, $((Get-Item $isl).Length) bytes"
+            }
+          } catch {
+            Write-Host "::warning::ChineseSimplified.isl unavailable, installer UI falls back to English: $($_.Exception.Message)"
+            Remove-Item $isl -ErrorAction SilentlyContinue
+          }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          & $iscc "/DAppVersion=$version" "/DPayloadDir=$stage" "/O$release" (Join-Path $installerDir 'AllyDeckSetup.iss')
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = Join-Path $release "AllyDeck-Setup-$version-x64.exe"
+          if (-not (Test-Path $setup)) { throw "Setup exe not produced: $setup" }
+
+          # 用固定证书（已在 CurrentUser\My，只按指纹引用，不接触私钥文件和密码）签名，SHA256；时间戳可用就加
+          $signtool = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\bin\\10\.[\d\.]+\\x64\\signtool\.exe$' } |
+            Sort-Object { [version]($_.FullName -replace '^.*\\bin\\(10\.[\d\.]+)\\.*$', '$1') } -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found' }
+          Write-Host "signtool: $($signtool.FullName)"
+          $thumb = '${{ steps.cert.outputs.thumbprint }}'
+          $signed = $false
+          foreach ($ts in @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')) {
+            & $signtool.FullName sign /fd SHA256 /sha1 $thumb /s My /tr $ts /td SHA256 /d 'AllyDeck Setup' $setup
+            if ($LASTEXITCODE -eq 0) { $signed = $true; Write-Host "signed with timestamp $ts"; break }
+            Write-Host "::warning::signing with timestamp server $ts failed ($LASTEXITCODE), trying next"
+          }
+          if (-not $signed) {
+            & $signtool.FullName sign /fd SHA256 /sha1 $thumb /s My /d 'AllyDeck Setup' $setup
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+            Write-Host '::warning::Setup exe signed without timestamp'
+          }
+          $sig = Get-AuthenticodeSignature $setup
+          Write-Host "Setup signature: $($sig.Status) $($sig.SignerCertificate.Subject) $($sig.SignerCertificate.Thumbprint)"
+          if ($sig.SignerCertificate.Thumbprint -ne $thumb) { throw 'Setup exe is not signed with the fixed AllyDeck certificate' }
+          Write-Host ("Setup: {0} ({1:N0} bytes)" -f (Split-Path -Leaf $setup), (Get-Item $setup).Length)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AllyDeck-${{ steps.ver.outputs.version }}-x64
+          path: ${{ runner.temp }}/stage/
+          if-no-files-found: error
+
+      - name: Publish alpha pre-release
+        if: startsWith(github.ref, 'refs/heads/feat/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # tag 不以 v 开头，避免触发 build-and-release.yml 的 tags: ['v*']
+          $version = '${{ steps.ver.outputs.version }}'
+          $tag = '${{ steps.ver.outputs.tag }}'
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $text = Get-Content -Raw -Encoding utf8 'packaging/release-notes.md'
+          $text = $text.Replace('__VERSION__', $version).Replace('__SHA__', $env:GITHUB_SHA.Substring(0, 7))
+          $text += "`n`n构建分支：``$($env:GITHUB_REF_NAME)``"
+          [IO.File]::WriteAllText($notes, $text, (New-Object Text.UTF8Encoding($false)))
+          $assets = Get-ChildItem $release -File | ForEach-Object { $_.FullName }
+          gh release create $tag @assets `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease `
+            --title "AllyDeck $version（alpha：Game Bar 小组件）" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }
+
+
+      - name: Remove signing certificate from runner store
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem 'Cert:\CurrentUser\My' | Where-Object { $_.Subject -eq $env:PUBLISHER } | Remove-Item -Force -ErrorAction SilentlyContinue
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allydeck-msix-binlog
+          path: ${{ runner.temp }}/allydeck-msix.binlog
+          if-no-files-found: ignore

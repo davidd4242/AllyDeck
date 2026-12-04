@@ -7,7 +7,12 @@
   window.addEventListener("unhandledrejection", (e) => window.__hoErrors.push(String(e.reason || e)));
 
   const IS_QAM = new URLSearchParams(window.location.search).get("mode") === "qam";
+  // Game Bar 小组件承载（AllyDeck.GameBarWidget 以 ?mode=qam&host=gamebar 加载本页）
+  const IS_GAMEBAR = new URLSearchParams(window.location.search).get("host") === "gamebar";
   document.body.classList.toggle("mode-qam", IS_QAM);
+  document.body.classList.toggle("host-gamebar", IS_GAMEBAR);
+  document.documentElement.classList.toggle("host-gamebar", IS_GAMEBAR);
+  document.documentElement.classList.toggle("gb-solid", IS_GAMEBAR && new URLSearchParams(window.location.search).get("solid") === "1");
   document.body.classList.toggle("mode-console", !IS_QAM);
 
   const CONSOLE_TABS = ["handheld", "opti", "monitor", "controls", "plugins"];
@@ -340,7 +345,8 @@
     tab: "handheld",
     optiSubTab: "tune",
     settingsSubTab: "gamepad",
-    qamTab: "handheld",
+    qamTab: IS_GAMEBAR ? "home" : "handheld",
+    accAvailable: null,
     qamOptiSubView: "tune",
     libraryLayout: "posters",
     snapshot: null,
@@ -440,17 +446,33 @@
     };
   }
 
+  // MSIX 打包运行时安装目录只读：不显示“一键更新”，只保留“更新日志 / 前往 Release 页面”。
+  function canSelfUpdateApp() {
+    const snap = state.snapshot;
+    if (!snap) return true;
+    if (snap.selfUpdateSupported === false) return false;
+    if (snap.latestUpdate && snap.latestUpdate.selfUpdateSupported === false) return false;
+    return true;
+  }
+
   let reqSeq = 0;
   const pendingRpc = new Map();
 
-  function rpc(method, payload = {}) {
+  function rpc(method, payload = {}, timeoutMs = 0) {
     return new Promise((resolve, reject) => {
       if (!window.chrome || !window.chrome.webview) {
         reject(new Error("WebView2 通道尚未就绪"));
         return;
       }
       const id = `r_${++reqSeq}`;
-      pendingRpc.set(id, { resolve, reject });
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            if (!pendingRpc.has(id)) return;
+            pendingRpc.delete(id);
+            reject(new Error(`请求超时 (${method})`));
+          }, timeoutMs)
+        : null;
+      pendingRpc.set(id, { resolve, reject, timer });
       window.chrome.webview.postMessage({ id, method, payload });
     });
   }
@@ -460,7 +482,8 @@
       const msg = event.data;
       if (!msg) return;
       if (msg.type === "response" && msg.id && pendingRpc.has(msg.id)) {
-        const { resolve, reject } = pendingRpc.get(msg.id);
+        const { resolve, reject, timer } = pendingRpc.get(msg.id);
+        if (timer) clearTimeout(timer);
         pendingRpc.delete(msg.id);
         if (msg.ok) resolve(msg.result);
         else reject(new Error(msg.error || "操作失败"));
@@ -473,6 +496,13 @@
   function handleHostEvent(name, data) {
     if (name === "stateChanged") {
       applySnapshot(data);
+      if (IS_GAMEBAR && state.qamTab === "home") msRefreshForeground();
+    } else if (name === "msDisplaysChanged") {
+      if (IS_GAMEBAR) { if (data) msApplyDisplays(data); msReload(true); }
+    } else if (name === "msForegroundChanged") {
+      if (IS_GAMEBAR) msOnForegroundChanged(data);
+    } else if (name === "msRuleApplied") {
+      handleMsRuleApplied(data);
     } else if (name === "navigateConsoleTab" && data && !IS_QAM) {
       if (data.tab && CONSOLE_TABS.includes(data.tab)) {
         state.tab = data.tab;
@@ -590,7 +620,8 @@
       }
       render();
     } else if (name === "gamepadAction" && data?.action) {
-      const expectedTarget = IS_QAM ? "qam" : "console";
+      // Game Bar 小组件的手柄导航由小组件自己发送（target "gamebar"），HaloDeck 发给 QAM 窗口的 "qam" 动作在小组件里忽略
+      const expectedTarget = IS_GAMEBAR ? "gamebar" : IS_QAM ? "qam" : "console";
       if (!data.target || data.target === expectedTarget) {
         handleGamepadAction(data.action);
       }
@@ -1220,7 +1251,9 @@
     setEl("kpiFps", fpsText);
     setEl("kpiFpsSub", frameTimeText);
     setEl("kpiApuW", sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)} W` : "-- W");
-    setEl("kpiApuSub", `设定 ${state.snapshot?.settings?.currentTdpWatts || 40}W · ${sys.adlAvailable ? "ADL2 采样" : "待命"}`);
+    setEl("kpiApuSub", isPowerControlEnabled()
+      ? `设定 ${state.snapshot?.settings?.currentTdpWatts || 40}W · ${sys.adlAvailable ? "ADL2 采样" : "待命"}`
+      : (hw.hwStapmLimitWatts != null ? `PM ${hw.hwStapmLimitWatts.toFixed(0)}W` : (sys.adlAvailable ? "ADL2 采样" : "待命")));
     setEl("kpiGpuLoad", `${sys.gpuUsagePercent || 0}%`);
     setEl("kpiGpuSub", `${sys.gfxClockMhz || 0} MHz · 显存频率 ${sys.memClockMhz || 0} MHz`);
     setEl("kpiVram", `${vramUsedGb} / ${vramTotalGb} GB`);
@@ -1240,7 +1273,11 @@
     setEl("bentoLiveFan", hw.ecReady && hw.fanRpm > 0 ? `${hw.fanRpm} RPM` : (biosAutoFan ? "BIOS 自动温控" : (hw.serviceRunning ? "自动温控" : "待授权")));
 
     // QAM live tiles & monitor grid
-    setEl("qamStripApu", sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W / ${state.snapshot?.settings?.currentTdpWatts || 40}W` : "--W");
+    setEl("qamStripApu", sys.apuPowerWatts != null
+      ? (isPowerControlEnabled()
+        ? `${sys.apuPowerWatts.toFixed(1)}W / ${state.snapshot?.settings?.currentTdpWatts || 40}W`
+        : `${sys.apuPowerWatts.toFixed(1)}W${hw.hwStapmLimitWatts != null ? ` / ${hw.hwStapmLimitWatts.toFixed(0)}W` : ""}`)
+      : "--W");
     setEl("qamStripBat", formatPowerBadge(sys));
     setEl("qamStripTherm", `C${sys.cpuTempC || "--"}° G${sys.gpuTempC || "--"}° · ${hw.fanRpm || 0}R`);
     if (state.activeSliderDrag !== "bright" && typeof sys.brightnessPercent === "number" && sys.brightnessSupported) {
@@ -1284,7 +1321,11 @@
     const qamRibbonLeft = document.getElementById("qamRibbonLeft");
     if (qamRibbonLeft) {
       const fpsBadge = sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : "";
-      qamRibbonLeft.textContent = `${fpsBadge}APU ${apuText} / ${curTdp}W`;
+      const hwSpl = state.snapshot?.systemControl?.hardwareService?.hwStapmLimitWatts;
+      const targetText = isPowerControlEnabled()
+        ? ` / ${curTdp}W`
+        : (hwSpl != null ? ` / ${Math.round(hwSpl)}W` : "");
+      qamRibbonLeft.textContent = `${fpsBadge}APU ${apuText}${targetText}`;
     }
     const qamRibbonRight = document.getElementById("qamRibbonRight");
     if (qamRibbonRight) {
@@ -1296,8 +1337,8 @@
   function formatConfigSummary(cfg, compact = false) {
     if (!cfg) return compact ? "已注入" : "OptiScaler 已生效";
     const srLabels = compact
-      ? { fsr4_int8: "FSR4", fsr4_int8_lite: "4 Lite", xess: "XeSS", fsr31: "FSR3.1" }
-      : { fsr4_int8: "FSR 4.1.2", fsr4_int8_lite: "FSR 4.1.2 Lite", xess: "XeSS 2.0", fsr31: "FSR 3.1" };
+      ? { native: "原生", fsr4_int8: "FSR4", fsr4_int8_lite: "4 Lite", xess: "XeSS", fsr31: "FSR3.1", fsr3: "FSR3.1" }
+      : { native: "原生分辨率", fsr4_int8: "FSR 4.1.2", fsr4_int8_lite: "FSR 4.1.2 Lite", xess: "XeSS 2.0", fsr31: "FSR 3.1", fsr3: "FSR 3.1" };
     const fgLabels = { xefg: "XeFG", optifg: "OptiFG", nukems: "Nukem", nofg: "无插帧" };
     const sr = srLabels[cfg.srMode] || cfg.srMode || "FSR";
     let fg = fgLabels[cfg.fgType] || cfg.fgType || "XeFG";
@@ -1550,6 +1591,7 @@
   function showToast(message, kind = "info") {
     const stack = document.getElementById("toastStack");
     if (!stack) return;
+    if (IS_GAMEBAR) stack.innerHTML = "";
     const el = document.createElement("div");
     el.className = `toast-item ${kind}`;
     el.textContent = tr(message);
@@ -1784,6 +1826,9 @@
     state._userModifiedConfig = true;
     state.config.srMode = srMode;
     switch (srMode) {
+      case "native":
+        // 关闭超分：保留现有上游缩放器字段，由后端按 srMode=native 处理
+        break;
       case "fsr4_int8":
       case "fsr4_int8_lite":
         state.config.dx12Upscaler = "ffx";
@@ -1890,6 +1935,52 @@
     `;
   }
 
+  // AllyDeck：“由 AllyDeck 管理功耗与风扇”开关（settings.enablePowerAndFanControl，默认关闭）。
+  // 关闭时 TDP / 风扇 / 稳帧省电入口隐藏，原位置显示一行说明和“在设置中开启”；打开后恢复 HaloDeck 原有界面。
+  function isPowerControlEnabled() {
+    return state.snapshot?.powerControlEnabled === true;
+  }
+
+  function renderPowerManagedNote(extraClass = "") {
+    return `
+      <div class="power-managed-note ${extraClass}">
+        <span class="power-managed-note-text">功耗与风扇由 Armoury Crate 管理</span>
+        <button class="bento-link-pill" data-open-power-control-setting="true" data-focusable="true">在设置中开启 ▸</button>
+      </div>
+    `;
+  }
+
+  function renderPowerControlSwitchRow(compact = false) {
+    const on = isPowerControlEnabled();
+    const seg = `
+      <div class="seg-group compact ${compact ? "full" : ""}">
+        <button class="seg-btn ${!on ? "active" : ""}" data-power-owner="armoury" data-focusable="true">Armoury Crate 官方</button>
+        <button class="seg-btn ${on ? "active" : ""}" data-power-owner="allydeck" data-focusable="true">AllyDeck 接管</button>
+      </div>`;
+    if (compact) {
+      return `
+        <div class="cw-row qam-compact-row gb-power-owner-row">
+          <div class="gb-power-owner-head">
+            <span class="cw-row-title">功耗与风扇管理</span>
+            <span class="cw-row-sub">${on ? "TDP/风扇/睿频由 AllyDeck 接管" : "交给官方程序，AllyDeck 仅读数"}</span>
+          </div>
+          ${seg}
+        </div>
+      `;
+    }
+    return `
+      <div class="cw-row" style="min-height:46px;padding:9px 12px;">
+        <div class="cw-row-copy">
+          <span class="cw-row-title">功耗与风扇管理</span>
+          <span class="cw-row-sub">${on
+            ? "已由 AllyDeck 接管：TDP、风扇、CPU 睿频、稳帧省电由 AllyDeck 调节，可能与 Armoury Crate 冲突"
+            : "当前由 Armoury Crate 官方管理：AllyDeck 隐藏功耗/风扇/睿频调节，仅显示实时读数"}</span>
+        </div>
+        ${seg}
+      </div>
+    `;
+  }
+
   function renderSwitch(id, checked) {
     return `
       <button id="${id}" class="cw-switch ${checked ? "on" : ""}" role="switch" aria-checked="${checked}" data-focusable="true">
@@ -1930,6 +2021,8 @@
     const frozen = snap.frozenGames || [];
     const active = getRunningGame();
     const layoutMode = settings.uiLayout === "cockpit" ? "cockpit" : "bento";
+    const powerCtl = isPowerControlEnabled();
+    const hwSplWatts = hw.hwStapmLimitWatts != null ? Math.round(hw.hwStapmLimitWatts) : 0;
 
     const curTdp = settings.currentTdpWatts || 40;
     const customPresets = (settings.customTdpPresets && settings.customTdpPresets.length)
@@ -1970,16 +2063,16 @@
     const hwDriverMissing = hw.serviceRunning && !hw.smuReady;
     const showSvcAlert = !hw.serviceRunning || hwDriverMissing || daemonVer < 5;
     const svcAlertText = !hw.serviceRunning
-      ? "当前普通用户态运行（开启硬件服务可免 UAC 直控 8–120W 功耗与双风扇）"
+      ? (powerCtl ? "当前普通用户态运行（开启硬件服务可免 UAC 直控 8–120W 功耗与双风扇）" : "当前普通用户态运行（开启硬件服务可读取 APU 功耗与风扇转速）")
       : hwDriverMissing
         ? (hw.lastError || "PawnIO 内核驱动未就绪，请先安装或启动官方 PawnIO 驱动后重试")
-        : "检测到新版 PawnIO 硬件协议 v5（支持休眠唤醒自动锁功耗），点击右侧可热升级";
+        : (powerCtl ? "检测到新版 PawnIO 硬件协议 v5（支持休眠唤醒自动锁功耗），点击右侧可热升级" : "检测到新版 PawnIO 硬件协议 v5，点击右侧可热升级");
     const svcAlertHtml = !showSvcAlert ? "" : `
       <div class="bento-svc-strip">
         <span>${esc(svcAlertText)}</span>
         <div style="display:flex;gap:6px;flex-shrink:0;">
           ${hwDriverMissing ? `<button id="btnOpenPawnIo" class="btn btn-sm" data-focusable="true">下载 PawnIO</button>` : ""}
-          <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" data-focusable="true">${!hw.serviceRunning ? "一键启用直控" : (hwDriverMissing ? "重试启动驱动" : "热升级 v5")}</button>
+          <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" data-focusable="true">${!hw.serviceRunning ? (powerCtl ? "一键启用直控" : "启用硬件读数") : (hwDriverMissing ? "重试启动驱动" : "热升级 v5")}</button>
         </div>
       </div>
     `;
@@ -2010,7 +2103,7 @@
       const curveEvalPct = evaluateFanCurvePct(curTempEval, activeCurve.points);
       const vramUsedGb = ((sys.vramUsedMb || 0) / 1024).toFixed(1);
       const vramTotalGb = sys.vramTotalMb > 0 ? (sys.vramTotalMb / 1024).toFixed(0) : "16";
-      const apuBarPct = Math.max(5, Math.min(100, ((sys.apuPowerWatts || 0) / Math.max(15, curTdp)) * 100));
+      const apuBarPct = Math.max(5, Math.min(100, ((sys.apuPowerWatts || 0) / Math.max(15, powerCtl ? curTdp : (hwSplWatts || 30))) * 100));
       const sysBarPct = Math.max(6, Math.min(100, ((pfUi.sysDrawNow || 0) / 110) * 100));
       const gpuBarPct = Math.max(5, Math.min(100, sys.gpuUsagePercent || 0));
       const tempBarPct = Math.max(8, Math.min(100, ((maxTemp || 35) / 95) * 100));
@@ -2033,7 +2126,7 @@
             <div class="ck-cell">
               <div class="ck-cell-top">
                 <span class="ck-label">APU 封装功耗</span>
-                <span class="ck-mini-sub">上限 ${curTdp}W</span>
+                <span class="ck-mini-sub">${powerCtl ? `上限 ${curTdp}W` : (hwSplWatts > 0 ? `SPL ${hwSplWatts}W` : "Armoury Crate")}</span>
               </div>
               <strong id="pfApuVal" class="ck-val">${esc(pfUi.apuPowerText || "-- W")}</strong>
               <div class="ck-meter"><div id="ckApuBar" class="ck-meter-fill teal" style="width:${apuBarPct.toFixed(0)}%;"></div></div>
@@ -2083,9 +2176,10 @@
             <section class="hh-card ck-panel">
               <div class="hh-card-head" style="margin-bottom:0;">
                 <span class="hh-card-title">功耗与睿频</span>
-                <span id="consoleTdpBadge" class="hh-card-badge live">${hw.hwStapmLimitWatts != null ? `PM实读 ${hw.hwStapmLimitWatts.toFixed(0)}W` : `目标 ${curTdp}W`}</span>
+                <span id="consoleTdpBadge" class="hh-card-badge live">${hw.hwStapmLimitWatts != null ? `PM实读 ${hw.hwStapmLimitWatts.toFixed(0)}W` : (powerCtl ? `目标 ${curTdp}W` : "Armoury Crate")}</span>
               </div>
 
+${powerCtl ? `
               <div class="tdp-chip-grid compact">
                 ${customPresets.map((w) => `
                   <button class="tdp-chip-btn ${curTdp === w ? "active" : ""}" data-tdp-watt="${w}" data-focusable="true">${w}W</button>
@@ -2102,7 +2196,9 @@
                 <input id="tdpNumberInput" class="num-mini-input ck-num-h" type="number" min="8" max="120" value="${curTdp}" aria-label="目标瓦数" />
                 <button id="btnTdpInc" class="step-btn ck-step-h" data-focusable="true">+1W</button>
               </div>
+` : renderPowerManagedNote("ck-note")}
 
+${powerCtl ? `
               <div class="ck-group-box">
                 <div class="ck-group-row">
                   <span class="ck-seg-label">CPU 睿频模式</span>
@@ -2127,11 +2223,12 @@
                   ${renderSwitch("swFlatLock", flatLock)}
                 </div>
               </div>
+` : ""}
 
               <div class="ck-chart-widget">
                 <div class="ck-widget-head">
                   <span>60s APU 功耗与核心温度趋势</span>
-                  <span id="pmReadbackLine" class="ck-muted">${hw.hwStapmLimitWatts != null ? `SPL ${hw.hwStapmLimitWatts.toFixed(0)}W · fPPT ${(hw.hwFastLimitWatts ?? curTdp).toFixed(0)}W` : `目标 ${curTdp}W`}</span>
+                  <span id="pmReadbackLine" class="ck-muted">${hw.hwStapmLimitWatts != null ? `SPL ${hw.hwStapmLimitWatts.toFixed(0)}W · fPPT ${(hw.hwFastLimitWatts ?? curTdp).toFixed(0)}W` : (powerCtl ? `目标 ${curTdp}W` : "SPL --")}</span>
                 </div>
                 <div id="ckChartPowerTemp" class="ck-spark-wrap">
                   ${buildSvgChart(sys.apuWattsHistory || [], sys.tempHistory || [], 100, 95, "#2dd4bf", "#fbbf24", "APU W", "Temp °C")}
@@ -2142,7 +2239,7 @@
             <!-- Col 2: Display, Audio, OSD & Live Dual-Fan Curve Preview -->
             <section class="hh-card ck-panel">
               <div class="hh-card-head" style="margin-bottom:0;">
-                <span class="hh-card-title">显示、音量与风扇</span>
+                <span class="hh-card-title">${powerCtl ? "显示、音量与风扇" : "显示与音量"}</span>
                 <span id="dispRefreshSub" class="ck-muted">${esc(formatRefreshTag(sys))}</span>
               </div>
 
@@ -2210,6 +2307,7 @@
                 })}
               </div>
 
+${powerCtl ? `
               <div class="ck-fan-widget">
                 <div class="ck-widget-head">
                   <div style="display:flex;align-items:center;gap:6px;">
@@ -2260,6 +2358,7 @@
                   </div>
                 `)}
               </div>
+` : ""}
             </section>
 
             <!-- Col 3: Running Game Status & 2x4 Quick Actions -->
@@ -2285,11 +2384,13 @@
                     </div>
                   </div>
                   <div class="ck-game-hero-ctrl">
+                    ${powerCtl ? `
                     <div class="bento-inline-stepper">
                       <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                       <span>${gamePerf.tdpWatts || curTdp}W</span>
                       <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                     </div>
+                    ` : ""}
                     ${renderSegmented("data-game-perf-hz", [
                       { value: "0", label: "跟随全局" },
                       { value: "60", label: "60Hz" },
@@ -2354,11 +2455,11 @@
             <section class="hh-card bento-power-card">
               <div class="bento-power-top">
                 <div class="bento-tdp-hero">
-                  <span class="bento-eyebrow">TDP 目标封装功耗</span>
+                  <span class="bento-eyebrow">${powerCtl ? "TDP 目标封装功耗" : "当前功耗上限"}</span>
                   <div class="bento-tdp-hero-line">
-                    <strong id="bentoTdpHeroVal" class="bento-big-watts">${curTdp}</strong>
+                    <strong id="bentoTdpHeroVal" class="bento-big-watts">${powerCtl ? curTdp : (hwSplWatts > 0 ? hwSplWatts : "--")}</strong>
                     <span class="bento-big-unit">W</span>
-                    <span id="consoleTdpBadge" class="hh-card-badge live">${esc(resolveTdpSceneLabel(curTdp))}</span>
+                    <span id="consoleTdpBadge" class="hh-card-badge live">${powerCtl ? esc(resolveTdpSceneLabel(curTdp)) : "Armoury Crate"}</span>
                   </div>
                 </div>
 
@@ -2380,6 +2481,7 @@
                 </div>
               </div>
 
+${powerCtl ? `
               <div class="bento-watt-row">
                 ${customPresets.map((w) => `
                   <button class="bento-watt-chip tdp-chip-btn ${curTdp === w ? "active" : ""}" data-tdp-watt="${w}" data-focusable="true">${w}W</button>
@@ -2407,6 +2509,7 @@
                   ${renderSwitch("swFlatLock", flatLock)}
                 </div>
               </div>
+` : renderPowerManagedNote("bento-note")}
 
               <div class="bento-telemetry-strip">
                 <div class="bento-tele-cell">
@@ -2443,7 +2546,7 @@
                       ? `已启用超分：${formatConfigSummary(active.injection.appliedConfig || state.config, true)}`
                       : `${active.platform} · ${active.engine || "原生渲染"}`}</span>
                     <span class="bento-game-desc">${gamePerf.enabled
-                      ? `专属硬件档已开启（${gamePerf.tdpWatts}W${gamePerf.refreshRateHz === -1 ? " · 动态刷新率" : (gamePerf.refreshRateHz > 0 ? ` · ${gamePerf.refreshRateHz}Hz` : "")}），退出自动恢复全局`
+                      ? `专属硬件档已开启（${powerCtl ? `${gamePerf.tdpWatts}W` : ""}${gamePerf.refreshRateHz === -1 ? " · 动态刷新率" : (gamePerf.refreshRateHz > 0 ? ` · ${gamePerf.refreshRateHz}Hz` : "")}），退出自动恢复全局`
                       : "开启右侧开关或调整瓦数，即可自动保存当前游戏专属性能档"}</span>
                   </div>
                   <div class="bento-game-top-actions">
@@ -2455,11 +2558,13 @@
                 <div class="bento-game-card-controls">
                   <div class="bento-game-ctrl-left">
                     <span class="bento-ctrl-tag">专属档位</span>
+                    ${powerCtl ? `
                     <div class="bento-inline-stepper">
                       <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                       <span>${gamePerf.tdpWatts || curTdp}W</span>
                       <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                     </div>
+                    ` : ""}
                     ${renderSegmented("data-game-perf-hz", [
                       { value: "0", label: "跟随全局" },
                       { value: "60", label: "60Hz" },
@@ -2579,6 +2684,7 @@
                 </div>
               </div>
 
+${powerCtl ? `
               <div class="bento-ctrl-row">
                 <div class="bento-ctrl-meta">
                   <span class="bento-ctrl-title">CPU 睿频</span>
@@ -2620,6 +2726,7 @@
                   </div>
                 ` : "")}
               </div>
+` : ""}
             </section>
 
             <section class="hh-card bento-toolbox-card">
@@ -2684,6 +2791,7 @@
     const biosFanNoteText = dmiBoard
       ? `当前主板（${dmiBoard}）已安全保持 BIOS 自动温控，可复制诊断提交适配`
       : "当前主板已安全保持 BIOS 自动温控，可复制诊断提交适配";
+    const powerCtl = isPowerControlEnabled();
     const curTdp = settings.currentTdpWatts || 40;
     const fanMode = normalizeFanModeUi(settings.fanMode);
     const manualFanPct = settings.manualFanPercent || 55;
@@ -2719,6 +2827,7 @@
       <div class="page-scroll">
         <!-- Top Row: Fan 5-Point Curve Studio + CPU Sub-Base & 3-Stage Power Precision -->
         <div class="mon-top-grid">
+${powerCtl ? `
           <div class="hh-card">
             <div class="hh-card-head">
               <span class="hh-card-title">风扇温控曲线</span>
@@ -2799,13 +2908,15 @@
             `}
           </div>
 
-          <div class="hh-card mon-cpu-card">
+` : ""}
+          <div class="hh-card mon-cpu-card" ${powerCtl ? "" : `style="grid-column:1 / -1;"`}>
             <div class="hh-card-head">
-              <span class="hh-card-title">CPU 睿频与功耗上限</span>
+              <span class="hh-card-title">${powerCtl ? "CPU 睿频与功耗上限" : "功耗与性能读数"}</span>
               <span class="hh-card-badge">${esc(sys.cpuTopologyBadge || "单CCD 8核 · 32MB L3")}</span>
             </div>
 
             <div class="cw-group">
+${powerCtl ? `
               <div class="cw-row" style="min-height:46px;padding:9px 12px;">
                 <div class="cw-row-copy">
                   <span class="cw-row-title">CPU 睿频模式</span>
@@ -2850,20 +2961,21 @@
                   </div>
                 </div>
               ` : ""}
+` : `<div class="cw-row" style="min-height:40px;padding:9px 12px;">${renderPowerManagedNote("cw-note")}</div>`}
             </div>
 
             <div class="mon-smu-readback">
               <div class="mon-smu-pill">
                 <span>PM 实读 SPL</span>
-                <strong>${hw.hwStapmLimitWatts != null ? `${hw.hwStapmLimitWatts.toFixed(0)}W` : `${curTdp}W`}</strong>
+                <strong>${hw.hwStapmLimitWatts != null ? `${hw.hwStapmLimitWatts.toFixed(0)}W` : (powerCtl ? `${curTdp}W` : "--")}</strong>
               </div>
               <div class="mon-smu-pill">
                 <span>慢速 sPPT</span>
-                <strong>${hw.hwSlowLimitWatts != null ? `${hw.hwSlowLimitWatts.toFixed(0)}W` : `${slowPpt}W`}</strong>
+                <strong>${hw.hwSlowLimitWatts != null ? `${hw.hwSlowLimitWatts.toFixed(0)}W` : (powerCtl ? `${slowPpt}W` : "--")}</strong>
               </div>
               <div class="mon-smu-pill">
                 <span>瞬时 fPPT</span>
-                <strong>${hw.hwFastLimitWatts != null ? `${hw.hwFastLimitWatts.toFixed(0)}W` : `${fastPpt}W`}</strong>
+                <strong>${hw.hwFastLimitWatts != null ? `${hw.hwFastLimitWatts.toFixed(0)}W` : (powerCtl ? `${fastPpt}W` : "--")}</strong>
               </div>
               <div class="mon-smu-pill">
                 <span>硬件通道</span>
@@ -2883,7 +2995,7 @@
           <div class="mon-kpi-card">
             <span class="pf-label">APU 封装功耗</span>
             <span id="kpiApuW" class="mon-kpi-val">${sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)} W` : "-- W"}</span>
-            <span id="kpiApuSub" class="mon-kpi-sub">设定 ${curTdp}W · ${hw.hwStapmLimitWatts != null ? `PM ${hw.hwStapmLimitWatts.toFixed(0)}W` : "ADL2"}</span>
+            <span id="kpiApuSub" class="mon-kpi-sub">${powerCtl ? `设定 ${curTdp}W · ` : ""}${hw.hwStapmLimitWatts != null ? `PM ${hw.hwStapmLimitWatts.toFixed(0)}W` : "ADL2"}</span>
           </div>
           <div class="mon-kpi-card">
             <span class="pf-label">${esc(shortGpu)} 负载与频率</span>
@@ -3808,6 +3920,9 @@
             <span class="hh-card-title">电源与系统偏好</span>
           </div>
           <div class="cw-group">
+            ${renderPowerControlSwitchRow(false)}
+
+${isPowerControlEnabled() ? `
             <div class="cw-row" style="min-height:46px;padding:9px 12px;">
               <div class="cw-row-copy">
                 <span class="cw-row-title">插拔电自动切换 TDP</span>
@@ -3833,6 +3948,8 @@
                   : (customPresets.length > 1 ? `<button id="btnDelTdpPreset" class="pill-btn small" data-focusable="true">− 移除 ${curTdp}W</button>` : `<span class="hh-card-badge">已收藏</span>`)}
               </div>
             </div>
+
+` : ""}
 
             <div class="cw-row" style="min-height:42px;padding:8px 12px;">
               <div class="cw-row-copy">
@@ -4080,7 +4197,7 @@
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
               <button id="btnCheckAppUpdate" class="btn btn-sm ${hasUpd ? "" : "btn-primary"}" data-focusable="true" ${state.appUpdateChecking ? "disabled" : ""}>${state.appUpdateChecking ? "检查中..." : "立即检查更新"}</button>
-              ${hasUpd && upd.downloadUrl ? `<button id="btnApplyAppUpdate" class="btn btn-sm btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? (prog.status === "applying" ? "正在更新..." : `下载中 ${Math.round(prog.percent || 0)}%`) : `一键更新 v${esc(upd.latestVersion)}`}</button>` : ""}
+              ${hasUpd && upd.downloadUrl && canSelfUpdateApp() ? `<button id="btnApplyAppUpdate" class="btn btn-sm btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? (prog.status === "applying" ? "正在更新..." : `下载中 ${Math.round(prog.percent || 0)}%`) : `一键更新 v${esc(upd.latestVersion)}`}</button>` : ""}
               ${hasUpd && upd.htmlUrl ? `<button id="btnOpenUpdateNotes" class="btn btn-sm" data-focusable="true">更新日志 ↗</button>` : ""}
             </div>
           </div>
@@ -4365,6 +4482,7 @@
   function renderTuneView() {
     const snap = state.snapshot;
     const settings = snap?.settings || {};
+    const powerCtl = isPowerControlEnabled();
     const games = snap?.games || [];
     const active = getActiveGame();
     const presets = snap?.presets || [];
@@ -4432,23 +4550,25 @@
           ${active && gamePerf ? `
             <div class="hh-card" style="padding:9px 11px;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                <span class="hh-card-title">游戏专属功耗、刷新率与陀螺仪</span>
+                <span class="hh-card-title">${powerCtl ? "游戏专属功耗、刷新率与陀螺仪" : "游戏专属刷新率与陀螺仪"}</span>
                 <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                  <button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
-                  <button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="act" data-focusable="true">25W 动作</button>
+                  ${powerCtl ? `<button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
+                  <button class="pill-btn small" style="white-space:nowrap;" data-quick-game-scene="act" data-focusable="true">25W 动作</button>` : ""}
                   ${renderSwitch("swGamePerfEnabled", !!gamePerf.enabled)}
                 </div>
               </div>
 
               <div class="game-perf-tune-stack">
                 <div class="game-perf-cell">
-                  <span>功耗与刷新率</span>
+                  <span>${powerCtl ? "功耗与刷新率" : "刷新率"}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                    ${powerCtl ? `
                     <div class="bento-inline-stepper">
                       <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                       <span>${gamePerf.tdpWatts || curTdp}W</span>
                       <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                     </div>
+                    ` : ""}
                     ${renderSegmented("data-game-perf-hz", [
                       { value: "0", label: "跟随全局" },
                       { value: "60", label: "60Hz" },
@@ -4533,6 +4653,7 @@
                   <span class="cw-row-sub">${esc(getShortGpuName())} 推荐 FSR 4.1.2；追求更高帧可选 Lite</span>
                 </div>
                 ${renderSegmented("data-sr-mode", [
+                  { value: "native", label: "关闭 (原生分辨率)" },
                   { value: "fsr4_int8", label: "FSR 4.1.2" },
                   { value: "fsr4_int8_lite", label: "4.1.2 Lite" },
                   { value: "xess", label: "XeSS 2.0" },
@@ -4907,7 +5028,971 @@
   }
 
   // ---------------- QAM Overlay Views (Strictly <= 440px total width, Tab 1 Zero-Scroll) ----------------
+  // ---------------- Game Bar 小组件（host-gamebar）：Armoury Crate 风格首页 + 详细页外壳 ----------------
+  const GB_PAGE_TITLES = {
+    handheld: "快捷总控",
+    opti: "超分插帧",
+    osd: "性能浮窗",
+    controls: "陀螺仪与设置",
+    plugins: "插件",
+    screens: "多屏分配"
+  };
+
+  function gbIcon(kind) {
+    const a = `viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"`;
+    switch (kind) {
+      case "sun": return `<svg ${a} width="20" height="20"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>`;
+      case "vol": return `<svg ${a} width="20" height="20"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"></path></svg>`;
+      case "screens": return `<svg ${a}><rect x="2" y="5" width="12" height="9" rx="1.5"></rect><rect x="10" y="10" width="12" height="9" rx="1.5"></rect></svg>`;
+      case "osd": return `<svg ${a}><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M7 12l3-3 3 2 4-4M8 20h8"></path></svg>`;
+      case "opti": return `<svg ${a}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>`;
+      case "gyro": return `<svg ${a}><circle cx="12" cy="12" r="3"></circle><path d="M12 3a9 9 0 0 1 9 9M12 21a9 9 0 0 1-9-9"></path></svg>`;
+      case "plugins": return `<svg ${a}><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8z"></path></svg>`;
+      case "console": return `<svg ${a}><rect x="3" y="4" width="18" height="14" rx="2"></rect><path d="M8 21h8M12 18v3"></path></svg>`;
+      case "power": return `<svg ${a} width="20" height="20"><path d="M12 3v8"></path><path d="M6.3 6.3a8 8 0 1 0 11.4 0"></path></svg>`;
+      case "desktop": return `<svg ${a} width="20" height="20"><rect x="2" y="4" width="20" height="13" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>`;
+      case "app": return `<svg ${a} width="20" height="20"><rect x="3" y="3" width="18" height="18" rx="4"></rect><path d="M9 9h6v6H9z"></path></svg>`;
+      case "back": return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>`;
+      default: return "";
+    }
+  }
+
+  function gbVSlider(idPrefix, value, min, icon, label, disabled) {
+    const pct = Math.max(min, Math.min(100, Number(value) || 0));
+    return `
+      <div class="gb-vslider ${disabled ? "is-disabled" : ""}" data-vslider="${idPrefix}" data-focusable="true" aria-label="${esc(label)}">
+        <div class="gb-vtrack">
+          <div id="${idPrefix}Fill" class="gb-vfill" style="width:${pct}%;"></div>
+          <input id="${idPrefix}Range" class="gb-vrange" type="range" min="${min}" max="100" step="1" value="${pct}" ${disabled ? "disabled" : ""} aria-label="${esc(label)}" />
+        </div>
+        <span class="gb-vicon" aria-hidden="true">${icon}</span>
+        <span id="${idPrefix}Val" class="gb-vval">${pct}</span>
+      </div>
+    `;
+  }
+
+  function renderGamebarHome() {
+    const snap = state.snapshot || {};
+    const sys = snap.systemControl || {};
+    const hw = sys.hardwareService || {};
+    const settings = snap.settings || {};
+    const powerCtl = isPowerControlEnabled();
+    const running = getRunningGame();
+    const target = running || getActiveGame();
+    const curTdp = settings.currentTdpWatts || 25;
+    const hzOptions = buildRefreshOptions(sys);
+    const activeRefreshVal = sys.isDynamicRefreshRate ? "drr" : String(sys.refreshRateHz || 120);
+    const resText = sys.screenWidth && sys.screenHeight ? formatResShort(`${sys.screenWidth}x${sys.screenHeight}`) : "";
+    const osdNames = ["关闭", "极简", "紧凑", "详细", "图表"];
+    const osdLevel = settings.overlayLevel ?? 0;
+    const gyro = getGyroSettings();
+    const gyroOn = !!(gyro && (gyro.mouseEnabled || gyro.dsuEnabled));
+    const pluginCount = (snap.plugins || []).filter((p) => p.enabled && p.isValid && (p.mount || []).includes("qam")).length;
+    const msInfo = msTileInfo();
+    const screenName = msForegroundLabel();
+    const fg = msState().foreground;
+    const fgFallback = gbIcon(fg && fg.kind === "desktop" ? "desktop" : "app");
+    const fgIconUrl = fg ? (fg.kind === "app" ? fg.icon : "") : (target?.coverImageUrl || "");
+    const fgName = fg ? (fg.kind === "desktop" ? "桌面" : (fg.name || "桌面")) : (running ? running.title : "桌面");
+    const injected = !!target?.injection?.isInjected;
+    const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
+    const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
+
+    const tile = (go, icon, status, name, extra = "") => `
+      <button class="gb-tile ${extra}" data-gb-go="${go}" data-focusable="true">
+        <span class="gb-tile-icon">${gbIcon(icon)}</span>
+        <span class="gb-tile-status">${status}</span>
+        <span class="gb-tile-name">${name}</span>
+      </button>`;
+
+    return `
+      <div class="gb-home">
+        <div class="gb-sliders">
+          ${gbVSlider("bright", sys.brightnessPercent ?? 70, 5, gbIcon("sun"), "亮度", sys.brightnessSupported === false)}
+          ${gbVSlider("vol", sys.volumePercent ?? 50, 0, gbIcon("vol"), "音量", false)}
+        </div>
+        <div class="gb-main">
+          <button class="gb-row gb-fg" data-gb-go="handheld" data-focusable="true">
+            <span class="gb-fg-icon">${fgIconUrl ? `<img src="${esc(fgIconUrl)}" alt="" data-fb="${esc(fgFallback)}" onerror="this.outerHTML=this.dataset.fb" />` : fgFallback}</span>
+            <span class="gb-fg-name">${esc(fgName)}</span>
+            ${screenName ? `<span class="gb-fg-screen">${esc(screenName)}</span>` : ""}
+          </button>
+
+          ${powerCtl ? `
+            <button class="gb-row gb-power" data-gb-go="handheld" data-focusable="true">
+              <span class="gb-row-icon">${gbIcon("power")}</span>
+              <span class="gb-row-title">TDP</span>
+              <span class="gb-row-status">${curTdp}W · ${esc(resolveTdpSceneLabel(curTdp))}</span>
+            </button>
+          ` : (state.accAvailable ? `
+            <button class="gb-row gb-power" data-gb-acc="true" data-focusable="true">
+              <span class="gb-row-icon">${gbIcon("power")}</span>
+              <span class="gb-row-title">功耗与风扇</span>
+              <span class="gb-row-status is-link">开启 Armoury Crate SE</span>
+            </button>
+          ` : "")}
+
+          ${(() => {
+            const ls = state.losslessStatus || snap.lossless;
+            if (!ls || !ls.installed) return "";
+            const sub = ls.profileSummary ? ` · ${esc(ls.profileSummary)}` : "";
+            const st = ls.scaling ? "缩放中" : (ls.running ? "待命" : "一键开启");
+            return `
+            <button class="gb-row gb-lossless ${ls.scaling ? "is-on" : ""}" data-ls-toggle="true" data-focusable="true">
+              <span class="gb-row-icon">${gbIcon("opti")}</span>
+              <span class="gb-row-title">Lossless 缩放${sub}</span>
+              <span class="gb-row-status">${st}</span>
+            </button>`;
+          })()}
+
+          <div class="gb-card gb-refresh">
+            <div class="gb-card-title"><span>刷新率</span>${resText ? `<span class="gb-card-sub">${esc(resText)}</span>` : ""}</div>
+            ${renderSegmented("data-refresh-hz", hzOptions, activeRefreshVal, "compact full")}
+          </div>
+
+          <div class="gb-grid">
+            ${msInfo.mirrored
+              ? tile("screens", "screens", "镜像中", "多屏分配", "is-off")
+              : tile("screens", "screens", `<span>${msInfo.count}</span> <span>块屏幕</span>`, "多屏分配")}
+            ${tile("osd", "osd", osdLevel > 0 ? esc(osdNames[osdLevel] || "开启") : "关闭", "性能浮窗", osdLevel > 0 ? "is-on" : "is-off")}
+            ${tile("opti", "opti", target ? (injected ? "已注入" : "未注入") : "无游戏", "超分插帧", injected ? "is-on" : "is-off")}
+            ${tile("controls", "gyro", gyroOn ? "开" : "关", "陀螺仪", gyroOn ? "is-on" : "is-off")}
+            ${tile("plugins", "plugins", `<span>${pluginCount}</span>`, "插件")}
+            ${tile("handheld", "console", powerCtl ? (sys.cpuBoostMode === "aggressive" ? "满血" : (sys.cpuBoostMode === "efficient" ? "平衡" : "快捷操作")) : "快捷操作", "快捷总控")}
+          </div>
+
+          <div class="gb-foot">
+            <span class="gb-foot-stat">APU ${apu} · ${temp}</span>
+            <span class="gb-foot-keys"><span class="gb-key">A</span> <span>进入</span> · <span class="gb-key">B</span> <span>返回</span></span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ---------------- 多屏分配（Game Bar 小组件）----------------
+  // RPC：msGetDisplays / msGetWindows / msGetForeground / msMoveWindow / msFlashWindow
+  //      msGetRules / msSaveRule / msDeleteRule / msSetTopologyExtend；事件 msDisplaysChanged / msRuleApplied
+  const MS_MODES = [
+    { v: "keep", label: "保持大小居中" },
+    { v: "maximize", label: "最大化" },
+    { v: "borderless", label: "无边框全屏" }
+  ];
+  const MS_MODE_SHORT = { keep: "居中", maximize: "最大化", borderless: "无边框全屏" };
+  const MS_ERROR_TEXT = {
+    ElevationRequired: "目标程序以管理员身份运行，请在设置中让 AllyDeck 以管理员身份运行",
+    ExclusiveFullscreen: "目标程序正在独占全屏，无法移动。请先在游戏里改为窗口化或无边框",
+    WindowGone: "该程序的窗口已经关闭",
+    DisplayGone: "目标屏幕未连接",
+    TopologyFailed: "切换失败，请到 Windows 显示设置里选择“扩展这些显示器”"
+  };
+
+  function msState() {
+    if (!state.ms) {
+      state.ms = {
+        displays: [], windows: [], rules: [], foreground: null, mirrored: false, selfElevated: false,
+        loaded: false, loading: false, error: "",
+        sheet: null, busy: false, mode: "keep", remember: false,
+        prevFocus: 0, lastFgFetch: 0
+      };
+    }
+    return state.ms;
+  }
+
+  function msNum(v, d = 0) { const n = Number(v); return Number.isFinite(n) ? n : d; }
+
+  function msNormDisplays(res) {
+    const arr = Array.isArray(res) ? res : (res?.displays || []);
+    const list = arr.map((d, i) => ({
+      id: String(d.id),
+      index: msNum(d.index, i + 1),
+      name: d.name || "",
+      builtIn: !!d.isInternal,
+      primary: !!d.isPrimary,
+      x: msNum(d.bounds?.x),
+      y: msNum(d.bounds?.y),
+      w: msNum(d.bounds?.width, 1920),
+      h: msNum(d.bounds?.height, 1080),
+      hz: msNum(d.refreshRateHz)
+    }));
+    list.sort((a, b) => a.index - b.index);
+    return list;
+  }
+
+  function msNormWindows(res) {
+    const arr = Array.isArray(res) ? res : (res?.windows || []);
+    return arr.map((w) => ({
+      hwnd: String(w.hwnd),
+      title: w.title || "",
+      process: w.processName || "",
+      icon: w.icon || "",
+      displayId: w.displayId != null ? String(w.displayId) : "",
+      locked: w.canMove === false,
+      exclusive: !!w.exclusiveFullscreen
+    }));
+  }
+
+  function msNormRules(res) {
+    const arr = Array.isArray(res) ? res : (res?.rules || []);
+    return arr.map((r) => ({
+      id: String(r.id),
+      process: r.processName || "",
+      title: r.titleContains || "",
+      displayId: r.displayId != null ? String(r.displayId) : "",
+      displayName: r.displayName || "",
+      mode: r.mode || "keep",
+      enabled: r.enabled !== false,
+      waiting: r.status === "waitingDisplay"
+    }));
+  }
+
+  // msGetForeground / msForegroundChanged：{kind:"desktop"} 或 {window|name,icon,displayId}
+  function msNormForeground(res) {
+    if (!res || res.ok === false) return null;
+    const w = res.window || ((res.name || res.title || res.processName) ? res : null);
+    if (res.kind === "desktop" || !w) return { kind: "desktop", name: "", icon: "", displayId: res.displayId != null ? String(res.displayId) : "" };
+    return {
+      kind: "app",
+      name: res.name || w.name || w.title || w.processName || "",
+      icon: res.icon || w.icon || "",
+      displayId: (res.displayId ?? w.displayId) != null ? String(res.displayId ?? w.displayId) : ""
+    };
+  }
+
+  function msDisplayById(id) { return msState().displays.find((d) => d.id === String(id)) || null; }
+  function msDisplayTitle(d) { return d.builtIn ? "机身" : (d.name || `屏幕 ${d.index}`); }
+  function msWinName(w) { return w.title || w.process || "?"; }
+
+  // 业务错误以 resolve({ok:false, errorCode, message}) 返回；调用层错误是 reject(Error)
+  function msErrorCode(err) {
+    if (err && typeof err === "object" && err.errorCode) return String(err.errorCode);
+    return "";
+  }
+
+  function msErrorText(err) {
+    const code = msErrorCode(err);
+    if (code && MS_ERROR_TEXT[code]) return MS_ERROR_TEXT[code];
+    const raw = typeof err === "string" ? err : (err?.message || "");
+    return raw || "操作失败";
+  }
+
+  function msApplyDisplays(res) {
+    const ms = msState();
+    ms.displays = msNormDisplays(res);
+    ms.mirrored = !!res?.mirrored;
+  }
+
+  async function msReload(silent) {
+    const ms = msState();
+    if (ms.loading) return;
+    ms.loading = true;
+    if (!silent) ms.error = "";
+    try {
+      const d = await rpc("msGetDisplays", {}, 8000);
+      if (msFailed(d)) throw d;
+      msApplyDisplays(d);
+      ms.loaded = true;
+      ms.error = "";
+      if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
+
+      const [w, r, f] = await Promise.all([
+        rpc("msGetWindows", { includeIcons: true }, 8000)
+          .catch(() => rpc("msGetWindows", { includeIcons: false }, 6000))
+          .catch(() => ({ windows: [] })),
+        rpc("msGetRules", {}, 6000).catch(() => ({ rules: [] })),
+        rpc("msGetForeground", {}, 6000).catch(() => null)
+      ]);
+      ms.windows = msNormWindows(w);
+      ms.selfElevated = !!w?.selfElevated;
+      ms.rules = msNormRules(r);
+      ms.foreground = msNormForeground(f);
+    } catch (err) {
+      ms.error = msErrorText(err);
+    } finally {
+      ms.loading = false;
+      if (IS_GAMEBAR && (state.qamTab === "screens" || state.qamTab === "home")) render();
+    }
+  }
+
+  // 首页“当前程序”右侧的屏幕名：节流，仅在变化时重绘
+  async function msRefreshForeground() {
+    const ms = msState();
+    if (Date.now() - ms.lastFgFetch < 4000) return;
+    ms.lastFgFetch = Date.now();
+    try {
+      if (!ms.displays.length) msApplyDisplays(await rpc("msGetDisplays"));
+      const f = await rpc("msGetForeground");
+      const before = msForegroundSig();
+      ms.foreground = msNormForeground(f);
+      if (state.qamTab === "home" && msForegroundSig() !== before) render();
+    } catch { /* 内核不支持时保持原样 */ }
+  }
+
+  function msForegroundDisplay() {
+    const f = msState().foreground;
+    return f && f.displayId != null ? msDisplayById(f.displayId) : null;
+  }
+
+  function msForegroundLabel() {
+    const d = msForegroundDisplay();
+    if (!d || msState().displays.length < 2) return "";
+    return d.builtIn || !d.name ? `屏幕 ${d.index} · ${msDisplayTitle(d)}` : `屏幕 ${d.index} · ${d.name}`;
+  }
+
+  function msForegroundSig() {
+    const f = msState().foreground;
+    return f ? `${f.kind}|${f.name}|${f.icon}|${f.displayId}` : "";
+  }
+
+  function msOnForegroundChanged(data) {
+    const ms = msState();
+    const norm = data && (data.kind || data.window || data.name) ? msNormForeground(data) : null;
+    if (!norm) { ms.lastFgFetch = 0; msRefreshForeground(); return; }
+    const before = msForegroundSig();
+    ms.foreground = norm;
+    if (msForegroundSig() !== before && IS_GAMEBAR && (state.qamTab === "home" || state.qamTab === "screens")) render();
+  }
+
+  function msTileInfo() {
+    const mu = state.snapshot?.multiScreen;
+    return { count: mu?.displayCount ?? (msState().displays.length || 1), mirrored: !!(mu?.mirrored || msState().mirrored) };
+  }
+
+  function msOpenSheet(sheet) {
+    const ms = msState();
+    ms.prevFocus = state.focusIndex;
+    ms.sheet = sheet;
+    state.focusIndex = 0;
+    render();
+  }
+
+  function msCloseSheet() {
+    const ms = msState();
+    if (!ms.sheet) return false;
+    ms.sheet = null;
+    state.focusIndex = ms.prevFocus || 0;
+    render();
+    return true;
+  }
+
+  function msUniqueProcesses() {
+    const seen = new Set();
+    return msState().windows.filter((w) => {
+      const k = (w.process || w.title).toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }
+
+  function msIcon(kind) {
+    const a = `viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`;
+    if (kind === "lock") return `<svg ${a}><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>`;
+    if (kind === "warn") return `<svg ${a}><path d="M12 3l10 18H2L12 3z"></path><path d="M12 10v5M12 18v.5"></path></svg>`;
+    if (kind === "trash") return `<svg ${a}><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"></path></svg>`;
+    return "";
+  }
+
+  function msSelectedDisplay() {
+    const ms = msState();
+    const hit = ms.selectedDisplayId ? msDisplayById(ms.selectedDisplayId) : null;
+    if (hit) return hit;
+    return msForegroundDisplay() || ms.displays[0] || null;
+  }
+
+  function renderMsLayout() {
+    const ms = msState();
+    const ds = ms.displays;
+    const minX = Math.min(...ds.map((d) => d.x));
+    const minY = Math.min(...ds.map((d) => d.y));
+    const maxX = Math.max(...ds.map((d) => d.x + d.w));
+    const maxY = Math.max(...ds.map((d) => d.y + d.h));
+    const W = Math.max(1, maxX - minX);
+    const H = Math.max(1, maxY - minY);
+    const sel = msSelectedDisplay();
+    const boxes = ds.map((d) => {
+      const l = ((d.x - minX) / W) * 100;
+      const t = ((d.y - minY) / H) * 100;
+      const w = (d.w / W) * 100;
+      const h = (d.h / H) * 100;
+      const spec = `${d.w}×${d.h}${d.hz ? ` · ${Math.round(d.hz)}Hz` : ""}`;
+      const isSel = sel && sel.id === d.id;
+      return `
+        <button type="button" class="gb-ms-screen ${isSel ? "is-fg" : ""}" data-ms-display="${esc(d.id)}" data-focusable="true" aria-pressed="${isSel ? "true" : "false"}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%;">
+          <div class="gb-ms-screen-in">
+            <span class="gb-ms-num">${d.index}</span>
+            <span class="gb-ms-name">${esc(msDisplayTitle(d))}</span>
+            <span class="gb-ms-spec">${esc(spec)}</span>
+          </div>
+        </button>`;
+    }).join("");
+    return `
+      <div class="gb-card gb-ms-layout">
+        <div class="gb-card-title"><span>屏幕布局</span><span class="gb-card-sub">${esc(sel ? `已选屏幕 ${sel.index} · 点选切换` : "")}</span></div>
+        <div class="gb-ms-map" style="width:min(100%, calc(130px * ${W} / ${H}));aspect-ratio:${W} / ${H};">${boxes}</div>
+      </div>`;
+  }
+
+  function renderMsWindowRow(w) {
+    const d = msDisplayById(w.displayId);
+    const target = d ? `→ 屏幕 ${d.index}` : "→ ?";
+    const hint = w.exclusive ? `<span class="gb-ms-hint is-warn">疑似独占全屏，可能无法移动</span>`
+      : (w.locked ? `<span class="gb-ms-hint">管理员程序，需要提权</span>` : "");
+    const mark = w.exclusive ? `<span class="gb-ms-mark is-warn" title="疑似独占全屏">${msIcon("warn")}</span>`
+      : (w.locked ? `<span class="gb-ms-mark" title="需要提权">${msIcon("lock")}</span>` : "");
+    return `
+      <button class="gb-ms-row" data-ms-win="${esc(w.hwnd)}" data-focusable="true">
+        <span class="gb-row-icon">${w.icon ? `<img src="${esc(w.icon)}" alt="" onerror="this.style.display='none'" />` : gbIcon("app")}</span>
+        <span class="gb-ms-rowtext">
+          <span class="gb-row-title">${esc(msWinName(w))}</span>
+          ${hint}
+        </span>
+        ${mark}
+        <span class="gb-row-status">${esc(target)}</span>
+      </button>`;
+  }
+
+  function renderMsRuleRow(r) {
+    const d = msDisplayById(r.displayId);
+    const waiting = !d || r.waiting;
+    const where = waiting ? "等待屏幕" : `屏幕 ${d.index}`;
+    const titlePart = r.title ? `「${r.title}」` : "";
+    const name = d && !waiting ? msDisplayTitle(d) : (r.displayName || "");
+    return `
+      <div class="gb-ms-rule ${r.enabled ? "" : "is-off"}">
+        <span class="gb-ms-rowtext">
+          <span class="gb-row-title">${esc(r.process)}${titlePart ? ` ${esc(titlePart)}` : ""}</span>
+          <span class="gb-ms-hint ${waiting ? "is-warn" : ""}">${esc(where)}${name && name !== where ? ` · ${esc(name)}` : ""} · ${MS_MODE_SHORT[r.mode] || r.mode}</span>
+        </span>
+        <button class="cw-switch ${r.enabled ? "on" : ""}" role="switch" aria-checked="${r.enabled}" aria-label="启用规则" data-ms-rule-toggle="${esc(r.id)}" data-focusable="true"><span class="cw-switch-thumb"></span></button>
+        <button class="gb-ms-icon-btn" aria-label="删除规则" data-ms-rule-del="${esc(r.id)}" data-focusable="true">${msIcon("trash")}</button>
+      </div>`;
+  }
+
+  function renderMsSheet() {
+    const ms = msState();
+    const s = ms.sheet;
+    if (!s) return "";
+    let inner = "";
+    if (s.type === "move") {
+      const w = s.win;
+      const cur = w ? w.displayId : "";
+      const title = s.rule ? `新建规则 · ${s.process}` : msWinName(w);
+      inner = `
+        <div class="gb-sheet-title">${esc(title)}</div>
+        <div class="gb-sheet-label">${s.rule ? "总是放到" : "移到"}</div>
+        <div class="gb-sheet-list">
+          ${ms.displays.map((d) => `
+            <button class="gb-sheet-opt ${s.target === d.id ? "is-sel" : ""}" data-ms-target="${esc(d.id)}" data-focusable="true" ${!s.rule && d.id === cur ? "disabled" : ""}>
+              <span>${s.rule ? "" : "移到 "}屏幕 ${d.index} · ${esc(msDisplayTitle(d))}</span>
+              ${!s.rule && d.id === cur ? `<span class="gb-ms-hint">当前</span>` : ""}
+            </button>`).join("")}
+        </div>
+        <div class="gb-sheet-label">放置方式</div>
+        <div class="gb-sheet-seg">
+          ${MS_MODES.map((m) => `<button class="seg-btn ${ms.mode === m.v ? "active" : ""}" data-ms-mode="${m.v}" data-focusable="true">${m.label}</button>`).join("")}
+        </div>
+        ${s.rule ? "" : `
+        <div class="gb-sheet-switch">
+          <span>记住：以后自动放到这块屏幕</span>
+          <button class="cw-switch ${ms.remember ? "on" : ""}" role="switch" aria-checked="${ms.remember}" aria-label="记住：以后自动放到这块屏幕" data-ms-remember="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
+        </div>
+        ${(state.losslessStatus?.installed || state.snapshot?.lossless?.installed) ? `
+        <div class="gb-sheet-switch">
+          <span>移动后开启 Lossless 缩放</span>
+          <button class="cw-switch ${ms.losslessAfterMove ? "on" : ""}" role="switch" aria-checked="${!!ms.losslessAfterMove}" aria-label="移动后开启 Lossless 缩放" data-ms-lossless="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
+        </div>` : ""}`}
+        <div class="gb-sheet-actions">
+          <button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button>
+          <button class="btn btn-primary" data-ms-confirm="true" data-focusable="true" ${s.target ? "" : "disabled"}>${s.rule ? "保存规则" : "确认移动"}</button>
+        </div>`;
+    } else if (s.type === "pick") {
+      const procs = msUniqueProcesses();
+      inner = `
+        <div class="gb-sheet-title">新建规则：选择程序</div>
+        <div class="gb-sheet-list gb-sheet-scroll">
+          ${procs.length ? procs.map((w) => `
+            <button class="gb-sheet-opt" data-ms-pick="${esc(w.hwnd)}" data-focusable="true"><span>${esc(msWinName(w))}</span><span class="gb-ms-hint">${esc(w.process)}</span></button>`).join("")
+            : `<div class="gb-ms-hint">没有正在运行的程序</div>`}
+        </div>
+        <div class="gb-sheet-actions"><button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button></div>`;
+    } else if (s.type === "confirm") {
+      inner = `
+        <div class="gb-sheet-title">${esc(s.title)}</div>
+        <div class="gb-sheet-text">${esc(s.text)}</div>
+        <div class="gb-sheet-actions">
+          <button class="btn" data-ms-cancel="true" data-focusable="true">取消 [B]</button>
+          <button class="btn btn-primary" data-ms-confirm="true" data-focusable="true">${esc(s.confirm)}</button>
+        </div>`;
+    } else if (s.type === "elevation") {
+      inner = `
+        <div class="gb-sheet-title">无法移动该程序</div>
+        <div class="gb-sheet-text">${esc(MS_ERROR_TEXT.ElevationRequired)}</div>
+        <div class="gb-sheet-actions">
+          <button class="btn" data-ms-cancel="true" data-focusable="true">知道了 [B]</button>
+          <button class="btn btn-primary" data-ms-settings="true" data-focusable="true">前往设置</button>
+        </div>`;
+    }
+    return `<div class="gb-sheet-backdrop" id="gbSheet"><div class="gb-sheet" role="dialog" aria-modal="true">${inner}</div></div>`;
+  }
+
+  function renderGamebarScreens() {
+    const ms = msState();
+    if (!ms.loaded && !ms.error) {
+      if (!ms.loading) msReload();
+      return `<div class="qam-body"><div class="gb-soon"><span class="gb-soon-icon">${gbIcon("screens")}</span><span>正在读取屏幕…</span></div></div>`;
+    }
+    if (ms.error && !ms.loaded) {
+      return `<div class="qam-body"><div class="gb-soon">
+        <span class="gb-soon-icon">${gbIcon("screens")}</span><strong>无法读取屏幕</strong><span>${esc(ms.error)}</span>
+        <button class="btn" data-ms-refresh="true" data-focusable="true">重试</button></div></div>`;
+    }
+    const mirrored = !!(state.snapshot?.multiScreen?.mirrored || ms.mirrored);
+    const count = ms.displays.length;
+    let body = "";
+    if (mirrored) {
+      body = `
+        <div class="gb-soon gb-ms-empty">
+          <span class="gb-soon-icon">${gbIcon("screens")}</span>
+          <strong>当前是镜像模式</strong>
+          <span>镜像时两块屏幕显示同样的内容，需要先切换为扩展才能分别放置程序。</span>
+          <button class="btn btn-primary" data-ms-extend="true" data-focusable="true">切换为扩展</button>
+        </div>`;
+    } else if (count < 2) {
+      body = `
+        <div class="gb-soon gb-ms-empty">
+          <span class="gb-soon-icon gb-ms-illus"><svg viewBox="0 0 64 40" width="96" height="60" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="26" height="18" rx="2.5"></rect><path d="M11 30h10M16 24v6"></path><rect x="36" y="12" width="26" height="18" rx="2.5" stroke-dasharray="3 3" opacity=".55"></rect><path d="M49 18v6M46 21h6" opacity=".55"></path></svg></span>
+          <strong>只检测到一块屏幕</strong>
+          <span>接上第二块屏幕后，就可以在这里分配程序</span>
+        </div>`;
+    } else {
+      const sel = msSelectedDisplay();
+      const visibleWins = sel ? ms.windows.filter((w) => w.displayId === sel.id) : ms.windows;
+      const progTitle = sel ? `屏幕 ${sel.index} 上运行的程序` : "正在运行的程序";
+      const emptyHint = sel ? `屏幕 ${sel.index} 上暂无可分配的程序窗口` : "没有可分配的程序窗口";
+      body = `
+        ${renderMsLayout()}
+        <div class="gb-card gb-ms-programs">
+          <div class="gb-card-title"><span>${esc(progTitle)}</span><span class="gb-card-sub">${visibleWins.length}</span></div>
+          <div class="gb-ms-list">
+            ${visibleWins.length ? visibleWins.map(renderMsWindowRow).join("") : `<div class="gb-ms-hint gb-ms-none">${esc(emptyHint)}</div>`}
+          </div>
+        </div>
+        <div class="gb-card gb-ms-rules">
+          <div class="gb-card-title"><span>自动规则</span><span class="gb-card-sub">程序打开时自动放到指定屏幕</span></div>
+          ${ms.rules.length ? ms.rules.map(renderMsRuleRow).join("") : `<div class="gb-ms-hint gb-ms-none">还没有规则</div>`}
+          <button class="btn gb-ms-newrule" data-ms-newrule="true" data-focusable="true">＋ 新建规则</button>
+        </div>`;
+    }
+    return `<div class="qam-body gb-ms">${body}</div>${renderMsSheet()}`;
+  }
+
+  function msToastError(err) {
+    showToast(msErrorText(err), "error");
+    if (msErrorCode(err) === "ElevationRequired") {
+      msState().sheet = { type: "elevation" };
+      state.focusIndex = 0;
+      render();
+    }
+  }
+
+  function msFailed(res) { return !res || res.ok === false; }
+
+  async function msDoMove() {
+    const ms = msState();
+    const s = ms.sheet;
+    if (!s || ms.busy || !s.target) return;
+    ms.busy = true;
+    const failOut = (err) => {
+      ms.busy = false;
+      ms.sheet = null;
+      state.focusIndex = ms.prevFocus || 0;
+      msToastError(err);
+      if (!ms.sheet) render();
+      msReload(true);
+    };
+    try {
+      if (s.rule) {
+        const d = msDisplayById(s.target);
+        const res = await rpc("msSaveRule", { rule: { id: null, processName: s.process, titleContains: null, displayId: s.target, displayName: d ? msDisplayTitle(d) : "", mode: ms.mode, enabled: true } });
+        if (msFailed(res)) return failOut(res || "");
+        showToast("规则已保存", "success");
+      } else {
+        const res = await rpc("msMoveWindow", { hwnd: s.win.hwnd, displayId: s.target, mode: ms.mode, remember: ms.remember, titleContains: null });
+        if (msFailed(res)) return failOut(res || "");
+        const d = msDisplayById(s.target);
+        if (ms.losslessAfterMove) {
+          const lsRes = await rpc("lsToggle", { hwnd: s.win.hwnd, ensureStart: true }, 15000).catch((e) => ({ ok: false, message: e?.message }));
+          if (lsRes?.status) state.losslessStatus = lsRes.status;
+          if (lsRes?.ok) {
+            showToast(`已移到屏幕 ${d ? d.index : ""} 并触发 Lossless 缩放`.trim(), "success");
+          } else {
+            showToast(`已移到屏幕 ${d ? d.index : ""}，但 Lossless 启动失败：${lsRes?.message || "未知错误"}`, "error");
+          }
+        } else {
+          showToast(`已移到屏幕 ${d ? d.index : ""}`.trim(), "success");
+        }
+      }
+      ms.sheet = null;
+      state.focusIndex = ms.prevFocus || 0;
+      ms.busy = false;
+      render();
+      await msReload(true);
+    } catch (err) {
+      failOut(err);
+    }
+  }
+
+  async function msDoConfirm() {
+    const s = msState().sheet;
+    if (!s || s.type !== "confirm") return;
+    const run = s.run;
+    msState().sheet = null;
+    state.focusIndex = msState().prevFocus || 0;
+    render();
+    try {
+      const res = await run();
+      if (msFailed(res)) msToastError(res || "");
+    } catch (err) {
+      msToastError(err);
+    }
+  }
+
+  function msFlashFocused() {
+    const el = getFocusableItems()[state.focusIndex];
+    const hwnd = el?.dataset?.msWin;
+    if (!hwnd) return;
+    rpc("msFlashWindow", { hwnd })
+      .then((res) => { if (msFailed(res)) { showToast(msErrorText(res || ""), "error"); if (msErrorCode(res) === "WindowGone") msReload(true); } })
+      .catch((err) => showToast(msErrorText(err), "error"));
+  }
+
+  function msRefreshNow() {
+    msReload(false);
+    showToast("已刷新", "info");
+  }
+
+  // 返回 true 表示已消费 B
+  function msHandleBack() {
+    return IS_GAMEBAR && state.qamTab === "screens" && msCloseSheet();
+  }
+
+  function bindGamebarScreensEvents() {
+    const ms = msState();
+    const on = (sel, fn) => document.querySelectorAll(sel).forEach((el) => el.addEventListener("click", () => fn(el)));
+    on("[data-ms-refresh]", () => { ms.loaded = false; ms.error = ""; render(); });
+    on("[data-ms-display]", (el) => {
+      ms.selectedDisplayId = el.dataset.msDisplay;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-win]", (el) => {
+      const w = ms.windows.find((x) => x.hwnd === el.dataset.msWin);
+      if (!w) return;
+      ms.mode = "keep";
+      ms.remember = false;
+      ms.losslessAfterMove = false;
+      msOpenSheet({ type: "move", win: w, target: (ms.displays.find((d) => d.id !== w.displayId) || {}).id || "", rule: false });
+    });
+    on("[data-ms-target]", (el) => {
+      ms.sheet.target = el.dataset.msTarget;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-mode]", (el) => {
+      ms.mode = el.dataset.msMode;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-remember]", () => {
+      ms.remember = !ms.remember;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-lossless]", () => {
+      ms.losslessAfterMove = !ms.losslessAfterMove;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
+    on("[data-ms-cancel]", () => msCloseSheet());
+    on("[data-ms-settings]", () => { msCloseSheet(); rpc("showConsole", { tab: "controls" }).catch(() => {}); });
+    on("[data-ms-confirm]", () => {
+      if (ms.sheet?.type === "move") msDoMove();
+      else msDoConfirm();
+    });
+    on("[data-ms-newrule]", () => msOpenSheet({ type: "pick" }));
+    on("[data-ms-pick]", (el) => {
+      const w = ms.windows.find((x) => x.hwnd === el.dataset.msPick);
+      if (!w) return;
+      ms.mode = "keep";
+      ms.sheet = { type: "move", win: w, process: w.process || w.title, target: "", rule: true };
+      state.focusIndex = 0;
+      render();
+    });
+    on("[data-ms-rule-toggle]", async (el) => {
+      const r = ms.rules.find((x) => x.id === el.dataset.msRuleToggle);
+      if (!r) return;
+      try {
+        const res = await rpc("msSaveRule", { rule: { id: r.id, processName: r.process, titleContains: r.title || null, displayId: r.displayId, displayName: r.displayName, mode: r.mode, enabled: !r.enabled } });
+        if (msFailed(res)) { msToastError(res || ""); return; }
+        r.enabled = !r.enabled;
+        const idx = state.focusIndex;
+        render();
+        state.focusIndex = idx;
+        applySpatialFocus();
+      } catch (err) {
+        msToastError(err);
+      }
+    });
+    on("[data-ms-rule-del]", (el) => {
+      const r = ms.rules.find((x) => x.id === el.dataset.msRuleDel);
+      if (!r) return;
+      msOpenSheet({
+        type: "confirm", title: "删除规则", text: `删除「${r.process}」的自动放置规则？`, confirm: "删除",
+        run: async () => {
+          const res = await rpc("msDeleteRule", { id: r.id });
+          if (msFailed(res)) return res;
+          showToast("规则已删除", "success");
+          await msReload(true);
+        }
+      });
+    });
+    on("[data-ms-extend]", () => msOpenSheet({
+      type: "confirm", title: "切换为扩展模式", text: "屏幕可能会闪烁几秒，窗口位置也可能变化。要继续吗？", confirm: "切换为扩展",
+      run: async () => {
+        const res = await rpc("msSetTopologyExtend");
+        if (msFailed(res)) return res;
+        showToast("正在切换为扩展模式…", "info");
+      }
+    }));
+  }
+
+  function handleMsRuleApplied(data) {
+    if (!data) return;
+    const name = data.processName || "";
+    if (data.ok === false) {
+      showToast(`自动规则未能生效${name ? `（${name}）` : ""}：${msErrorText(data)}`, "error");
+    } else {
+      const d = msDisplayById(data.displayId);
+      showToast(`已按规则把 ${name} 放到${d ? `屏幕 ${d.index}` : "指定屏幕"}`, "success");
+    }
+    if (IS_GAMEBAR && state.qamTab === "screens") msReload(true);
+  }
+
   function renderQamView() {
+    if (!IS_GAMEBAR) return renderQamViewInner();
+    if (state.qamTab === "home") return renderGamebarHome();
+    const title = GB_PAGE_TITLES[state.qamTab] || "";
+    const body = state.qamTab === "screens" ? renderGamebarScreens() : renderQamViewInner();
+    return `
+      <div class="gb-detail">
+        <div class="gb-detail-head">
+          <button class="gb-back" data-gb-back="true" data-focusable="true">${gbIcon("back")}<span>首页</span></button>
+          <strong class="gb-detail-title">${title}</strong>
+        </div>
+        <div class="gb-detail-body">${body}</div>
+      </div>
+    `;
+  }
+
+  function bindGamebarEvents() {
+    document.querySelectorAll("[data-gb-go]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.qamTab = el.dataset.gbGo;
+        state.activePluginId = null;
+        state.qamOptiSubView = "tune";
+        state.focusIndex = 0;
+        render();
+        if (state.qamTab === "screens") msReload(true);
+      });
+    });
+    document.querySelectorAll("[data-gb-back]").forEach((el) => {
+      el.addEventListener("click", () => gamebarGoHome());
+    });
+    if (state.qamTab === "screens") bindGamebarScreensEvents();
+    document.querySelector("[data-gb-console]")?.addEventListener("click", () => rpc("showConsole").catch(() => {}));
+    document.querySelector("[data-lossless-probe]")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn) btn.disabled = true;
+      showToast("正在采集 Lossless Scaling 探针…", "info");
+      try {
+        const res = await rpc("runLosslessProbe", { openIssue: true }, 12000);
+        if (res?.openedIssue) {
+          showToast("探针报告已复制到剪贴板并打开 GitHub 上报页", "success");
+        } else {
+          showToast(res?.savedPath ? "探针报告已保存到桌面并复制到剪贴板" : "探针报告已复制到剪贴板", "success");
+        }
+      } catch (err) {
+        showToast(err?.message || "探针采集失败", "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+    document.querySelector("[data-gb-acc]")?.addEventListener("click", async () => {
+      try {
+        const res = await rpc("armouryCrate", { action: "launch" });
+        if (!res?.launched) showToast("未找到 Armoury Crate SE", "error");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+    document.querySelector("[data-ls-toggle]")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn) btn.disabled = true;
+      const cur = state.losslessStatus || state.snapshot?.lossless;
+      showToast(cur?.scaling ? "正在关闭 Lossless 缩放…" : "正在触发 Lossless 缩放…", "info");
+      try {
+        const res = await rpc("lsToggle", {}, 15000);
+        if (res?.status) state.losslessStatus = res.status;
+        if (!res?.ok) {
+          showToast(res?.message || "Lossless Scaling 触发失败", "error");
+        } else if (res.action === "stopped") {
+          showToast("已关闭 Lossless 缩放", "success");
+        } else if (res.action === "launched_and_started") {
+          showToast(`已启动并开启 Lossless 缩放 (${res.status?.hotkeyText || "Ctrl+Alt+S"})`, "success");
+        } else {
+          showToast(`已开启 Lossless 缩放 (${res.status?.hotkeyText || "Ctrl+Alt+S"})`, "success");
+        }
+        if (IS_GAMEBAR && state.qamTab === "home") render();
+      } catch (err) {
+        showToast(err?.message || "Lossless Scaling 调用失败", "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
+  function gamebarGoHome() {
+    state.qamTab = "home";
+    state.activePluginId = null;
+    state.qamOptiSubView = "tune";
+    state.focusIndex = 0;
+    render();
+  }
+
+  // ---- Game Bar「超分插帧」分组渲染（超分 / 插帧 / 帧率上限 / 垂直同步，各带标题） ----
+  function gbNothingToInject(cfg) {
+    return (cfg.srMode || "fsr4_int8") === "native" && (cfg.fgType || "xefg") === "nofg";
+  }
+
+  function gbInjectSummary(cfg) {
+    if (gbNothingToInject(cfg)) return "超分和插帧都已关闭，无需注入";
+    const srNames = { fsr4_int8: "FSR4", fsr4_int8_lite: "FSR4 Lite", xess: "XeSS", fsr31: "FSR3.1", fsr3: "FSR3.1" };
+    const fgType = cfg.fgType || "xefg";
+    const srOn = (cfg.srMode || "fsr4_int8") !== "native";
+    const fgOn = fgType !== "nofg";
+    let fgName = "";
+    if (fgType === "xefg") {
+      const mult = Math.min(4, Math.max(2, Number(cfg.xeFgMultiplier) || 2));
+      fgName = `XeFG ${mult}X`;
+      if (cfg.xeFgDynamicMfg) {
+        const t = Number(cfg.xeFgDynamicTargetFps) || 0;
+        fgName += t >= 10 ? `（DMFG ${t}）` : "（DMFG 自动）";
+      }
+    } else if (fgType === "optifg") {
+      fgName = "OptiFG";
+    } else {
+      fgName = fgType;
+    }
+    const srName = srNames[cfg.srMode] || cfg.srMode;
+    let head;
+    if (srOn && fgOn) head = `${srName} 超分 + ${fgName}`;
+    else if (srOn) head = `仅超分（${srName}）`;
+    else head = `仅插帧（${fgName}）`;
+    const cap = Number(cfg.framerateLimit) > 0 ? `${cfg.framerateLimit} 帧` : "不限帧";
+    const vs = { on: "防撕裂", auto: "跟随游戏", off: "垂直同步关闭" }[cfg.vsyncMode || "on"] || "防撕裂";
+    return `将注入：${head} · ${cap} · ${vs}`;
+  }
+
+  // 分段按钮：offValue 命中且被选中时用灰色，其它选中项用红色
+  function renderGbSeg(attr, options, current, offValue = null) {
+    return `
+      <div class="gb-seg">
+        ${options.map((o) => {
+          const on = String(current) === String(o.value);
+          const off = on && offValue !== null && String(o.value) === String(offValue);
+          return `<button class="gb-seg-btn ${on ? "is-on" : ""} ${off ? "is-off" : ""}" ${attr}="${esc(o.value)}" role="radio" aria-checked="${on}" data-focusable="true">${esc(o.label)}</button>`;
+        }).join("")}
+      </div>`;
+  }
+
+  function renderGbGroup(title, hint, body, extraClass = "") {
+    return `
+      <div class="gb-opti-group ${extraClass}">
+        <div class="gb-opti-head"><strong class="gb-opti-title">${esc(title)}</strong>${hint ? `<span class="gb-opti-hint">${esc(hint)}</span>` : ""}</div>
+        ${body}
+      </div>`;
+  }
+
+  function renderGbOptiGroups(cfg) {
+    const sr = cfg.srMode || "fsr4_int8";
+    const fg = cfg.fgType || "xefg";
+    const mult = Math.min(4, Math.max(2, Number(cfg.xeFgMultiplier) || 2));
+    const dmfg = !!cfg.xeFgDynamicMfg;
+    const dmfgTarget = (Number(cfg.xeFgDynamicTargetFps) || 0) >= 10 ? Number(cfg.xeFgDynamicTargetFps) : 0;
+
+    const srGroup = renderGbGroup("① 超分辨率",
+      sr === "native" ? "已关闭 · 原生分辨率渲染" : "降低渲染分辨率再放大，提帧",
+      renderGbSeg("data-sr-mode", [
+        { value: "native", label: "关闭" },
+        { value: "fsr4_int8", label: "FSR4" },
+        { value: "fsr4_int8_lite", label: "FSR4 Lite" },
+        { value: "xess", label: "XeSS" },
+        { value: "fsr31", label: "FSR3.1" }
+      ], sr, "native"));
+
+    const fgSub = fg === "xefg" ? `
+      <div class="gb-opti-sub">
+        ${renderGbGroup("插帧倍率", "", renderGbSeg("data-xefg-mult", [
+          { value: "2", label: "2X" }, { value: "3", label: "3X" }, { value: "4", label: "4X" }
+        ], String(mult)), "is-sub")}
+        <div class="gb-opti-group is-sub">
+          <div class="gb-opti-switch-row">
+            <div class="gb-opti-switch-copy">
+              <strong class="gb-opti-title">动态多帧 DMFG</strong>
+              <span class="gb-opti-hint">按目标帧率自动在 1X–${mult}X 间切换</span>
+            </div>
+            ${renderSwitch("swXeFgDmfg", dmfg)}
+          </div>
+        </div>
+        ${dmfg ? renderGbGroup("DMFG 目标帧率", "", renderGbSeg("data-xefg-dmfg-fps", [
+          { value: "0", label: "自动" }, { value: "60", label: "60" }, { value: "90", label: "90" }, { value: "120", label: "120" }
+        ], String(dmfgTarget)), "is-sub") : ""}
+      </div>` : "";
+
+    const fgGroup = renderGbGroup("② 帧生成（插帧）", "在真实帧之间补帧",
+      renderGbSeg("data-fg-type", [
+        { value: "nofg", label: "关闭" },
+        { value: "xefg", label: "XeFG" },
+        { value: "optifg", label: "OptiFG" }
+      ], fg, "nofg") + fgSub);
+
+    const capGroup = renderGbGroup("③ 帧率上限", "",
+      renderGbSeg("data-fps-limit", [
+        { value: "0", label: "不限" }, { value: "60", label: "60" }, { value: "90", label: "90" }, { value: "116", label: "116" }
+      ], String(cfg.framerateLimit || 0)));
+
+    const vsyncGroup = renderGbGroup("④ 垂直同步", "",
+      renderGbSeg("data-vsync-mode", [
+        { value: "on", label: "防撕裂" }, { value: "auto", label: "跟随游戏" }, { value: "off", label: "关闭" }
+      ], cfg.vsyncMode || "on"));
+
+    return `
+      <div class="gb-opti-card">${srGroup}${fgGroup}</div>
+      <div class="gb-opti-card">${capGroup}${vsyncGroup}</div>`;
+  }
+
+  function renderQamViewInner() {
     const snap = state.snapshot || {};
     const sys = snap.systemControl || {};
     const hw = sys.hardwareService || {};
@@ -4924,7 +6009,11 @@
     const volSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`;
 
     if (state.qamTab === "handheld") {
+      const powerCtl = isPowerControlEnabled();
       const curTdp = settings.currentTdpWatts || 40;
+      const qamTargetText = powerCtl
+        ? ` / ${curTdp}W`
+        : (hw.hwStapmLimitWatts != null ? ` / ${Math.round(hw.hwStapmLimitWatts)}W` : "");
       const customPresets = (settings.customTdpPresets && settings.customTdpPresets.length)
         ? settings.customTdpPresets
         : [10, 15, 20, 25, 30, 45, 60];
@@ -4954,12 +6043,12 @@
       return `
         <div class="qam-body qam-zero-scroll">
           <div class="qam-live-ribbon">
-            <span id="qamRibbonLeft" style="color:var(--text-primary);">${sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : ""}APU ${apuStr} / ${curTdp}W</span>
+            <span id="qamRibbonLeft" style="color:var(--text-primary);">${sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : ""}APU ${apuStr}${qamTargetText}</span>
             <span id="qamRibbonRight" style="color:var(--text-secondary);">C${sys.cpuTempC || "--"}°/G${sys.gpuTempC || "--"}° · ${rpm}R</span>
           </div>
 
           ${!hw.serviceRunning ? `
-            <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" style="width:100%;" data-focusable="true">一键启用 TDP / 风扇直控</button>
+            <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" style="width:100%;" data-focusable="true">${powerCtl ? "一键启用 TDP / 风扇直控" : "启用硬件读数"}</button>
           ` : !hw.smuReady ? `
             <div style="display:flex;gap:6px;width:100%;">
               <button id="btnInstallHwSvc" class="btn btn-sm btn-primary" style="flex:1;" data-focusable="true">重试启动 PawnIO 驱动</button>
@@ -4967,6 +6056,7 @@
             </div>
           ` : ""}
 
+${powerCtl ? `
           <!-- 1. TDP Power Slider -->
           <div class="qam-section compact-pad">
             <div class="qam-section-title">
@@ -4984,6 +6074,7 @@
               <button id="btnTdpInc" class="step-btn qam-step" data-focusable="true">+1W</button>
             </div>
           </div>
+` : ""}
 
           <!-- 2. Active Running Game Instant Binding -->
           ${runningNow && gamePerf ? `
@@ -4993,11 +6084,13 @@
                 ${renderSwitch("swGamePerfEnabled", !!gamePerf.enabled)}
               </div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;">
+                ${powerCtl ? `
                 <div class="bento-inline-stepper">
                   <button id="btnGamePerfTdpDec" class="step-btn" data-focusable="true">−</button>
                   <span>${gamePerf.tdpWatts || curTdp}W</span>
                   <button id="btnGamePerfTdpInc" class="step-btn" data-focusable="true">+</button>
                 </div>
+                ` : ""}
                 ${renderSegmented("data-game-perf-hz", [
                   { value: "0", label: "跟随全局" },
                   { value: "60", label: "60Hz" },
@@ -5053,6 +6146,7 @@
               </div>
             </div>
 
+${powerCtl ? `
             <div class="qam-labeled-row">
               <span class="qam-row-label">CPU 睿频</span>
               ${renderSegmented("data-cpu-boost", [
@@ -5090,6 +6184,7 @@
                 <button id="btnFanPctInc" class="step-btn qam-step" data-focusable="true">+5%</button>
               </div>
             ` : ""}
+` : `<div class="qam-labeled-row">${renderPowerManagedNote("qam-note")}</div>`}
           </div>
 
           <!-- 5. Handheld Quick Actions (Game Fridge + Task Manager + Custom Apps) -->
@@ -5110,6 +6205,12 @@
             `).join("")}
             <button class="custom-app-chip is-manage" data-open-custom-apps="true" data-focusable="true">${svgIcon("customapp")}<span>${customApps.length > 0 ? "管理" : "+ 自定义程序"}</span></button>
           </div>
+          ${IS_GAMEBAR ? `
+            <div class="gb-console-foot">
+              <button class="btn btn-sm" data-lossless-probe="true" data-focusable="true">上报 Lossless 探针</button>
+              <button class="btn btn-sm" data-gb-console="true" data-focusable="true">打开桌面主控台窗口</button>
+            </div>
+          ` : ""}
         </div>
       `;
     }
@@ -5155,6 +6256,7 @@
             </div>
           </div>
 
+          ${isPowerControlEnabled() ? `
           <div class="qam-section">
             <div class="qam-section-title"><span>CPU 睿频与定速风扇</span></div>
             <div style="display:flex;flex-direction:column;gap:7px;">
@@ -5173,6 +6275,7 @@
               ` : ""}
             </div>
           </div>
+          ` : ""}
 
           <div class="qam-section">
             <div class="qam-section-title"><span>60s 功耗与负载曲线</span></div>
@@ -5335,14 +6438,33 @@
               <span class="cw-row-title">切换鼠标键呼出侧栏</span>
               ${renderSwitch("swInterceptMenuBtn", physicalMenuQam)}
             </div>
+            ${(() => {
+              const qamButtons = settings.qamGamepadCombo?.buttons || [];
+              return `
+              <div class="cw-row qam-compact-row gb-qam-combo-row">
+                <div class="gb-qam-combo-head">
+                  <span class="cw-row-title">快捷侧栏（手柄组合键触发）</span>
+                  <button class="btn btn-sm" data-open-qam-sidebar="true" data-focusable="true">立即呼出</button>
+                </div>
+                <div class="gb-qam-combo-bar">
+                  <div class="gb-qam-combo-keys">${renderKeycaps(qamButtons)}</div>
+                  <div class="gb-qam-combo-btns">
+                    <button id="btnRecordQamCombo" class="btn btn-sm ${state.recordingTarget === "qam" ? "btn-primary" : ""}" data-focusable="true">${state.recordingTarget === "qam" ? "请按键..." : "录制组合键"}</button>
+                    <button id="btnClearQamCombo" class="btn btn-sm" data-focusable="true" ${qamButtons.length === 0 ? "disabled" : ""}>清除</button>
+                  </div>
+                </div>
+              </div>`;
+            })()}
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">机身键盘键呼出屏幕键盘</span>
               ${renderSwitch("swInterceptOsk", interceptOsk)}
             </div>
+            ${renderPowerControlSwitchRow(true)}
+            ${isPowerControlEnabled() ? `
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">插拔电自动切功耗 (${settings.batteryTdpWatts || 25}W / ${settings.acTdpWatts || 55}W)</span>
               ${renderSwitch("swPowerLinkage", !!settings.powerLinkageEnabled)}
-            </div>
+            </div>` : ""}
             ${!snap.isElevated ? `
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">管理员权限运行</span>
@@ -5434,8 +6556,8 @@
           </div>
           <span style="font-size:11px;color:var(--text-secondary);">${esc(statusText)}</span>
           <div style="display:flex;gap:6px;margin-top:4px;">
-            <button class="pill-btn small" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
-            <button class="pill-btn small" data-quick-game-scene="act" data-focusable="true">25W 动作</button>
+            ${isPowerControlEnabled() ? `<button class="pill-btn small" data-quick-game-scene="vn" data-focusable="true">10W 省电</button>
+            <button class="pill-btn small" data-quick-game-scene="act" data-focusable="true">25W 动作</button>` : ""}
             <button id="btnQamOpenGamePicker" class="btn btn-sm" style="flex:1;justify-content:space-between;" data-focusable="true">
               <span>切换 (${games.length})</span>
               <span>▸</span>
@@ -5445,10 +6567,12 @@
 
         ${renderMissingComponentsCard(cfg, true)}
 
+        ${IS_GAMEBAR ? renderGbOptiGroups(cfg) : `
         <div class="qam-section">
           <div class="qam-section-title"><span>超分与插帧参数</span></div>
           <div style="display:flex;flex-direction:column;gap:7px;">
             ${renderSegmented("data-sr-mode", [
+              { value: "native", label: "关闭" },
               { value: "fsr4_int8", label: "FSR4" },
               { value: "fsr4_int8_lite", label: "4 Lite" },
               { value: "xess", label: "XeSS" },
@@ -5488,9 +6612,11 @@
             ], cfg.vsyncMode || "on", "compact")}
           </div>
         </div>
+        `}
 
         <div style="display:flex;flex-direction:column;gap:7px;">
-          <button id="btnInject" class="btn btn-primary" data-focusable="true" ${!active || state.busy ? "disabled" : ""}>
+          ${IS_GAMEBAR ? `<div class="gb-opti-summary ${gbNothingToInject(cfg) ? "is-empty" : ""}" id="gbOptiSummary">${esc(gbInjectSummary(cfg))}</div>` : ""}
+          <button id="btnInject" class="btn btn-primary" data-focusable="true" ${!active || state.busy || (IS_GAMEBAR && gbNothingToInject(cfg)) ? "disabled" : ""}>
             ${svgIcon("bolt")}
             <span>${inj?.isInjected ? "应用参数并重新注入" : "一键注入推荐配置"}</span>
           </button>
@@ -5514,6 +6640,31 @@
   function renderFooterLegend() {
     const legend = document.getElementById("gamepadLegend");
     if (!legend) return;
+
+    if (IS_GAMEBAR) {
+      const sys = state.snapshot?.systemControl || {};
+      const apu = sys.apuPowerWatts != null ? `${sys.apuPowerWatts.toFixed(1)}W` : "--W";
+      const temp = sys.cpuTempC ? `${sys.cpuTempC}°C` : "--°C";
+      if (state.qamTab === "screens") {
+        legend.innerHTML = `
+        <div class="legend-group">
+          <span class="legend-item"><span class="gp-btn-glyph a">A</span>${msState().sheet ? "确认" : "分配"}</span>
+          <span class="legend-item"><span class="gp-btn-glyph x">X</span>定位</span>
+          <span class="legend-item"><span class="gp-btn-glyph y">Y</span>刷新</span>
+          <span class="legend-item"><span class="gp-btn-glyph b">B</span>${msState().sheet ? "关闭" : "返回"}</span>
+        </div>`;
+        return;
+      }
+      legend.innerHTML = state.qamTab === "home" ? "" : `
+        <div class="legend-group"><span id="gbLegendStat">APU ${apu} · ${temp}</span></div>
+        <div class="legend-group">
+          <span class="legend-item"><span class="gp-btn-glyph a">A</span>进入</span>
+          <span class="legend-item"><span class="gp-btn-glyph b">B</span>返回</span>
+          <span class="legend-item"><span class="keycap-pill">LB/RB</span>切换</span>
+        </div>
+      `;
+      return;
+    }
 
     if (IS_QAM) {
       const inGamePicker = state.qamTab === "opti" && state.qamOptiSubView === "games";
@@ -5547,7 +6698,7 @@
         <span class="legend-item"><span class="keycap-pill" style="height:18px;font-size:10px;">LB/RB</span>切换分页</span>
       </div>
       <div class="legend-group" style="color:var(--text-muted);font-size:11px;">
-        <span>TDP 设定: ${settings.currentTdpWatts || 45}W · 风扇: ${esc(formatFanModeLabel(settings.fanMode))}</span>
+        ${isPowerControlEnabled() ? `<span>TDP 设定: ${settings.currentTdpWatts || 45}W · 风扇: ${esc(formatFanModeLabel(settings.fanMode))}</span>` : ""}
         <span>${inspectTarget ? (runningNow ? `正在运行: ${esc(runningNow.title)}` : `超分目标: ${esc(inspectTarget.title)}`) : "状态: 桌面待命"}</span>
       </div>
     `;
@@ -5566,7 +6717,7 @@
 
     const rail = document.getElementById("qamRail");
     if (rail) {
-      rail.classList.toggle("hidden", !IS_QAM);
+      rail.classList.toggle("hidden", !IS_QAM || IS_GAMEBAR);
       rail.querySelectorAll(".qam-rail-btn").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.qamTab === state.qamTab);
       });
@@ -5671,6 +6822,7 @@
     localizeSubtree(document.getElementById("gamepadLegend"));
     window.HD_I18N?.localizeChrome();
     bindViewEvents();
+    if (IS_GAMEBAR) bindGamebarEvents();
     bindPluginViewEvents();
     syncGyroLivePolling();
     applySpatialFocus(false);
@@ -5825,6 +6977,7 @@
             <button id="btnPluginFrameReload" class="btn btn-sm" data-focusable="true">重载</button>
           </div>
         </div>
+        ${IS_GAMEBAR ? renderGameBarPluginFallback(plugin) : `
         <iframe
           id="activePluginFrame"
           class="plugin-iframe"
@@ -5833,10 +6986,33 @@
           sandbox="allow-scripts allow-forms"
           src="${esc(buildPluginIframeSrc(plugin))}"
           title="${esc(plugin.name)}">
-        </iframe>
+        </iframe>`}
       </div>
     `;
   }
+
+  // 小组件是 UWP 沙箱进程，读不到 %LOCALAPPDATA%\AllyDeck\plugins 里的插件页面文件，
+  // 插件 iframe 无法加载：先降级为提示，引导到主控台打开。
+  function renderGameBarPluginFallback(plugin) {
+    return `
+      <div class="hh-card gamebar-plugin-fallback" style="margin:12px;padding:16px;display:flex;flex-direction:column;gap:10px;align-items:flex-start;">
+        <strong>请在主控台中打开</strong>
+        <span class="cw-row-sub">插件「${esc(plugin.name)}」的页面暂时无法在 Game Bar 小组件里显示，请在 AllyDeck 主控台中使用。</span>
+        <button class="btn btn-sm btn-primary" data-gamebar-open-console="${esc(plugin.id)}" data-focusable="true">打开主控台</button>
+      </div>
+    `;
+  }
+
+  document.addEventListener("click", async (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-gamebar-open-console]") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    try {
+      await rpc("showConsole", { tab: "plugins" });
+    } catch (err) {
+      showToast(err.message || "无法打开主控台", "error");
+    }
+  });
 
   async function ensurePluginStoreLoaded(force = false) {
     if (state.pluginStoreLoading) return;
@@ -6313,6 +7489,47 @@
     } catch (err) {
       showToast(err.message, "error");
     }
+  }
+
+  async function setPowerAndFanControl(enabled) {
+    try {
+      const res = await rpc("setPowerAndFanControl", { enabled });
+      if (res?.message) showToast(res.message, enabled ? "success" : "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function openPowerControlConfirmModal() {
+    const modal = document.getElementById("modalBackdrop");
+    const title = document.getElementById("modalTitle");
+    const sub = document.getElementById("modalSubtitle");
+    const body = document.getElementById("modalBody");
+    if (!modal || !title || !sub || !body) return;
+    title.textContent = "由 AllyDeck 管理功耗与风扇";
+    sub.textContent = "";
+    body.innerHTML = `
+      <div class="power-control-confirm">
+        <p class="plugin-detail-desc">开启后 AllyDeck 会按自己的设置调节 TDP、风扇和稳帧省电，可能与 Armoury Crate 的设置互相覆盖。建议同时只用一个程序管理功耗与风扇。</p>
+        <div class="modal-actions" style="margin-top:12px;">
+          <button id="btnPowerControlConfirm" class="btn btn-primary" data-focusable="true">确认开启</button>
+          <button id="btnPowerControlCancel" class="btn" data-focusable="true">取消</button>
+        </div>
+      </div>
+    `;
+    modal.classList.remove("hidden");
+    localizeSubtree(modal);
+    const modalItems = getFocusableItems();
+    state.focusIndex = Math.max(0, modalItems.indexOf(document.getElementById("btnPowerControlConfirm")));
+    applySpatialFocus();
+    document.getElementById("btnPowerControlCancel")?.addEventListener("click", () => {
+      modal.classList.add("hidden");
+      applySpatialFocus();
+    });
+    document.getElementById("btnPowerControlConfirm")?.addEventListener("click", async () => {
+      modal.classList.add("hidden");
+      await setPowerAndFanControl(true);
+    });
   }
 
   function openPluginDetailModal(item) {
@@ -6875,6 +8092,7 @@
   }
 
   function updateTdpUiImmediate(watts) {
+    if (!isPowerControlEnabled()) return;
     const w = Math.max(8, Math.min(120, Math.round(Number(watts) || 40)));
     if (state.snapshot?.settings) {
       state.snapshot.settings.currentTdpWatts = w;
@@ -8424,6 +9642,37 @@
       const s = state.snapshot.settings;
       await rpc("saveSettings", { ...s, launchAtWindowsStartup: !s.launchAtWindowsStartup });
     });
+    document.querySelectorAll("[data-open-power-control-setting]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (IS_QAM) {
+          state.qamTab = "controls";
+          state.focusIndex = 0;
+          render();
+        } else {
+          navigateToSettings("system");
+        }
+      });
+    });
+    document.querySelectorAll("[data-power-owner]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const wantAllyDeck = el.dataset.powerOwner === "allydeck";
+        if (wantAllyDeck === isPowerControlEnabled()) return;
+        if (wantAllyDeck) openPowerControlConfirmModal();
+        else setPowerAndFanControl(false);
+      });
+    });
+    document.querySelectorAll("[data-open-qam-sidebar]").forEach((el) => {
+      el.addEventListener("click", () => {
+        rpc("toggleQam").catch((err) => showToast(err?.message || "呼出快捷侧栏失败", "error"));
+      });
+    });
+    document.getElementById("swPowerControl")?.addEventListener("click", () => {
+      if (isPowerControlEnabled()) {
+        setPowerAndFanControl(false);
+      } else {
+        openPowerControlConfirmModal();
+      }
+    });
     document.getElementById("swRunAsAdmin")?.addEventListener("click", async () => {
       const s = state.snapshot?.settings;
       if (!s) return;
@@ -8863,6 +10112,11 @@
       return;
     }
 
+    if (gbNothingToInject(state.config)) {
+      showToast("超分和插帧都已关闭，无需注入", "info");
+      return;
+    }
+
     const missing = getMissingComponentsForConfig(state.config);
     if (missing.hasMissingCore) {
       showToast("尚未安装 OptiScaler 超分内核，已为你打开「设置 → 组件与许可」", "warn");
@@ -8887,9 +10141,13 @@
         state._userModifiedConfig = false;
         syncConfigFromActiveGame(state.snapshot);
       }
-      showToast(res?.message || "注入完成", res?.success ? "success" : "error");
+      if (!res?.success && (res?.errorCode === "nothing_to_inject" || /nothing_to_inject/.test(`${res?.code || ""} ${res?.error || ""} ${res?.message || ""}`))) {
+        showToast("超分和插帧都已关闭，无需注入", "info");
+      } else {
+        showToast(res?.message || "注入完成", res?.success ? "success" : "error");
+      }
     } catch (err) {
-      showToast(err.message, "error");
+      showToast(/nothing_to_inject/.test(err.message || "") ? "超分和插帧都已关闭，无需注入" : err.message, /nothing_to_inject/.test(err.message || "") ? "info" : "error");
     } finally {
       state.busy = false;
       render();
@@ -9291,7 +10549,8 @@
   // ---------------- Spatial Controller & Keyboard Navigation ----------------
   function getFocusableItems() {
     const modal = document.getElementById("modalBackdrop");
-    const root = modal && !modal.classList.contains("hidden") ? modal : document;
+    const gbSheet = IS_GAMEBAR ? document.getElementById("gbSheet") : null;
+    const root = gbSheet || (modal && !modal.classList.contains("hidden") ? modal : document);
     return Array.from(root.querySelectorAll('[data-focusable="true"]')).filter((el) => {
       if (el.disabled || el.offsetParent === null) return false;
       const rect = el.getBoundingClientRect();
@@ -9318,12 +10577,24 @@
     if (!items.length) return;
 
     const curr = items[state.focusIndex] || items[0];
+    if (curr.dataset?.vslider && (dir === "UP" || dir === "DOWN")) {
+      // 竖向滑条：上/下调节数值，左右才离开
+      const range = curr.querySelector("input[type=range]");
+      if (range && !range.disabled) {
+        const next = Number(range.value) + (dir === "UP" ? 5 : -5);
+        const v = Math.max(Number(range.min), Math.min(100, next));
+        range.value = String(v);
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+        range.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return;
+    }
     const cr = curr.getBoundingClientRect();
     const cx = cr.left + cr.width / 2;
     const cy = cr.top + cr.height / 2;
 
     if (dir === "UP" || dir === "DOWN") {
-      const inQamBody = IS_QAM && cx > 52;
+      const inQamBody = IS_QAM && !IS_GAMEBAR && cx > 52;
       const candidates = [];
       items.forEach((cand, idx) => {
         if (idx === state.focusIndex) return;
@@ -9411,6 +10682,7 @@
         break;
       }
       case "B":
+        if (msHandleBack()) break;
         if (modalOpen) {
           if (state.backModal.open) {
             cleanupBackModal();
@@ -9440,23 +10712,32 @@
           state.qamOptiSubView = "tune";
           state.focusIndex = 0;
           render();
+        } else if (IS_GAMEBAR) {
+          if (state.qamTab !== "home") gamebarGoHome();
         } else if (IS_QAM) {
           rpc("hideQam");
         }
         break;
       case "X":
+        if (IS_GAMEBAR && state.qamTab === "screens") { if (!msState().sheet) msFlashFocused(); break; }
         if (!modalOpen && ((state.tab === "opti" && state.optiSubTab === "tune") || (IS_QAM && state.qamTab === "opti"))) {
           executeInject(false);
         }
         break;
       case "Y":
+        if (IS_GAMEBAR && state.qamTab === "screens") { if (!msState().sheet) msRefreshNow(); break; }
         if (!modalOpen) rpc("sendInsertKey");
         break;
       case "LB":
       case "RB":
-        if (!modalOpen) {
+        if (!modalOpen && !(IS_GAMEBAR && msState().sheet)) {
           const step = action === "RB" ? 1 : -1;
-          if (IS_QAM) {
+          if (IS_GAMEBAR) {
+            if (!QAM_TABS.includes(state.qamTab)) break;
+            state.activePluginId = null;
+            state.qamTab = QAM_TABS[(QAM_TABS.indexOf(state.qamTab) + step + QAM_TABS.length) % QAM_TABS.length];
+            state.focusIndex = 0;
+          } else if (IS_QAM) {
             state.qamTab = QAM_TABS[(QAM_TABS.indexOf(state.qamTab) + step + QAM_TABS.length) % QAM_TABS.length];
             state.focusIndex = Math.max(0, QAM_TABS.indexOf(state.qamTab));
           } else {
@@ -9572,7 +10853,7 @@
 
         <div class="update-modal-footer">
           <button id="btnModalCheckAppUpdate" class="btn" data-focusable="true" ${state.appUpdateChecking ? "disabled" : ""}>${state.appUpdateChecking ? "检查中..." : "立即检查更新"}</button>
-          ${hasUpd && upd.downloadUrl ? `<button id="btnModalApplyAppUpdate" class="btn btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? "更新中..." : `一键下载并更新 v${esc(upd.latestVersion)}`}</button>` : ""}
+          ${hasUpd && upd.downloadUrl && canSelfUpdateApp() ? `<button id="btnModalApplyAppUpdate" class="btn btn-primary" data-focusable="true" ${prog ? "disabled" : ""}>${prog ? "更新中..." : `一键下载并更新 v${esc(upd.latestVersion)}`}</button>` : ""}
           <button id="btnModalOpenReleases" class="btn" data-focusable="true">前往 Release 页面 ↗</button>
         </div>
       </div>
@@ -10090,6 +11371,12 @@
   document.addEventListener("visibilitychange", () => syncGyroLivePolling());
 
   (async function boot() {
+    if (IS_GAMEBAR) {
+      rpc("armouryCrate", { action: "probe" })
+        .then((r) => { state.accAvailable = !!r?.available; if (state.qamTab === "home") render(); })
+        .catch(() => {});
+      msRefreshForeground();
+    }
     try {
       const snap = await rpc("getSnapshot");
       applySnapshot(snap);

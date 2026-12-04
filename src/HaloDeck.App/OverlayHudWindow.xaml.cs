@@ -3,6 +3,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using HaloDeck.App.Native;
 using HaloDeck.Core.Models;
+using HaloDeck.Core.Services;
 
 namespace HaloDeck.App;
 
@@ -176,9 +177,12 @@ public partial class OverlayHudWindow : Window
                 _ => $"{sys.BatteryPercent}% (-{sys.SystemDrawWatts:F1}W{(etaShort != "" ? $" · {etaShort}" : "")})"
             };
 
-        int shownTargetWatts = sys.HardwareService.ServiceRunning && sys.HardwareService.AppliedTdpWatts > 0
-            ? sys.HardwareService.AppliedTdpWatts
-            : targetTdpWatts;
+        int shownTargetWatts = AllyDeckFeatureScope.ResolveOsdTargetWatts(
+            sys.HardwareService.ServiceRunning,
+            sys.HardwareService.AppliedTdpWatts,
+            sys.HardwareService.HwStapmLimitWatts,
+            targetTdpWatts);
+        string targetSuffix = shownTargetWatts > 0 ? $"/{shownTargetWatts}W" : "W";
 
         if (_level == 1)
         {
@@ -204,7 +208,7 @@ public partial class OverlayHudWindow : Window
                 : "";
             double vramGb = sys.VramUsedMb / 1024.0;
             CompactLineText.Text =
-                $"{fpsPart}APU {sys.ApuPowerWatts}W/{shownTargetWatts}W | GPU {sys.GpuUsagePercent}% {sys.GpuTempC}°C VRAM {vramGb:F1}G | CPU {sys.CpuUsagePercent}% {sys.CpuTempC}°C{fanPart} | {batStr}";
+                $"{fpsPart}APU {sys.ApuPowerWatts}{targetSuffix} | GPU {sys.GpuUsagePercent}% {sys.GpuTempC}°C VRAM {vramGb:F1}G | CPU {sys.CpuUsagePercent}% {sys.CpuTempC}°C{fanPart} | {batStr}";
         }
         else
         {
@@ -226,7 +230,7 @@ public partial class OverlayHudWindow : Window
                 ? $"帧率: {sys.CurrentFps} FPS ({sys.FrameTimeMs:F1} ms)"
                 : (sys.HardwareService.DaemonVersion >= 3 ? "帧率: 待检测 DX/全屏渲染" : "帧率: 升级硬件服务 v3 解锁");
 
-            string smuBadge = sys.HardwareService.SmuReady ? $" (设定 {shownTargetWatts}W)" : "";
+            string smuBadge = sys.HardwareService.SmuReady && shownTargetWatts > 0 ? $" (设定 {shownTargetWatts}W)" : "";
             ApuLineText.Text = $"APU: {sys.ApuPowerWatts} W{smuBadge}";
             GpuLineText.Text = $"GPU: {sys.GpuUsagePercent}% · {sys.GfxClockMhz} MHz · {sys.GpuTempC}°C";
             CpuLineText.Text = $"CPU: {sys.CpuUsagePercent}% · {sys.CpuClockMhz} MHz · {sys.CpuTempC}°C";

@@ -22,6 +22,11 @@ public sealed class AppUpdateInfo
     public long AssetSizeBytes { get; set; }
     public bool IsPrerelease { get; set; }
     public bool HasUpdate { get; set; }
+    /// <summary>
+    /// 是否支持原地替换 exe 的一键更新。MSIX 打包运行时为 false：安装目录只读，
+    /// 只能提示用户去 Release 页面下载新的 .msix 覆盖安装。
+    /// </summary>
+    public bool SelfUpdateSupported { get; set; } = true;
     public string PublishedAt { get; set; } = string.Empty;
     public DateTimeOffset CheckedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -56,8 +61,12 @@ public sealed class AppUpdateService : IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
 
-    public AppUpdateService(HttpClient? httpClient = null)
+    /// <summary>当前运行方式是否允许原地自更新（MSIX 打包运行时为 false）。</summary>
+    public bool SelfUpdateSupported { get; }
+
+    public AppUpdateService(HttpClient? httpClient = null, bool? selfUpdateSupported = null)
     {
+        SelfUpdateSupported = selfUpdateSupported ?? !PackageIdentity.IsPackaged;
         if (httpClient is not null)
         {
             _http = httpClient;
@@ -77,6 +86,21 @@ public sealed class AppUpdateService : IDisposable
         bool includePrerelease = false,
         string? mirrorPrefix = null,
         CancellationToken ct = default)
+    {
+        var info = await CheckForUpdateCoreAsync(currentVersion, includePrerelease, mirrorPrefix, ct).ConfigureAwait(false);
+        info.SelfUpdateSupported = SelfUpdateSupported;
+        if (!SelfUpdateSupported && string.IsNullOrWhiteSpace(info.HtmlUrl))
+        {
+            info.HtmlUrl = ReleasesPageUrl;
+        }
+        return info;
+    }
+
+    private async Task<AppUpdateInfo> CheckForUpdateCoreAsync(
+        string currentVersion,
+        bool includePrerelease,
+        string? mirrorPrefix,
+        CancellationToken ct)
     {
         string normalizedCurrent = NormalizeVersionTag(currentVersion);
         var errors = new List<string>();
@@ -351,6 +375,10 @@ public sealed class AppUpdateService : IDisposable
         IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
+        if (!SelfUpdateSupported)
+        {
+            throw new InvalidOperationException("MSIX 安装版不支持原地更新，请前往 Release 页面下载新的 .msix 双击覆盖安装");
+        }
         if (info is null || !PluginRegistryClient.IsAllowedHttpsUrl(info.DownloadUrl))
         {
             throw new InvalidOperationException("该版本未提供有效的便携版下载链接，请前往 GitHub Releases 手动下载");

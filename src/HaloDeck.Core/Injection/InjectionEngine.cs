@@ -65,6 +65,11 @@ public sealed class InjectionEngine
         bool allowAntiCheatOverride = false,
         CancellationToken ct = default)
     {
+        if (PresetCatalog.IsNothingToInject(config))
+        {
+            return Task.FromResult(NothingToInject());
+        }
+
         return Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
@@ -472,6 +477,14 @@ public sealed class InjectionEngine
             };
         }, ct);
     }
+
+    /// <summary>Result for a config with SR off (native) and FG off (nofg): nothing for OptiScaler to do.</summary>
+    public static InjectionResult NothingToInject() => new()
+    {
+        Success = false,
+        ErrorCode = PresetCatalog.NothingToInjectErrorCode,
+        Message = "超分和插帧都已关闭，无需注入 OptiScaler。请至少开启其中一项。"
+    };
 
     public Task<InjectionResult> RestoreCleanAsync(GameEntry game, CancellationToken ct = default)
     {

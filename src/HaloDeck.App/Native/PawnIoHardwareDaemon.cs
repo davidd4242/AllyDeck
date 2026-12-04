@@ -88,6 +88,10 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
     private int _appliedSlowWatts = 45;
     private int _appliedFastWatts = 50;
     private bool _tdpLockActive;
+    // AllyDeck：客户端通过 set_power_control 同步“由 AllyDeck 管理功耗与风扇”开关。
+    // 默认 true 与 HaloDeck 原行为一致（服务本身只在收到写请求后才写硬件）；关闭后拒绝 set_tdp / set_fan，
+    // 并停止 TDP 锁回和风扇续写，但不回滚已经写入的数值。
+    private volatile bool _powerControlAllowed = true;
     private string _pmTableVersion = string.Empty;
     private double? _hwStapmLimitWatts;
     private double? _hwSlowLimitWatts;
@@ -264,7 +268,8 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
 
         lock (_hwLock)
         {
-            if (_ecReady && _ecHandle != 0)
+            // AllyDeck：开关关闭时风扇归 Armoury Crate 管，服务停止时也不写 EC
+            if (_powerControlAllowed && _ecReady && _ecHandle != 0)
             {
                 try
                 {
@@ -548,7 +553,7 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
                         {
                             _lastFanRpm = ReadFanRpmInternal();
 
-                            if (string.Equals(_fanMode, "auto", StringComparison.OrdinalIgnoreCase))
+                            if (!_powerControlAllowed || string.Equals(_fanMode, "auto", StringComparison.OrdinalIgnoreCase))
                             {
                                 return;
                             }
@@ -573,7 +578,7 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
                         });
                     }
 
-                    if (_tdpLockActive)
+                    if (_tdpLockActive && _powerControlAllowed)
                     {
                         TryEnsurePawnIoReadyLocked();
                         if (_smuReady && _smuHandle != 0)
@@ -658,6 +663,15 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
 
             case "set_tdp":
             {
+                if (!_powerControlAllowed)
+                {
+                    // 服务端同样拒绝写 SMU：开关关闭时即使有客户端发来 set_tdp 也不会和 Armoury Crate 抢设置
+                    var fpsBlocked = _fpsTracker?.GetCurrentFps(_lastTargetPid) ?? (0, 0.0, 0);
+                    lock (_hwLock)
+                    {
+                        return new { ok = false, error = HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, status = BuildStatusSnapshotLocked(fpsBlocked.Fps, fpsBlocked.FrameTimeMs, fpsBlocked.SourcePid) };
+                    }
+                }
                 int watts = Math.Clamp(root.GetProperty("watts").GetInt32(), MinTdpWatts, MaxTdpWatts);
                 int slowWatts = root.TryGetProperty("slowWatts", out var sp) && sp.ValueKind == JsonValueKind.Number
                     ? Math.Clamp(sp.GetInt32(), MinTdpWatts, MaxSlowWatts)
@@ -682,8 +696,33 @@ public sealed class PawnIoHardwareDaemon : ServiceBase
                 }
             }
 
+            case "set_power_control":
+            {
+                bool enabled = root.TryGetProperty("enabled", out var ep) && ep.ValueKind == JsonValueKind.True;
+                var fpsPc = _fpsTracker?.GetCurrentFps(_lastTargetPid) ?? (0, 0.0, 0);
+                lock (_hwLock)
+                {
+                    _powerControlAllowed = enabled;
+                    if (!enabled)
+                    {
+                        // 交还给 Armoury Crate：停止锁回与风扇续写，不写任何寄存器（不回滚）
+                        _tdpLockActive = false;
+                        _fanMode = "auto";
+                    }
+                    return new { ok = true, error = string.Empty, status = BuildStatusSnapshotLocked(fpsPc.Fps, fpsPc.FrameTimeMs, fpsPc.SourcePid) };
+                }
+            }
+
             case "set_fan":
             {
+                if (!_powerControlAllowed)
+                {
+                    var fpsBlocked = _fpsTracker?.GetCurrentFps(_lastTargetPid) ?? (0, 0.0, 0);
+                    lock (_hwLock)
+                    {
+                        return new { ok = false, error = HaloDeck.Core.Services.AllyDeckFeatureScope.PowerManagedExternallyMessage, status = BuildStatusSnapshotLocked(fpsBlocked.Fps, fpsBlocked.FrameTimeMs, fpsBlocked.SourcePid) };
+                    }
+                }
                 string mode = (root.TryGetProperty("mode", out var mp) ? mp.GetString() : "auto") ?? "auto";
                 int pct = Math.Clamp(root.TryGetProperty("percent", out var pp) ? pp.GetInt32() : 55, 20, 100);
                 int tempC = root.TryGetProperty("tempC", out var tp) ? Math.Clamp(tp.GetInt32(), 0, 115) : _lastTempC;

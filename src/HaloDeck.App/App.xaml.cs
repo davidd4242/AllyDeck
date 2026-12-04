@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using HaloDeck.App.Bridge;
+using HaloDeck.App.Bridge.GameBar;
 using HaloDeck.App.Native;
 using HaloDeck.Core.Components;
 using HaloDeck.Core.Config;
@@ -33,6 +34,9 @@ public partial class App : System.Windows.Application
     private DispatcherTimer? _pollTimer;
     private InputHubService? _inputHub;
     private WebUiBridge? _bridge;
+    private GameBarActivationSignal? _gameBarSignal;
+    private volatile GameBarBridgeHost? _gameBarHost;
+    private volatile bool _gameBarConnectPending;
     private MainWindow? _mainWindow;
     private QamWindow? _qamWindow;
     private OverlayHudWindow? _overlayHudWindow;
@@ -75,6 +79,8 @@ public partial class App : System.Windows.Application
             : Path.Combine(Environment.CurrentDirectory, "docs", "screenshots");
         bool startMinimized = cliArgs.Any(a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
         bool startQam = cliArgs.Any(a => string.Equals(a, "--qam", StringComparison.OrdinalIgnoreCase));
+        // --gamebar：由 Game Bar 小组件通过 FullTrustProcessLauncher 拉起（见 Package.appxmanifest 的 ParameterGroup）
+        bool startGameBar = cliArgs.Any(a => string.Equals(a, "--gamebar", StringComparison.OrdinalIgnoreCase));
         bool noAutoElevate = cliArgs.Any(a => string.Equals(a, "--no-auto-elevate", StringComparison.OrdinalIgnoreCase));
         int waitPidIdx = Array.FindIndex(cliArgs, a => string.Equals(a, "--relaunch-wait-pid", StringComparison.OrdinalIgnoreCase));
         int relaunchWaitPid = (waitPidIdx >= 0 && waitPidIdx + 1 < cliArgs.Length && int.TryParse(cliArgs[waitPidIdx + 1], out int parsedWaitPid))
@@ -88,23 +94,52 @@ public partial class App : System.Windows.Application
             await WaitForPreviousInstanceExitAsync(relaunchWaitPid);
         }
 
+        if (!isVerifyMode && startGameBar && relaunchWaitPid <= 0 && GameBarActivationSignal.TrySignalExisting())
+        {
+            // 已有实例在运行（可能是提权的开机自启实例）：通知它去连接小组件，自己安静退出。
+            BridgeLog.Write("--gamebar: signaled running instance, exiting");
+            Shutdown(0);
+            return;
+        }
+
         if (!isVerifyMode)
         {
             bool acquired = false;
             for (int attempt = 0; attempt < (relaunchWaitPid > 0 ? 25 : 1); attempt++)
             {
-                _singleInstanceMutex = new Mutex(true, "AllyDeck.SingleInstance.Mutex", out bool isNew);
+                bool isNew;
+                try
+                {
+                    _singleInstanceMutex = new Mutex(true, "AllyDeck.SingleInstance.Mutex", out isNew);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // 已运行的实例是提权进程创建的互斥体，中等完整性进程无权打开：同样视为“已有实例”。
+                    _singleInstanceMutex = null;
+                    isNew = false;
+                }
                 if (isNew)
                 {
                     acquired = true;
                     break;
                 }
-                _singleInstanceMutex.Dispose();
+                _singleInstanceMutex?.Dispose();
                 _singleInstanceMutex = null;
                 if (relaunchWaitPid > 0)
                 {
                     await Task.Delay(120);
                 }
+            }
+
+            if (!acquired && startGameBar)
+            {
+                // 主实例可能还在启动、尚未创建信号事件：短暂重试后安静退出，不弹窗（FSE 下弹窗会打断游戏）。
+                for (int i = 0; i < 20 && !GameBarActivationSignal.TrySignalExisting(); i++)
+                {
+                    await Task.Delay(250);
+                }
+                Shutdown(0);
+                return;
             }
 
             if (!acquired)
@@ -119,6 +154,23 @@ public partial class App : System.Windows.Application
             }
         }
 
+        if (!isVerifyMode)
+        {
+            try
+            {
+                _gameBarSignal = GameBarActivationSignal.CreatePrimary();
+                if (_gameBarSignal.OpenedExisting)
+                {
+                    BridgeLog.Write($"game bar signal {_gameBarSignal.Name} already existed (pre-created by another process)");
+                }
+                _gameBarSignal.Signaled += OnGameBarActivationSignaled;
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Write($"game bar signal create failed: {ex.Message}");
+            }
+        }
+
         var settingsStore = (verifyStartup || verifyGui || captureDocs)
             ? new SettingsStore(Path.Combine(Path.GetTempPath(), $"HaloDeck_Verify_{Environment.ProcessId}"))
             : new SettingsStore();
@@ -126,8 +178,10 @@ public partial class App : System.Windows.Application
 
         if (!isVerifyMode && settings.RunAsAdministrator && !Win32Interop.IsCurrentProcessElevated() && !noAutoElevate)
         {
-            if (TryRelaunchElevatedForStartup(startMinimized, startQam))
+            if (TryRelaunchElevatedForStartup(startMinimized, startQam, startGameBar))
             {
+                _gameBarSignal?.Dispose();
+                _gameBarSignal = null;
                 try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
                 _singleInstanceMutex?.Dispose();
                 _singleInstanceMutex = null;
@@ -253,7 +307,8 @@ public partial class App : System.Windows.Application
             _pollCounter++;
             bool runAutoInject = _pollCounter % 19 == 0;
             bool uiVisible = (_mainWindow?.IsVisible == true && !_isConsoleClosingShieldActive) ||
-                             (_qamWindow?.IsVisible == true);
+                             (_qamWindow?.IsVisible == true) ||
+                             (_gameBarHost?.IsWidgetVisible == true);
             bool osdVisible = _bridge.Settings.OverlayLevel > 0;
 
             _ = Task.Run(() =>
@@ -273,7 +328,8 @@ public partial class App : System.Windows.Application
                             UpdateOverlayPresentation(latestSys, settingsChanged: false, checkZOrderCover: (_pollCounter & 1) == 0);
                         }
 
-                        if ((_mainWindow?.IsVisible == true) || (_qamWindow?.IsVisible == true))
+                        if ((_mainWindow?.IsVisible == true) || (_qamWindow?.IsVisible == true) ||
+                            (_gameBarHost?.IsWidgetVisible == true))
                         {
                             _bridge.BroadcastLatestTelemetry();
                         }
@@ -297,9 +353,20 @@ public partial class App : System.Windows.Application
             _mainWindow.SetFullscreenMode(true);
         }
 
+        _gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
+        if (startGameBar || _gameBarConnectPending)
+        {
+            _gameBarConnectPending = false;
+            _ = _gameBarHost.ConnectAsync(startGameBar ? "--gamebar launch" : "signal during startup");
+        }
+
         if (startQam)
         {
             await _qamWindow.ShowOverlayAsync();
+        }
+        else if (startGameBar)
+        {
+            // 由小组件拉起：只在后台提供引擎，不弹主控台窗口（FSE 下会盖住游戏）
         }
         else if (!startMinimized && !settings.StartMinimizedToTray)
         {
@@ -307,6 +374,20 @@ public partial class App : System.Windows.Application
             _mainWindow.Activate();
         }
         UpdateUiActiveFlag();
+    }
+
+    private void OnGameBarActivationSignaled()
+    {
+        var host = _gameBarHost;
+        if (host is null)
+        {
+            // 主实例还在初始化：记下来，初始化完成后连接；再查一次，避免和 OnStartup 里的赋值擦肩而过
+            _gameBarConnectPending = true;
+            host = _gameBarHost;
+            if (host is null) return;
+            _gameBarConnectPending = false;
+        }
+        _ = host.ConnectAsync("signal from new instance");
     }
 
     private static async Task WaitForPreviousInstanceExitAsync(int pid)
@@ -327,16 +408,18 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private static bool TryRelaunchElevatedForStartup(bool startMinimized, bool startQam)
+    private static bool TryRelaunchElevatedForStartup(bool startMinimized, bool startQam, bool startGameBar)
     {
         try
         {
-            string? exe = Environment.ProcessPath;
+            // 打包运行时走 appExecutionAlias，提权后的进程仍带包身份（才能连小组件的 AppService）
+            string? exe = HaloDeck.Core.Services.PackageIdentity.ResolveSelfLaunchPath(Environment.ProcessPath);
             if (string.IsNullOrWhiteSpace(exe)) return false;
 
             var args = new List<string> { "--relaunch-wait-pid", Environment.ProcessId.ToString(), "--no-auto-elevate" };
             if (startMinimized) args.Add("--minimized");
             if (startQam) args.Add("--qam");
+            if (startGameBar) args.Add("--gamebar");
 
             Process.Start(new ProcessStartInfo
             {
@@ -986,9 +1069,11 @@ public partial class App : System.Windows.Application
         if (backend == RtssOsdFormatter.ModeRtss)
         {
             _overlayHudWindow.HideTemporarilyForExternalRenderer();
-            int shownTargetWatts = sys.HardwareService.ServiceRunning && sys.HardwareService.AppliedTdpWatts > 0
-                ? sys.HardwareService.AppliedTdpWatts
-                : s.CurrentTdpWatts;
+            int shownTargetWatts = AllyDeckFeatureScope.ResolveOsdTargetWatts(
+                sys.HardwareService.ServiceRunning,
+                sys.HardwareService.AppliedTdpWatts,
+                sys.HardwareService.HwStapmLimitWatts,
+                s.CurrentTdpWatts);
             var metrics = new RtssOsdMetrics(
                 CurrentFps: sys.CurrentFps,
                 FrameTimeMs: sys.FrameTimeMs,
@@ -1140,6 +1225,8 @@ public partial class App : System.Windows.Application
         _hiddenHotkeyHost?.RemoveHook(PowerBroadcastWndProc);
         _hiddenHotkeyHost?.Dispose();
         _overlayHudWindow?.Close();
+        _gameBarSignal?.Dispose();
+        _gameBarHost?.Dispose();
         _bridge?.Dispose();
 
         if (_trayIcon is not null)
@@ -1241,6 +1328,9 @@ public partial class App : System.Windows.Application
         return 0;
     }
 
+    private static bool IsKnownSrMode(string? srMode) =>
+        srMode is "fsr4_int8" or "fsr4_int8_lite" or "xess" or "fsr31" or PresetCatalog.NativeSrMode;
+
     private static async Task<bool> WaitUntilAsync(CoreWebView2 core, string boolExpr, int timeoutMs = 8000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -1300,7 +1390,7 @@ public partial class App : System.Windows.Application
 
             bool handheldReady = await WaitUntilAsync(
                 mainCore,
-                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && document.querySelectorAll('[data-tdp-watt]').length >= 3 && Boolean(document.getElementById('pfSysVal')?.textContent?.trim())");
+                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && Boolean(document.querySelector('.power-managed-note')) && Boolean(document.getElementById('pfSysVal')?.textContent?.trim())");
             if (!handheldReady)
             {
                 File.WriteAllText(errLog, "console-handheld did not become ready in time.");
@@ -1372,7 +1462,7 @@ public partial class App : System.Windows.Application
             await CapturePngAsync(mainCore, outputDir, "console-library.png");
 
             await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=\"handheld\"]').click()");
-            await WaitUntilAsync(mainCore, "document.querySelectorAll('[data-tdp-watt]').length >= 3");
+            await WaitUntilAsync(mainCore, "Boolean(document.querySelector('.power-managed-note'))");
             await mainCore.ExecuteScriptAsync("document.getElementById('btnOpenQam').click()");
 
             var qamDeadline = DateTime.UtcNow.AddSeconds(8);
@@ -1388,7 +1478,7 @@ public partial class App : System.Windows.Application
 
             bool qamHandheldReady = await WaitUntilAsync(
                 qamCore,
-                "document.body.classList.contains('mode-qam') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && Boolean(document.getElementById('tdpRangeInput'))");
+                "document.body.classList.contains('mode-qam') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && Boolean(document.querySelector('.power-managed-note'))");
             if (!qamHandheldReady)
             {
                 File.WriteAllText(errLog, "qam-handheld timeout");
@@ -1486,7 +1576,7 @@ public partial class App : System.Windows.Application
             string origUiLayout = bridge.Settings.UiLayout;
             bool handheldReady = await WaitUntilAsync(
                 mainCore,
-                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && document.querySelectorAll('[data-tdp-watt]').length >= 3 && document.querySelectorAll('[data-fan-mode]').length === 3 && document.querySelectorAll('[data-osd-level]').length === 5");
+                "document.readyState === 'complete' && Boolean(document.querySelector('.tab-btn[data-nav=\"handheld\"].active')) && Boolean(document.querySelector('.power-managed-note')) && document.querySelectorAll('[data-fan-mode]').length === 0 && document.querySelectorAll('[data-osd-level]').length === 5");
             await Task.Delay(350);
 
             var workArea = SystemParameters.WorkArea;
@@ -1536,6 +1626,7 @@ public partial class App : System.Windows.Application
                     tdpChips: document.querySelectorAll('[data-tdp-watt]').length,
                     legacyTdpPresets: document.querySelectorAll('[data-tdp-preset]').length,
                     fanModes: document.querySelectorAll('[data-fan-mode]').length,
+                    powerManagedNote: Boolean(document.querySelector('.power-managed-note')),
                     osdLevelsOnHome: document.querySelectorAll('[data-osd-level]').length,
                     closeBtnFits: Boolean(document.getElementById('btnCloseApp')) && document.getElementById('btnCloseApp').getBoundingClientRect().right <= window.innerWidth + 2,
                     hasPfSys: Boolean(document.getElementById('pfSysVal')?.textContent?.trim()),
@@ -1578,9 +1669,10 @@ public partial class App : System.Windows.Application
                                 (homeRoot.GetProperty("hasDrrPill").GetBoolean() &&
                                  (!initSys.IsDynamicRefreshRate || homeRoot.GetProperty("activeRefreshVal").GetString() == "drr"));
             bool homeOk = handheldReady &&
-                          homeRoot.GetProperty("tdpChips").GetInt32() >= 3 &&
+                          // AllyDeck：TDP / 风扇控件已移除，改为一行 Armoury Crate 说明。
+                          homeRoot.GetProperty("tdpChips").GetInt32() == 0 &&
                           homeRoot.GetProperty("legacyTdpPresets").GetInt32() == 0 &&
-                          homeRoot.GetProperty("fanModes").GetInt32() == 3 &&
+                          homeRoot.GetProperty("fanModes").GetInt32() == 0 &&
                           homeRoot.GetProperty("osdLevelsOnHome").GetInt32() == 5 &&
                           homeRoot.GetProperty("closeBtnFits").GetBoolean() &&
                           homeRoot.GetProperty("hasPfSys").GetBoolean() &&
@@ -1588,9 +1680,10 @@ public partial class App : System.Windows.Application
                           drrUiMatches &&
                           homeRoot.GetProperty("hasBrightRange").GetBoolean() &&
                           homeRoot.GetProperty("hasVolRange").GetBoolean() &&
-                          homeRoot.GetProperty("tdpRangeStep").GetString() == "1" &&
-                          homeRoot.GetProperty("tdpDecText").GetString() == "−1W" &&
-                          homeRoot.GetProperty("tdpIncText").GetString() == "+1W" &&
+                          homeRoot.GetProperty("tdpRangeStep").GetString() == "" &&
+                          homeRoot.GetProperty("tdpDecText").GetString() == "" &&
+                          homeRoot.GetProperty("tdpIncText").GetString() == "" &&
+                          homeRoot.GetProperty("powerManagedNote").GetBoolean() &&
                           homeRoot.GetProperty("toolboxTiles").GetInt32() >= 8 &&
                           homeRoot.GetProperty("cpuBoostPills").GetInt32() == 3 &&
                           homeRoot.GetProperty("hasOfflineWifiBtn").GetBoolean() &&
@@ -1734,7 +1827,8 @@ public partial class App : System.Windows.Application
 
             bool tuneOk = optiTuneReady &&
                           tuneRoot.GetProperty("presetCount").GetInt32() == 4 &&
-                          tuneRoot.GetProperty("srPills").GetInt32() == 4 &&
+                          tuneRoot.GetProperty("srPills").GetInt32() is 4 or 5 && // 5 once the "native" (SR off) pill ships
+                          IsKnownSrMode(tuneRoot.GetProperty("srActive").GetString()) &&
                           tuneRoot.GetProperty("fgPills").GetInt32() == 3 &&
                           tuneRoot.GetProperty("targetChipsCount").GetInt32() == 0 &&
                           tuneRoot.GetProperty("hasConsolePickerBtn").GetBoolean() &&
@@ -1824,7 +1918,7 @@ public partial class App : System.Windows.Application
 
             // Return to Handheld Home & open QAM Overlay
             await mainCore.ExecuteScriptAsync("document.querySelector('.tab-btn[data-nav=\"handheld\"]').click()");
-            await WaitUntilAsync(mainCore, "document.querySelectorAll('[data-tdp-watt]').length >= 3");
+            await WaitUntilAsync(mainCore, "Boolean(document.querySelector('.power-managed-note'))");
             await mainCore.ExecuteScriptAsync("document.getElementById('btnOpenQam').click()");
 
             var qamDeadline = DateTime.UtcNow.AddSeconds(8);
@@ -1846,12 +1940,13 @@ public partial class App : System.Windows.Application
             {
                 qamHandheldReady = await WaitUntilAsync(
                     qamCore,
-                    "document.body.classList.contains('mode-qam') && !document.getElementById('qamRail').classList.contains('hidden') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && document.querySelectorAll('.qam-rail-btn').length === 4 && document.querySelectorAll('select').length === 0 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2 && document.querySelectorAll('.gp-focused').length === 1 && document.getElementById('btnTdpDec')?.textContent?.trim() === '−1W' && document.getElementById('btnTdpInc')?.textContent?.trim() === '+1W' && Boolean(document.getElementById('brightRange')) && Boolean(document.getElementById('volRange')) && document.querySelectorAll('[data-refresh-hz]').length >= 2 && document.querySelectorAll('[data-osd-level]').length === 5 && document.querySelectorAll('[data-cpu-boost]').length === 3 && document.querySelectorAll('[data-fan-mode]').length === 3 && document.querySelectorAll('.toolbox-tile').length === 8 && Boolean(document.querySelector('[data-toolbox=\"toggle_fridge\"]'))");
+                    "document.body.classList.contains('mode-qam') && !document.getElementById('qamRail').classList.contains('hidden') && document.querySelector('.qam-rail-btn[data-qam-tab=\"handheld\"]')?.classList.contains('active') && document.querySelectorAll('.qam-rail-btn').length === 4 && document.querySelectorAll('select').length === 0 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2 && document.querySelectorAll('.gp-focused').length === 1 && !document.getElementById('btnTdpDec') && !document.getElementById('btnTdpInc') && Boolean(document.querySelector('.power-managed-note')) && Boolean(document.getElementById('brightRange')) && Boolean(document.getElementById('volRange')) && document.querySelectorAll('[data-refresh-hz]').length >= 2 && document.querySelectorAll('[data-osd-level]').length === 5 && document.querySelectorAll('[data-cpu-boost]').length === 3 && document.querySelectorAll('[data-fan-mode]').length === 0 && document.querySelectorAll('.toolbox-tile').length === 8 && Boolean(document.querySelector('[data-toolbox=\"toggle_fridge\"]'))");
 
                 var qamLiveSlideOkStr = await qamCore.ExecuteScriptAsync("""
                     (() => {
                       const r = document.getElementById('tdpRangeInput');
                       const ro = document.getElementById('qamTdpReadout');
+                      if (!r && !ro) return true; // AllyDeck：QAM 不再有 TDP 滑条
                       if (!r || !ro) return false;
                       const orig = r.value;
                       const probe = orig === '47' ? '48' : '47';

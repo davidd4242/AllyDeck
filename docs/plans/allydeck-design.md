@@ -8,6 +8,44 @@
 
 ---
 
+## 0. 功能范围（2026-12-04 定）
+
+Ally X 自带的 **Armoury Crate** 已经管功耗和风扇，而且它会在切换模式、插拔电、休眠唤醒时重新写入自己的值。两个程序同时写同一组 SMU / EC 寄存器会互相覆盖，用户看到的现象是“设置一会儿就被改回去”。所以 AllyDeck 加了一个开关 **“由 AllyDeck 管理功耗与风扇”**（`settings.json` 字段 `enablePowerAndFanControl`），**默认关闭**，由用户自己决定要不要用 HaloDeck 原有的功耗与风扇功能。
+
+**开关覆盖的功能：**
+
+| 功能 | 关闭（默认，交给 Armoury Crate） | 打开（HaloDeck 原行为） |
+|---|---|---|
+| TDP 调节：滑条、1W 步进、档位收藏、独立三段（SPL / sPPT / fPPT） | 入口隐藏 | 恢复 |
+| 插拔电自动切换 TDP | 入口隐藏，联动停用 | 恢复 |
+| 单游戏专属 TDP（启动时套用、退出恢复） | 瓦数步进隐藏，不再套用；专属档里的刷新率和陀螺仪照常生效 | 恢复 |
+| 稳态功耗锁、唤醒后 / SMU 漂移后自动锁回（`TdpResumeReconciler`、硬件服务看门狗） | 停用 | 恢复 |
+| 风扇与 EC：自动静音、手动定速、温控曲线、心跳续写、退出时恢复自动 | 入口隐藏，全部停用；硬件服务的 `set_fan` 拒绝写入 | 恢复 |
+| 稳帧省电（Steady Eco）、CPU 最高频率限制 | 停用 | 恢复 |
+
+关闭时，主控台（bento / cockpit）、硬件页、QAM / 小组件里原来放这些控件的位置换成一行“功耗与风扇由 Armoury Crate 管理”和“在设置中开启”按钮（主控台跳到设置 → 外观与系统，小组件跳到 QAM 的“控制”页）。
+
+**开关位置**：设置 → 外观与系统 → 电源与系统偏好（主控台）；QAM / 小组件的“控制”页。打开时弹一次确认，提示可能与 Armoury Crate 的设置互相覆盖；关闭不需要确认。
+
+**运行时切换（无需重启）：**
+
+- 开 → 关：客户端和硬件服务里所有自动套用立即停止（TDP 锁回、插拔电联动、单游戏瓦数、风扇心跳、稳帧省电、CPU 限频），**不回滚**已经写入的数值，交还给 Armoury Crate。硬件服务通过新的管道操作 `set_power_control` 收到通知：停止锁回和风扇续写，服务停止时也不再写 EC。
+- 关 → 开：先通知硬件服务允许写入，再清掉初始同步和插拔电状态；下一轮轮询按 HaloDeck 原逻辑重新套用设置里的 TDP 和风扇。
+
+**始终保留：**
+
+- **读数**：APU 功耗、SMU 实读 SPL / sPPT / fPPT、CPU / GPU 温度、风扇转速、整机功耗与电池估算，照常提供给性能浮窗（原生 / RTSS）、顶部状态条、总控页和硬件页。开关关闭时，浮窗里的“APU 实际/目标”显示 SMU 实读的 SPL（即 Armoury Crate 当前的设定），读不到时只显示实际功耗；打开时与 HaloDeck 一致。
+- **HaloDeckHardwareSvc + PawnIO**：保留，用来读 SMU PM 表和 EC 风扇转速。
+- **CPU 睿频模式**（Windows 电源计划里的处理器性能提升模式）、刷新率、分辨率、亮度、音量、悬浮窗、RTSS 锁帧、超分注入、手柄映射、陀螺仪、插件等其余功能不受开关影响。
+
+**实现方式**：运行时状态在 `HaloDeck.Core.Services.AllyDeckFeatureScope`（启动时和切换时由 WebUiBridge 写入）。硬件服务客户端、WebUiBridge 的 RPC 和后台逻辑都检查它；硬件服务是 SYSTEM 账户下的另一个进程，用 `set_power_control` 同步。前端按快照里的 `powerControlEnabled` 决定渲染哪套界面。HaloDeck 原有代码没有删除。
+
+**旧设置的兼容**：`settings.json` 里旧的 TDP / 风扇 / 稳帧省电字段照常读入、原样写回（不删除、不报错）。开关关闭时它们不会触发任何写入；打开后继续使用这些值。旧文件里没有这个开关字段时按关闭处理。
+
+**开机自启**：全新安装（没有 `settings.json`）时默认开启，首次运行就注册到 `HKCU\...\Run`（打包运行时走 `AllyDeck.exe` appExecutionAlias，包更新后路径不变）；已经保存过设置的，尊重原来的值。“管理员权限运行”默认仍为关闭：读数靠 SYSTEM 级硬件服务，开关打开后的 TDP / 风扇写入也走硬件服务，主进程不需要提权；以后移动其他提权程序的窗口（多屏）确实需要管理员权限，到第 4 阶段再按需求决定（开启后自启改走计划任务，而且提权进程能否连上小组件的 AppService 还要实机验证）。
+
+---
+
 ## 1. 总体架构
 
 ```
@@ -134,7 +172,7 @@ app.js  rpc(method, payload)
 ## 4. 打包、签名与发布
 
 - 方案：`AllyDeck.Package`（Windows 应用打包项目 `.wapproj`），里面放两个应用：UWP 小组件 + 全信任的 AllyDeck.exe。
-- 签名：**决定长期使用自签名**（2026-12-04，用户决定：AllyDeck 只给自己用，不做正式代码签名，也不上架商店）。CI 改为**固定一张自签名证书**（PFX 和密码存在 GitHub Secrets，有效期 5 年），这样 Ally X 只需导入一次 `.cer`，以后每次更新双击 `.msix` 覆盖安装即可。因为智能应用控制会拦截未签名的 exe，**不再发布 Inno 安装 exe**，Release 附件只放 `.msix`、`.cer` 和依赖包。
+- 签名：**决定长期使用自签名**（2026-12-04，用户决定：AllyDeck 只给自己用，不做正式代码签名，也不上架商店）。CI 改为**固定一张自签名证书**（PFX 和密码存在 GitHub Secrets，有效期 5 年），这样 Ally X 只需导入一次 `.cer`，以后每次更新双击 `.msix` 覆盖安装即可。Release 附件：用同一张证书签名的 Inno 安装 exe（推荐，下载后双击覆盖安装）、`.msix`、`.cer`、依赖包和 `install.ps1`。**不提供 `.appinstaller` 自动更新通道**（2026-12-04，用户决定：只用签名 exe 覆盖安装；智能应用控制拦 exe 时退回导入 `.cer` 后双击 `.msix`）。
 - CI：沿用 `build-and-release.yml`，新增 msbuild 打 MSIX 的步骤（`windows-latest` 自带 VS 2022；**需确认**它带 UWP 工作负载，没有的话就用 `vs_installer` 补装）。产物：`AllyDeck_x64.msix` + `AllyDeck.cer` + `install.ps1`。
 - 改名范围（第 1 阶段已完成）：界面品牌文字（中英文同步）、窗口标题、托盘、数据目录（`%LOCALAPPDATA%\AllyDeck`）、单实例互斥锁、开机自启任务名与 Run 键、自动更新源和 issue 链接（指向 `davidd4242/AllyDeck`）。**保持不变**：可执行文件名 `HaloDeck.exe`（自更新脚本和插件运行器 `--plugin-worker` 都依赖它；用户在 Game Bar 和开始菜单里看到的名字由 MSIX 清单决定）、代码命名空间 `HaloDeck.*`、插件 SDK（`HaloDeckPlugin`）、插件商店及其名称、硬件服务名 `HaloDeckHardwareSvc`、关于页里对上游 HaloDeck 仓库的致谢链接。这样以后合并上游更新时冲突最少。
 - 打包为 MSIX 后，HaloDeck 原有的“原地替换 exe”式自更新不能用（安装目录只读），第 2 阶段要在打包运行时关闭它，只保留“检查新版本 → 打开 Release 页面”。
