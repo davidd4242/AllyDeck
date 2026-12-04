@@ -9403,7 +9403,7 @@ ${powerCtl ? `
         state._userModifiedConfig = false;
         syncConfigFromActiveGame(state.snapshot);
       }
-      if (!res?.success && /nothing_to_inject/.test(`${res?.code || ""} ${res?.error || ""} ${res?.message || ""}`)) {
+      if (!res?.success && (res?.errorCode === "nothing_to_inject" || /nothing_to_inject/.test(`${res?.code || ""} ${res?.error || ""} ${res?.message || ""}`))) {
         showToast("超分和插帧都已关闭，无需注入", "info");
       } else {
         showToast(res?.message || "注入完成", res?.success ? "success" : "error");

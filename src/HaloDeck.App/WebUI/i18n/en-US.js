@@ -26,7 +26,6 @@
       "DMFG 目标帧率": "DMFG Target FPS",
       "自动": "Auto",
       "不限": "Off",
-      "防撕裂": "Anti-tearing",
       "跟随游戏": "Follow Game",
       "关闭 (原生分辨率)": "Off (Native Resolution)",
       "原生分辨率": "Native Resolution",
@@ -1273,7 +1272,7 @@
         .replace(/仅插帧/g, "FG only").replace(/仅超分/g, "Upscaling only").replace(/ 超分 \+ /g, " upscaling + ")
         .replace(/（DMFG 自动）/g, " (DMFG auto)").replace(/（DMFG (\d+)）/g, " (DMFG $1)")
         .replace(/不限帧/g, "Uncapped").replace(/(\d+) 帧/g, "$1 FPS cap")
-        .replace(/防撕裂/g, "Anti-tearing").replace(/跟随游戏/g, "Follow game").replace(/垂直同步关闭/g, "VSync off")
+        .replace(/防撕裂/g, "V-Sync On").replace(/跟随游戏/g, "Follow game").replace(/垂直同步关闭/g, "VSync off")
         .replace(/（/g, " (").replace(/）/g, ")")],
       // Multi-handheld dynamic GPU & compatibility labels (specific sentences first!)
       [/^掌机游玩建议关闭睿频，降低发热并将功耗预算优先分配给 (.+) 核显$/, "Disable boost on handheld to cut heat and shift power budget to the $1 iGPU"],
