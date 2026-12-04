@@ -22,6 +22,17 @@ web/index.html ──chrome.webview.postMessage({id, method, payload})──▶ 
 
 ---
 
+## 0. 最简单：一键安装 exe
+
+到仓库的 **Releases** 页面，找最新的 `spike-v0.1.<编号>` 预发布，下载 **`AllyDeck-Spike-Setup-x64.exe`** 双击运行：
+
+- SmartScreen 提示“Windows 已保护你的电脑”时，点 **更多信息 → 仍要运行**（exe 没有代码签名）。
+- UAC 弹窗点 **是**。安装程序会用 `certutil` 导入测试证书，再调用 `install.ps1 -Unattended` 安装 MSIX 和依赖。
+- 失败会弹出错误信息，日志在 `%LOCALAPPDATA%\AllyDeck\setup.log`。
+- 卸载：设置 → 应用 → 已安装的应用 → **AllyDeck Spike**（会执行 `uninstall.ps1`：移除 MSIX 包并删除 `CN=AllyDeck Spike Dev` 证书）。
+
+装好后直接跳到第 3 节。下面第 1、2 节是手动安装的备用办法。
+
 ## 1. 下载安装包
 
 1. 打开仓库的 **Actions → Spike - Game Bar widget MSIX**，点进最近一次绿色的运行。

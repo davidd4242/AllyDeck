@@ -6,7 +6,7 @@ on:
     branches: [ 'spike/**' ]
 
 permissions:
-  contents: read
+  contents: write   # 创建 spike pre-release 需要
 
 jobs:
   build-msix:
@@ -157,6 +157,7 @@ jobs:
           Copy-Item $msix.FullName (Join-Path $stage "AllyDeck.Spike_${{ steps.ver.outputs.version }}_x64.msix")
           Copy-Item '${{ steps.cert.outputs.cer }}' (Join-Path $stage 'AllyDeck.Spike.cer')
           Copy-Item (Join-Path $env:SPIKE_DIR 'install.ps1') $stage
+          Copy-Item (Join-Path $env:SPIKE_DIR 'uninstall.ps1') $stage
           Copy-Item (Join-Path $env:SPIKE_DIR 'README.md') $stage
           $deps = Join-Path $msix.DirectoryName 'Dependencies\x64'
           if (Test-Path $deps) {
@@ -168,12 +169,79 @@ jobs:
           Write-Host 'Artifact contents:'; Get-ChildItem $stage -Recurse -File | ForEach-Object { Write-Host "  $($_.FullName.Substring($stage.Length + 1)) ($($_.Length))" }
           Get-AuthenticodeSignature (Join-Path $stage "AllyDeck.Spike_${{ steps.ver.outputs.version }}_x64.msix") | Format-List Status, StatusMessage, SignerCertificate | Out-String | Write-Host
 
+      - name: Build one-click installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 not found, installing via choco'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
+            $iscc = @(
+              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) { throw 'ISCC.exe still not found' }
+          }
+          Write-Host "ISCC: $iscc"
+
+          # 简体中文语言文件不在 Inno 默认包里：从 Inno Setup 官方仓库取；失败就用英文界面
+          $installerDir = Join-Path $env:SPIKE_DIR 'installer'
+          $isl = Join-Path $installerDir 'ChineseSimplified.isl'
+          try {
+            Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl' -OutFile $isl -UseBasicParsing
+            Write-Host "Chinese language file: $((Get-Item $isl).Length) bytes"
+          } catch {
+            Write-Host "::warning::ChineseSimplified.isl download failed, installer UI falls back to English: $($_.Exception.Message)"
+            Remove-Item $isl -ErrorAction SilentlyContinue
+          }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          $out = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" "/DPayloadDir=$stage" "/O$out" (Join-Path $installerDir 'AllyDeckSpike.iss')
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $out 'AllyDeck-Spike-x64-msix.zip') -Force
+          Get-ChildItem $out | ForEach-Object { Write-Host ("  {0} ({1:N0} bytes)" -f $_.Name, $_.Length) }
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AllyDeck-Spike-Setup-x64
+          path: ${{ runner.temp }}/release/AllyDeck-Spike-Setup-x64.exe
+          if-no-files-found: error
+
       - name: Upload MSIX artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ runner.temp }}/stage/
           if-no-files-found: error
+
+      - name: Publish pre-release
+        if: startsWith(github.ref, 'refs/heads/spike/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # tag 不以 v 开头，避免触发 build-and-release.yml 的 tags: ['v*']
+          $version = '${{ steps.ver.outputs.version }}'
+          $tag = "spike-v0.1.$($env:GITHUB_RUN_NUMBER)"
+          $out = Join-Path $env:RUNNER_TEMP 'release'
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $text = Get-Content -Raw -Encoding utf8 (Join-Path $env:SPIKE_DIR 'installer\release-notes.md')
+          $text = $text.Replace('__VERSION__', $version).Replace('__SHA__', $env:GITHUB_SHA.Substring(0, 7))
+          [IO.File]::WriteAllText($notes, $text, (New-Object Text.UTF8Encoding($false)))
+          gh release create $tag `
+            (Join-Path $out 'AllyDeck-Spike-Setup-x64.exe') `
+            (Join-Path $out 'AllyDeck-Spike-x64-msix.zip') `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease `
+            --title "AllyDeck Spike $version（Game Bar 小组件验证包）" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }
 
       - name: Upload build log on failure
         if: failure()
