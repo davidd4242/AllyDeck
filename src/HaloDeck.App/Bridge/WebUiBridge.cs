@@ -143,6 +143,7 @@ public sealed class WebUiBridge : IDisposable
         _inputHub = inputHub;
         _dispatcher = dispatcher;
         _settings = _settingsStore.Load();
+        AllyDeckFeatureScope.SetPowerAndFanControl(_settings.EnablePowerAndFanControl);
         Win32Interop.IsProcessFrozenPredicate = _toolbox.IsPidFrozen;
         _settings.UiTheme = UiThemeCatalog.Normalize(_settings.UiTheme);
         _settings.UiLayout = string.Equals(_settings.UiLayout, "cockpit", StringComparison.OrdinalIgnoreCase) ? "cockpit" : "bento";
@@ -305,6 +306,12 @@ public sealed class WebUiBridge : IDisposable
         if (!IsVerifyOrCaptureCliRun)
         {
             _ = Task.Run(() => _gyroService.InitializeProbe());
+            // 把开关同步给硬件服务：上次会话（开关打开时）留下的 TDP 锁回 / 风扇续写在关闭状态下要停掉
+            bool powerControl = _settings.EnablePowerAndFanControl;
+            _ = Task.Run(() =>
+            {
+                try { _systemControl.HardwareClient.SetPowerControl(powerControl); } catch { }
+            });
         }
         if (_settingsStore.LastLoadWasFreshInstall && _settings.LaunchAtWindowsStartup && !IsVerifyOrCaptureCliRun)
         {
@@ -1097,6 +1104,7 @@ public sealed class WebUiBridge : IDisposable
                 "toggleCustomExtension" => ToggleCustomExtension(payload),
                 "deleteCustomExtension" => DeleteCustomExtension(payload),
                 "saveSettings" => SaveSettings(payload),
+                "setPowerAndFanControl" => await SetPowerAndFanControlAsync(payload),
                 "beginRecordGamepadCombo" => BeginRecordGamepadCombo(),
                 "cancelRecordGamepadCombo" => CancelRecordGamepadCombo(),
                 "beginRecordBackButton" => InvokeBeginRecordBackButton(),
@@ -1121,7 +1129,7 @@ public sealed class WebUiBridge : IDisposable
                 "setVolume" => await SetVolumeFastAsync(payload),
                 "setMute" => BroadcastSystemState(_systemControl.SetMute(payload.GetProperty("muted").GetBoolean())),
                 "setCpuBoost" => BroadcastSystemState(_systemControl.SetCpuBoostMode(payload.GetProperty("mode").GetString() ?? "aggressive")),
-                "setCpuMaxFreq" => SetCpuMaxFreq(payload),
+                "setCpuMaxFreq" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetCpuMaxFreq(payload) : PowerManagedExternallyResult(),
                 "setTdp" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? await SetTdpAsync(payload) : PowerManagedExternallyResult(),
                 "savePowerConfig" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SavePowerConfig(payload) : PowerManagedExternallyResult(),
                 "setPowerLinkage" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetPowerLinkage(payload) : PowerManagedExternallyResult(),
@@ -1686,6 +1694,8 @@ public sealed class WebUiBridge : IDisposable
                               updated.RunAsAdministrator != _settings.RunAsAdministrator;
         string prevEffectiveLanguage = EffectiveLanguage;
         updated.UiLanguage = UiLanguageResolver.NormalizeUiLanguage(updated.UiLanguage);
+        // “由 AllyDeck 管理功耗与风扇”只通过 setPowerAndFanControl 切换（带确认和运行时同步），通用保存不改它
+        updated.EnablePowerAndFanControl = _settings.EnablePowerAndFanControl;
         _settings = updated;
         _settings.BackButtonHotkeysSchemaVersion = 1;
         _settings.GuideMenuButtonSchemaVersion = 1;
@@ -2784,6 +2794,7 @@ public sealed class WebUiBridge : IDisposable
     {
         string prevEffectiveLanguage = EffectiveLanguage;
         _settings = _settingsStore.Load();
+        ApplyPowerAndFanControlSwitch(_settings.EnablePowerAndFanControl, syncHardwareService: true);
         Win32Interop.IsProcessFrozenPredicate = _toolbox.IsPidFrozen;
         _settings.UiTheme = UiThemeCatalog.Normalize(_settings.UiTheme);
         _settings.UiLayout = string.Equals(_settings.UiLayout, "cockpit", StringComparison.OrdinalIgnoreCase) ? "cockpit" : "bento";
@@ -5003,7 +5014,61 @@ public sealed class WebUiBridge : IDisposable
         BroadcastEvent("stateChanged", BuildSnapshot());
     }
 
-    /// <summary>TDP / 风扇 / 稳帧省电相关 RPC 在 AllyDeck 中的统一回复：不写任何设置，也不报错。</summary>
+    private async Task<object> SetPowerAndFanControlAsync(JsonElement payload)
+    {
+        bool enabled = payload.ValueKind == JsonValueKind.Object &&
+                       payload.TryGetProperty("enabled", out var ep) &&
+                       ep.ValueKind == JsonValueKind.True;
+        _settings.EnablePowerAndFanControl = enabled;
+        _settingsStore.Save(_settings);
+        // 打开时先同步硬件服务再放开客户端写入，避免第一次 set_tdp 被服务拒绝
+        if (enabled && !IsVerifyOrCaptureCliRun)
+        {
+            await Task.Run(() =>
+            {
+                try { _systemControl.HardwareClient.SetPowerControl(true); } catch { }
+            }).ConfigureAwait(false);
+        }
+        ApplyPowerAndFanControlSwitch(enabled, syncHardwareService: !enabled);
+        BroadcastStateSnapshot();
+        return new
+        {
+            ok = true,
+            enabled,
+            message = enabled
+                ? "已由 AllyDeck 管理功耗与风扇"
+                : "功耗与风扇已交还 Armoury Crate"
+        };
+    }
+
+    /// <summary>
+    /// 运行时切换“由 AllyDeck 管理功耗与风扇”，无需重启。
+    /// 开→关：客户端与硬件服务的所有自动套用立即停止（TDP 锁回、插拔电联动、单游戏瓦数、风扇心跳、稳帧省电、CPU 限频），
+    /// 不回滚已经写入的数值，交还给 Armoury Crate。
+    /// 关→开：清掉初始同步与插拔电状态，下一轮轮询按 HaloDeck 原逻辑重新套用设置里的 TDP / 风扇。
+    /// </summary>
+    private void ApplyPowerAndFanControlSwitch(bool enabled, bool syncHardwareService)
+    {
+        bool changed = AllyDeckFeatureScope.SetPowerAndFanControl(enabled);
+        if (changed && enabled)
+        {
+            _wasHardwareServiceReady = false;
+            _lastObservedAcOnline = null;
+            _pendingAcOnline = null;
+            _pendingAcConfirmCount = 0;
+            _lastFanCurvePushUtc = DateTime.MinValue;
+        }
+
+        if (syncHardwareService && !IsVerifyOrCaptureCliRun)
+        {
+            _ = Task.Run(() =>
+            {
+                try { _systemControl.HardwareClient.SetPowerControl(enabled); } catch { }
+            });
+        }
+    }
+
+    /// <summary>开关关闭时 TDP / 风扇 / 稳帧省电 / CPU 限频相关 RPC 的统一回复：不写任何设置，也不报错。</summary>
     private static object PowerManagedExternallyResult() => new
     {
         ok = false,

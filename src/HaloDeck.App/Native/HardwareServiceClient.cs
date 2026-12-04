@@ -137,6 +137,17 @@ public sealed class HardwareServiceClient
         return (res.Ok, res.Error, _cachedStatus);
     }
 
+    /// <summary>
+    /// 把“由 AllyDeck 管理功耗与风扇”开关同步给硬件服务进程（SYSTEM）。关闭时服务停止 TDP 锁回和风扇续写，
+    /// 不回滚已写入的数值；旧版服务不认识这个操作时返回失败，调用方忽略即可（客户端侧本来就不会再发写请求）。
+    /// </summary>
+    public (bool Ok, string Error, HardwareDaemonStatus Status) SetPowerControl(bool enabled)
+    {
+        var res = SendPipeRequest(new { op = "set_power_control", enabled });
+        ApplyControlStatus(res.Status);
+        return (res.Ok, res.Error, _cachedStatus);
+    }
+
     public (bool Ok, string Error, HardwareDaemonStatus Status) SetGpdServicePaused(bool paused)
     {
         var res = SendPipeRequest(new { op = "set_gpd_service", paused });

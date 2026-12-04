@@ -144,6 +144,9 @@ public sealed class AppSettings
     public bool StartMinimizedToTray { get; set; } = false;
     public bool LaunchConsoleFullscreen { get; set; } = false;
     public bool LaunchAtWindowsStartup { get; set; } = false;
+    // AllyDeck：“由 AllyDeck 管理功耗与风扇”。默认关闭，TDP / 风扇 / 稳帧省电 / CPU 限频交给 Armoury Crate；
+    // 打开后恢复 HaloDeck 原有行为。旧的 TDP / 风扇字段无论开关如何都原样保留。
+    public bool EnablePowerAndFanControl { get; set; } = HaloDeck.Core.Services.AllyDeckFeatureScope.DefaultPowerAndFanControlEnabled;
     // Opt-in elevation to break Windows UIPI against admin-elevated games (e.g. Endfield / NTE / anti-cheat launchers).
     public bool RunAsAdministrator { get; set; } = false;
     public int InsertHoldDurationMs { get; set; } = 65;

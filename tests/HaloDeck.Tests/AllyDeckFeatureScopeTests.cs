@@ -6,31 +6,81 @@ using Xunit;
 
 namespace HaloDeck.Tests;
 
+[CollectionDefinition(AllyDeckFeatureScopeTests.CollectionName, DisableParallelization = true)]
+public sealed class AllyDeckFeatureScopeCollection
+{
+}
+
 /// <summary>
-/// AllyDeck 功能范围：TDP / 风扇 / 稳帧省电交给 Armoury Crate，只保留读数；全新安装默认开机自启。
+/// AllyDeck 功能范围：“由 AllyDeck 管理功耗与风扇”开关（默认关闭 → 交给 Armoury Crate，只保留读数；
+/// 打开 → HaloDeck 原行为）；全新安装默认开机自启。
+/// 开关是进程级静态状态，这组测试不与其他测试并行，并在每个测试结束后恢复默认值。
 /// </summary>
+[Collection(CollectionName)]
 public sealed class AllyDeckFeatureScopeTests : IDisposable
 {
+    public const string CollectionName = "AllyDeckFeatureScope";
+
     private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"AllyDeckScope_{Guid.NewGuid():N}");
 
     public AllyDeckFeatureScopeTests()
     {
         Directory.CreateDirectory(_tempRoot);
+        AllyDeckFeatureScope.SetPowerAndFanControl(AllyDeckFeatureScope.DefaultPowerAndFanControlEnabled);
     }
 
     public void Dispose()
     {
+        AllyDeckFeatureScope.SetPowerAndFanControl(AllyDeckFeatureScope.DefaultPowerAndFanControlEnabled);
         try { Directory.Delete(_tempRoot, recursive: true); } catch { }
     }
 
     private string SettingsPath => Path.Combine(_tempRoot, "settings.json");
 
     [Fact]
-    public void FeatureScope_PowerFanAndSteadyEcoAreDisabled()
+    public void Switch_DefaultsOff_ForModelAndScope()
     {
+        Assert.False(AllyDeckFeatureScope.DefaultPowerAndFanControlEnabled);
+        Assert.False(new AppSettings().EnablePowerAndFanControl);
         Assert.False(AllyDeckFeatureScope.PowerAndFanControlEnabled);
         Assert.False(AllyDeckFeatureScope.SteadyEcoEnabled);
         Assert.Contains("Armoury Crate", AllyDeckFeatureScope.PowerManagedExternallyMessage);
+    }
+
+    [Fact]
+    public void Switch_TogglesAtRuntime_AndSteadyEcoFollows()
+    {
+        Assert.True(AllyDeckFeatureScope.SetPowerAndFanControl(true));
+        Assert.True(AllyDeckFeatureScope.PowerAndFanControlEnabled);
+        Assert.True(AllyDeckFeatureScope.SteadyEcoEnabled);
+
+        Assert.False(AllyDeckFeatureScope.SetPowerAndFanControl(true)); // 无变化
+
+        Assert.True(AllyDeckFeatureScope.SetPowerAndFanControl(false));
+        Assert.False(AllyDeckFeatureScope.PowerAndFanControlEnabled);
+        Assert.False(AllyDeckFeatureScope.SteadyEcoEnabled);
+    }
+
+    [Fact]
+    public void FreshInstall_SwitchDefaultsOff()
+    {
+        var settings = new SettingsStore(_tempRoot).Load();
+        Assert.False(settings.EnablePowerAndFanControl);
+    }
+
+    [Fact]
+    public void SavedSwitch_RoundTrips_AndLegacyFilesWithoutKeyStayOff()
+    {
+        File.WriteAllText(SettingsPath, """{ "currentTdpWatts": 28 }""");
+        var store = new SettingsStore(_tempRoot);
+        var legacy = store.Load();
+        Assert.False(legacy.EnablePowerAndFanControl);
+
+        legacy.EnablePowerAndFanControl = true;
+        store.Save(legacy);
+        var reloaded = store.Load();
+        Assert.True(reloaded.EnablePowerAndFanControl);
+        Assert.Equal(28, reloaded.CurrentTdpWatts);
     }
 
     [Fact]
@@ -140,9 +190,10 @@ public sealed class AllyDeckFeatureScopeTests : IDisposable
     }
 
     [Fact]
-    public void HardwareServiceClient_SetTdpAndSetFan_RefuseWithoutTouchingThePipe()
+    public void HardwareServiceClient_SwitchOff_SetTdpAndSetFanRefuseWithoutTouchingThePipe()
     {
-        // 即使旧设置里有 TDP / 风扇值，客户端也不会向硬件服务发送写请求（没有管道时也立即返回）。
+        // 开关关闭：即使旧设置里有 TDP / 风扇值，客户端也不会向硬件服务发送写请求。
+        AllyDeckFeatureScope.SetPowerAndFanControl(false);
         var client = new HardwareServiceClient();
 
         var tdp = client.SetTdp(30, 32, 40);
@@ -154,15 +205,51 @@ public sealed class AllyDeckFeatureScopeTests : IDisposable
         Assert.Equal(AllyDeckFeatureScope.PowerManagedExternallyMessage, fan.Error);
     }
 
+    [Fact]
+    public void HardwareServiceClient_SwitchOn_GoesToThePipeLikeHaloDeck()
+    {
+        // 开关打开：与 HaloDeck 原行为一致，写请求真的发往硬件服务管道（CI 上没有服务，所以失败原因是管道而不是开关）。
+        AllyDeckFeatureScope.SetPowerAndFanControl(true);
+        var client = new HardwareServiceClient();
+
+        var tdp = client.SetTdp(30, 32, 40);
+        Assert.NotEqual(AllyDeckFeatureScope.PowerManagedExternallyMessage, tdp.Error);
+
+        var fan = client.SetFan("manual", 70, 60);
+        Assert.NotEqual(AllyDeckFeatureScope.PowerManagedExternallyMessage, fan.Error);
+    }
+
+    [Fact]
+    public void HardwareServiceClient_RuntimeToggle_TakesEffectImmediately()
+    {
+        var client = new HardwareServiceClient();
+
+        AllyDeckFeatureScope.SetPowerAndFanControl(true);
+        Assert.NotEqual(AllyDeckFeatureScope.PowerManagedExternallyMessage, client.SetTdp(25).Error);
+
+        AllyDeckFeatureScope.SetPowerAndFanControl(false);
+        Assert.Equal(AllyDeckFeatureScope.PowerManagedExternallyMessage, client.SetTdp(25).Error);
+        Assert.Equal(AllyDeckFeatureScope.PowerManagedExternallyMessage, client.SetFan("curve", 55, 70).Error);
+    }
+
     [Theory]
     [InlineData(true, 30, 25.4, 45, 25)]
     [InlineData(true, 0, 17.6, 45, 18)]
     [InlineData(true, 30, null, 45, 0)]
     [InlineData(false, 30, 25.0, 45, 0)]
     [InlineData(true, 30, double.NaN, 45, 0)]
-    public void OsdTarget_UsesHardwareSplNotStaleSetting(bool serviceRunning, int applied, double? spl, int setting, int expected)
+    public void OsdTarget_SwitchOff_UsesHardwareSplNotStaleSetting(bool serviceRunning, int applied, double? spl, int setting, int expected)
     {
-        Assert.Equal(expected, AllyDeckFeatureScope.ResolveOsdTargetWatts(serviceRunning, applied, spl, setting));
+        Assert.Equal(expected, AllyDeckFeatureScope.ResolveOsdTargetWatts(false, serviceRunning, applied, spl, setting));
+    }
+
+    [Theory]
+    [InlineData(true, 30, 25.4, 45, 30)]
+    [InlineData(true, 0, 25.4, 45, 45)]
+    [InlineData(false, 30, 25.4, 45, 45)]
+    public void OsdTarget_SwitchOn_MatchesHaloDeck(bool serviceRunning, int applied, double? spl, int setting, int expected)
+    {
+        Assert.Equal(expected, AllyDeckFeatureScope.ResolveOsdTargetWatts(true, serviceRunning, applied, spl, setting));
     }
 
     [Theory]

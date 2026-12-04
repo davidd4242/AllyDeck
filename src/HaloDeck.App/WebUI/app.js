@@ -1912,13 +1912,42 @@
     `;
   }
 
-  // AllyDeck：TDP / 风扇交给 Armoury Crate，后端快照里 powerControlEnabled=false。
+  // AllyDeck：“由 AllyDeck 管理功耗与风扇”开关（settings.enablePowerAndFanControl，默认关闭）。
+  // 关闭时 TDP / 风扇 / 稳帧省电入口隐藏，原位置显示一行说明和“在设置中开启”；打开后恢复 HaloDeck 原有界面。
   function isPowerControlEnabled() {
-    return state.snapshot?.powerControlEnabled !== false;
+    return state.snapshot?.powerControlEnabled === true;
   }
 
   function renderPowerManagedNote(extraClass = "") {
-    return `<div class="power-managed-note ${extraClass}">功耗与风扇请在 Armoury Crate 中设置</div>`;
+    return `
+      <div class="power-managed-note ${extraClass}">
+        <span class="power-managed-note-text">功耗与风扇由 Armoury Crate 管理</span>
+        <button class="bento-link-pill" data-open-power-control-setting="true" data-focusable="true">在设置中开启 ▸</button>
+      </div>
+    `;
+  }
+
+  function renderPowerControlSwitchRow(compact = false) {
+    const on = isPowerControlEnabled();
+    if (compact) {
+      return `
+        <div class="cw-row qam-compact-row">
+          <span class="cw-row-title">由 AllyDeck 管理功耗与风扇</span>
+          ${renderSwitch("swPowerControl", on)}
+        </div>
+      `;
+    }
+    return `
+      <div class="cw-row" style="min-height:46px;padding:9px 12px;">
+        <div class="cw-row-copy">
+          <span class="cw-row-title">由 AllyDeck 管理功耗与风扇</span>
+          <span class="cw-row-sub">${on
+            ? "已开启：TDP、风扇、稳帧省电由 AllyDeck 调节，可能与 Armoury Crate 的设置互相覆盖"
+            : "已关闭：功耗与风扇交给 Armoury Crate，AllyDeck 只显示读数"}</span>
+        </div>
+        ${renderSwitch("swPowerControl", on)}
+      </div>
+    `;
   }
 
   function renderSwitch(id, checked) {
@@ -3860,6 +3889,8 @@ ${powerCtl ? `
             <span class="hh-card-title">电源与系统偏好</span>
           </div>
           <div class="cw-group">
+            ${renderPowerControlSwitchRow(false)}
+
 ${isPowerControlEnabled() ? `
             <div class="cw-row" style="min-height:46px;padding:9px 12px;">
               <div class="cw-row-copy">
@@ -3887,7 +3918,7 @@ ${isPowerControlEnabled() ? `
               </div>
             </div>
 
-` : `<div class="cw-row" style="min-height:40px;padding:8px 12px;">${renderPowerManagedNote("cw-note")}</div>`}
+` : ""}
 
             <div class="cw-row" style="min-height:42px;padding:8px 12px;">
               <div class="cw-row-copy">
@@ -5407,6 +5438,7 @@ ${powerCtl ? `
               <span class="cw-row-title">机身键盘键呼出屏幕键盘</span>
               ${renderSwitch("swInterceptOsk", interceptOsk)}
             </div>
+            ${renderPowerControlSwitchRow(true)}
             ${isPowerControlEnabled() ? `
             <div class="cw-row qam-compact-row">
               <span class="cw-row-title">插拔电自动切功耗 (${settings.batteryTdpWatts || 25}W / ${settings.acTdpWatts || 55}W)</span>
@@ -6406,6 +6438,47 @@ ${powerCtl ? `
     } catch (err) {
       showToast(err.message, "error");
     }
+  }
+
+  async function setPowerAndFanControl(enabled) {
+    try {
+      const res = await rpc("setPowerAndFanControl", { enabled });
+      if (res?.message) showToast(res.message, enabled ? "success" : "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function openPowerControlConfirmModal() {
+    const modal = document.getElementById("modalBackdrop");
+    const title = document.getElementById("modalTitle");
+    const sub = document.getElementById("modalSubtitle");
+    const body = document.getElementById("modalBody");
+    if (!modal || !title || !sub || !body) return;
+    title.textContent = "由 AllyDeck 管理功耗与风扇";
+    sub.textContent = "";
+    body.innerHTML = `
+      <div class="power-control-confirm">
+        <p class="plugin-detail-desc">开启后 AllyDeck 会按自己的设置调节 TDP、风扇和稳帧省电，可能与 Armoury Crate 的设置互相覆盖。建议同时只用一个程序管理功耗与风扇。</p>
+        <div class="modal-actions" style="margin-top:12px;">
+          <button id="btnPowerControlConfirm" class="btn btn-primary" data-focusable="true">确认开启</button>
+          <button id="btnPowerControlCancel" class="btn" data-focusable="true">取消</button>
+        </div>
+      </div>
+    `;
+    modal.classList.remove("hidden");
+    localizeSubtree(modal);
+    const modalItems = getFocusableItems();
+    state.focusIndex = Math.max(0, modalItems.indexOf(document.getElementById("btnPowerControlConfirm")));
+    applySpatialFocus();
+    document.getElementById("btnPowerControlCancel")?.addEventListener("click", () => {
+      modal.classList.add("hidden");
+      applySpatialFocus();
+    });
+    document.getElementById("btnPowerControlConfirm")?.addEventListener("click", async () => {
+      modal.classList.add("hidden");
+      await setPowerAndFanControl(true);
+    });
   }
 
   function openPluginDetailModal(item) {
@@ -8517,6 +8590,24 @@ ${powerCtl ? `
     document.getElementById("setStartup")?.addEventListener("click", async () => {
       const s = state.snapshot.settings;
       await rpc("saveSettings", { ...s, launchAtWindowsStartup: !s.launchAtWindowsStartup });
+    });
+    document.querySelectorAll("[data-open-power-control-setting]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (IS_QAM) {
+          state.qamTab = "controls";
+          state.focusIndex = 0;
+          render();
+        } else {
+          navigateToSettings("system");
+        }
+      });
+    });
+    document.getElementById("swPowerControl")?.addEventListener("click", () => {
+      if (isPowerControlEnabled()) {
+        setPowerAndFanControl(false);
+      } else {
+        openPowerControlConfirmModal();
+      }
     });
     document.getElementById("swRunAsAdmin")?.addEventListener("click", async () => {
       const s = state.snapshot?.settings;
