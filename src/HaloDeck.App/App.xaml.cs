@@ -1328,6 +1328,9 @@ public partial class App : System.Windows.Application
         return 0;
     }
 
+    private static bool IsKnownSrMode(string? srMode) =>
+        srMode is "fsr4_int8" or "fsr4_int8_lite" or "xess" or "fsr31" or PresetCatalog.NativeSrMode;
+
     private static async Task<bool> WaitUntilAsync(CoreWebView2 core, string boolExpr, int timeoutMs = 8000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -1824,7 +1827,8 @@ public partial class App : System.Windows.Application
 
             bool tuneOk = optiTuneReady &&
                           tuneRoot.GetProperty("presetCount").GetInt32() == 4 &&
-                          tuneRoot.GetProperty("srPills").GetInt32() == 4 &&
+                          tuneRoot.GetProperty("srPills").GetInt32() is 4 or 5 && // 5 once the "native" (SR off) pill ships
+                          IsKnownSrMode(tuneRoot.GetProperty("srActive").GetString()) &&
                           tuneRoot.GetProperty("fgPills").GetInt32() == 3 &&
                           tuneRoot.GetProperty("targetChipsCount").GetInt32() == 0 &&
                           tuneRoot.GetProperty("hasConsolePickerBtn").GetBoolean() &&
