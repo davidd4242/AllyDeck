@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AllyDeck Spike</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 16px;
+      font: 14px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      background: #111418; color: #e8eaed;
+    }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .sub { color: #9aa0a6; font-size: 12px; margin-bottom: 16px; }
+    button {
+      width: 100%; padding: 14px; font-size: 16px; font-weight: 600;
+      color: #fff; background: #107c10; border: 2px solid transparent; border-radius: 8px;
+      cursor: pointer;
+    }
+    button:focus { outline: none; border-color: #fff; }
+    button:disabled { background: #3c4043; }
+    h2 { font-size: 13px; color: #9aa0a6; margin: 18px 0 6px; text-transform: uppercase; letter-spacing: .04em; }
+    pre {
+      margin: 0; padding: 10px; border-radius: 6px; background: #1c2026;
+      white-space: pre-wrap; word-break: break-all; font: 12px/1.45 Consolas, monospace;
+      max-height: 260px; overflow: auto;
+    }
+    .ok { color: #81c995; }
+    .err { color: #f28b82; }
+  </style>
+</head>
+<body>
+  <h1>AllyDeck Spike</h1>
+  <div class="sub">Game Bar 小组件 · WebView2 · AppService · 全信任进程</div>
+
+  <button id="ping" autofocus>Ping 后台</button>
+
+  <h2>结果</h2>
+  <pre id="result">还没有发送。</pre>
+
+  <h2>版本信息</h2>
+  <pre id="info">读取中…</pre>
+
+  <h2>事件</h2>
+  <pre id="events"></pre>
+
+  <script>
+    (function () {
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const hasBridge = !!(window.chrome && window.chrome.webview);
+      const pending = new Map();
+      let seq = 0;
+
+      function rpc(method, payload) {
+        return new Promise((resolve, reject) => {
+          if (!hasBridge) { reject(new Error("chrome.webview 不可用")); return; }
+          const id = "r_" + (++seq);
+          pending.set(id, { resolve, reject });
+          // 和 HaloDeck app.js 完全一样的消息格式
+          window.chrome.webview.postMessage({ id, method, payload: payload || {} });
+          setTimeout(() => {
+            if (pending.has(id)) { pending.delete(id); reject(new Error("超时（20 秒）没有回复")); }
+          }, 20000);
+        });
+      }
+
+      function logEvent(text) {
+        const el = $("events");
+        el.textContent = new Date().toLocaleTimeString() + "  " + text + "\n" + el.textContent;
+      }
+
+      if (hasBridge) {
+        window.chrome.webview.addEventListener("message", (event) => {
+          const msg = event.data;
+          if (!msg) return;
+          if (msg.type === "response" && msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id);
+            pending.delete(msg.id);
+            if (msg.ok) p.resolve(msg.result); else p.reject(new Error(msg.error || "操作失败"));
+          } else if (msg.type === "event") {
+            logEvent(msg.eventName + " " + JSON.stringify(msg.data));
+          }
+        });
+      }
+
+      $("ping").addEventListener("click", async () => {
+        const btn = $("ping");
+        const out = $("result");
+        btn.disabled = true;
+        out.className = "";
+        out.textContent = "发送中…（后台没在运行时会先拉起，最多等 10 秒）";
+        const t0 = performance.now();
+        try {
+          const result = await rpc("ping", { sentAt: new Date().toISOString() });
+          const ms = Math.round(performance.now() - t0);
+          out.className = "ok";
+          out.textContent = "往返 " + ms + " ms\n" + JSON.stringify(result, null, 2);
+        } catch (err) {
+          out.className = "err";
+          out.textContent = "失败：" + err.message;
+        } finally {
+          btn.disabled = false;
+          btn.focus();
+        }
+      });
+
+      async function loadInfo() {
+        const lines = ["UserAgent: " + navigator.userAgent, "chrome.webview: " + (hasBridge ? "可用" : "不可用")];
+        try {
+          const info = await rpc("widgetInfo");
+          lines.unshift(JSON.stringify(info, null, 2));
+        } catch (err) {
+          lines.unshift("widgetInfo 失败：" + err.message);
+        }
+        $("info").textContent = lines.join("\n");
+      }
+
+      loadInfo();
+      $("ping").focus();
+    })();
+  </script>
+</body>
+</html>

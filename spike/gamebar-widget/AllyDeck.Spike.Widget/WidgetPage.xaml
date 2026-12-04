@@ -1,0 +1,18 @@
+<Page
+    x:Class="AllyDeck.Spike.Widget.WidgetPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:muxc="using:Microsoft.UI.Xaml.Controls"
+    Background="#FF111418">
+    <Grid>
+        <muxc:WebView2 x:Name="Web" />
+        <!-- WebView2 起不来时用原生控件把错误显示出来，方便在实机上拍照反馈 -->
+        <ScrollViewer x:Name="StatusPanel" Background="#FF111418" Padding="16">
+            <TextBlock x:Name="StatusText"
+                       Foreground="White"
+                       TextWrapping="Wrap"
+                       IsTextSelectionEnabled="True"
+                       Text="AllyDeck Spike 正在启动…" />
+        </ScrollViewer>
+    </Grid>
+</Page>

@@ -1,0 +1,184 @@
+name: Spike - Game Bar widget MSIX
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 'spike/**' ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-msix:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      SPIKE_DIR: spike/gamebar-widget
+      PUBLISHER: CN=AllyDeck Spike Dev
+      ARTIFACT_NAME: AllyDeck-Spike-GameBarWidget-x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Visual Studio, UWP workload and Windows SDK
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          $vsVersion = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationVersion
+          if (-not $vsPath) { throw 'Visual Studio with MSBuild not found' }
+          Write-Host "Visual Studio: $vsPath ($vsVersion)"
+          $vsMajor = [int]($vsVersion.Split('.')[0])
+
+          function Test-UwpTooling {
+            $xaml = Get-ChildItem -Path (Join-Path $vsPath 'MSBuild\Microsoft\WindowsXaml') -Recurse -Filter 'Microsoft.Windows.UI.Xaml.CSharp.targets' -ErrorAction SilentlyContinue | Select-Object -First 1
+            $wap = Test-Path (Join-Path $vsPath 'MSBuild\Microsoft\DesktopBridge\Microsoft.DesktopBridge.targets')
+            Write-Host "UWP XAML targets: $([bool]$xaml)  DesktopBridge (wapproj) targets: $wap"
+            return ([bool]$xaml -and $wap)
+          }
+
+          if (-not (Test-UwpTooling)) {
+            Write-Host '::warning::UWP / MSIX packaging tooling missing, installing via vs_installer (takes a while)'
+            $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vs_installer.exe'
+            $installArgs = @(
+              'modify', '--installPath', "`"$vsPath`"",
+              '--add', 'Microsoft.VisualStudio.Workload.Universal',
+              '--add', 'Microsoft.VisualStudio.ComponentGroup.MSIX.Packaging',
+              '--includeRecommended', '--quiet', '--norestart', '--nocache'
+            )
+            $proc = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+            Write-Host "vs_installer exit code: $($proc.ExitCode)"
+            if (-not (Test-UwpTooling)) { throw 'UWP tooling still missing after vs_installer' }
+          }
+
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe' | Select-Object -First 1
+          Write-Host "MSBuild: $msbuild"
+
+          # 选同时具备 UAP 平台和 “Windows Desktop Extensions for the UWP” 的最高 SDK 版本
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          Write-Host 'UAP platforms:'; Get-ChildItem (Join-Path $kits 'Platforms\UAP') -Directory | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host 'WindowsDesktop extension SDKs:'; Get-ChildItem (Join-Path $kits 'Extension SDKs\WindowsDesktop') -Directory -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+          $uap = Get-ChildItem (Join-Path $kits 'Platforms\UAP') -Directory |
+            Where-Object { $_.Name -match '^10\.0\.\d+\.0$' -and (Test-Path (Join-Path $kits "Extension SDKs\WindowsDesktop\$($_.Name)")) } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $uap) { throw 'No Windows SDK with WindowsDesktop extension SDK found' }
+          Write-Host "Using Windows SDK $($uap.Name)"
+          dotnet --list-sdks
+
+          "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
+          "uap=$($uap.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Create per-run self-signed signing certificate
+        id: cert
+        shell: pwsh
+        run: |
+          $manifest = Join-Path $env:SPIKE_DIR 'AllyDeck.Spike.Package\Package.appxmanifest'
+          [xml]$xml = Get-Content -Raw -Path $manifest
+          $publisher = $xml.Package.Identity.Publisher
+          if ($publisher -ne $env:PUBLISHER) { throw "Manifest publisher '$publisher' != '$env:PUBLISHER'" }
+
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $env:PUBLISHER `
+            -KeyUsage DigitalSignature -FriendlyName 'AllyDeck Spike (CI)' `
+            -CertStoreLocation 'Cert:\CurrentUser\My' `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') `
+            -NotAfter (Get-Date).AddYears(1)
+          $cerPath = Join-Path $env:RUNNER_TEMP 'AllyDeck.Spike.cer'
+          Export-Certificate -Cert $cert -FilePath $cerPath -Type CERT | Out-Null
+          Write-Host "Certificate $($cert.Subject) $($cert.Thumbprint)"
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+          "cer=$cerPath" >> $env:GITHUB_OUTPUT
+
+      - name: Stamp package version
+        id: ver
+        shell: pwsh
+        run: |
+          $version = "0.1.$($env:GITHUB_RUN_NUMBER).0"
+          $manifest = Join-Path $env:SPIKE_DIR 'AllyDeck.Spike.Package\Package.appxmanifest'
+          $text = Get-Content -Raw -Path $manifest
+          $text = [regex]::Replace($text, '(<Identity\b[^>]*\bVersion=")[^"]+(")', "`${1}$version`${2}")
+          [IO.File]::WriteAllText((Resolve-Path $manifest), $text, (New-Object Text.UTF8Encoding($false)))
+          Write-Host "Package version: $version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build and package MSIX (msbuild)
+        shell: pwsh
+        run: |
+          $pkgOut = Join-Path $env:RUNNER_TEMP 'AppPackages'
+          $wapproj = Join-Path $env:SPIKE_DIR 'AllyDeck.Spike.Package\AllyDeck.Spike.Package.wapproj'
+          $msbuildArgs = @(
+            $wapproj, '/restore', '/m', '/nr:false',
+            '/p:Configuration=Release', '/p:Platform=x64',
+            "/p:SpikeUapVersion=${{ steps.vs.outputs.uap }}",
+            '/p:AppxBundle=Never', '/p:UapAppxPackageBuildMode=SideloadOnly',
+            '/p:GenerateAppxPackageOnBuild=true',
+            "/p:AppxPackageDir=$($pkgOut.Replace('\','/'))/",
+            '/p:AppxPackageSigningEnabled=true',
+            '/p:PackageCertificateThumbprint=${{ steps.cert.outputs.thumbprint }}',
+            "/bl:$env:RUNNER_TEMP/spike.binlog",
+            '/v:minimal', '/clp:Summary'
+          )
+          & '${{ steps.vs.outputs.msbuild }}' @msbuildArgs
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed with exit code $LASTEXITCODE" }
+
+      - name: Inspect package and stage artifact
+        shell: pwsh
+        run: |
+          $pkgOut = Join-Path $env:RUNNER_TEMP 'AppPackages'
+          Write-Host 'AppPackages:'; Get-ChildItem $pkgOut -Recurse -File | ForEach-Object { Write-Host "  $($_.FullName.Substring($pkgOut.Length)) ($($_.Length))" }
+          $msix = Get-ChildItem $pkgOut -Recurse -File -Filter '*.msix' | Select-Object -First 1
+          if (-not $msix) { throw 'No .msix produced' }
+
+          # 解开看实际布局和最终 AppxManifest，便于排查（路径、依赖、激活类注册）
+          $peek = Join-Path $env:RUNNER_TEMP 'msix-peek'
+          $zip = Join-Path $env:RUNNER_TEMP 'peek.zip'
+          Copy-Item $msix.FullName $zip -Force
+          Expand-Archive -Path $zip -DestinationPath $peek -Force
+          Write-Host 'Package layout (depth <= 2):'
+          Get-ChildItem $peek -Recurse -File | Where-Object { ($_.FullName.Substring($peek.Length).Split('\').Count) -le 3 } |
+            ForEach-Object { Write-Host "  $($_.FullName.Substring($peek.Length + 1))" }
+          Write-Host '----- AppxManifest.xml -----'
+          Get-Content (Join-Path $peek 'AppxManifest.xml') | Write-Host
+
+          [xml]$final = Get-Content -Raw (Join-Path $peek 'AppxManifest.xml')
+          foreach ($stub in $final.GetElementsByTagName('Path')) {
+            $p = Join-Path $peek $stub.InnerText
+            if (-not (Test-Path $p)) { Write-Host "::warning::manifest <Path> not found in package: $($stub.InnerText)" }
+          }
+          foreach ($app in $final.Package.Applications.Application) {
+            Write-Host "Application $($app.Id) Executable=$($app.Executable) EntryPoint=$($app.EntryPoint)"
+            if (-not (Test-Path (Join-Path $peek $app.Executable))) { Write-Host "::warning::Executable not found: $($app.Executable)" }
+          }
+          if (-not (Test-Path (Join-Path $peek 'AllyDeck.Spike.Host\AllyDeck.Spike.Host.exe'))) { throw 'Host exe missing from package' }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $msix.FullName (Join-Path $stage "AllyDeck.Spike_${{ steps.ver.outputs.version }}_x64.msix")
+          Copy-Item '${{ steps.cert.outputs.cer }}' (Join-Path $stage 'AllyDeck.Spike.cer')
+          Copy-Item (Join-Path $env:SPIKE_DIR 'install.ps1') $stage
+          Copy-Item (Join-Path $env:SPIKE_DIR 'README.md') $stage
+          $deps = Join-Path $msix.DirectoryName 'Dependencies\x64'
+          if (Test-Path $deps) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $stage 'Dependencies\x64') | Out-Null
+            Copy-Item (Join-Path $deps '*') (Join-Path $stage 'Dependencies\x64')
+          } else {
+            Write-Host '::warning::No Dependencies\x64 folder produced'
+          }
+          Write-Host 'Artifact contents:'; Get-ChildItem $stage -Recurse -File | ForEach-Object { Write-Host "  $($_.FullName.Substring($stage.Length + 1)) ($($_.Length))" }
+          Get-AuthenticodeSignature (Join-Path $stage "AllyDeck.Spike_${{ steps.ver.outputs.version }}_x64.msix") | Format-List Status, StatusMessage, SignerCertificate | Out-String | Write-Host
+
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/stage/
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-binlog
+          path: ${{ runner.temp }}/spike.binlog
+          if-no-files-found: ignore
