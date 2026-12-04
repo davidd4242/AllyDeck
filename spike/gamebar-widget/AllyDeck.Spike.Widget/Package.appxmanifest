@@ -2,11 +2,14 @@
 <!-- 只用于单独编译 UWP 项目；真正打进 MSIX 的是 AllyDeck.Spike.Package/Package.appxmanifest -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
-  IgnorableNamespaces="uap uap3">
+  IgnorableNamespaces="mp uap uap3">
 
   <Identity Name="AllyDeck.Spike" Publisher="CN=AllyDeck Spike Dev" Version="0.1.0.0" />
+
+  <mp:PhoneIdentity PhoneProductId="3FFEC2EF-05DA-4619-A4F1-06C93337BF09" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
   <Properties>
     <DisplayName>AllyDeck Spike</DisplayName>

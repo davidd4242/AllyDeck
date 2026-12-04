@@ -2,14 +2,17 @@
 <!-- 真正打进 MSIX 的 manifest。CI 会把 Identity 的 Version 改成 0.1.<run_number>.0。 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 desktop desktop6 rescap">
+  IgnorableNamespaces="mp uap uap3 desktop desktop6 rescap">
 
   <Identity Name="AllyDeck.Spike" Publisher="CN=AllyDeck Spike Dev" Version="0.1.0.0" />
+
+  <mp:PhoneIdentity PhoneProductId="3FFEC2EF-05DA-4619-A4F1-06C93337BF09" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
   <Properties>
     <DisplayName>AllyDeck Spike</DisplayName>
