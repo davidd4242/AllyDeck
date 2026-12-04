@@ -255,11 +255,11 @@ body.host-gamebar #toastStack .toast-item.success {
 
 body.host-gamebar .gb-console-foot {
   display: flex;
-  justify-content: flex-end;
+  gap: 8px;
   padding-top: 2px;
 }
 body.host-gamebar .gb-console-foot .btn {
-  width: 100%;
+  flex: 1;
   font-size: 12px;
   color: var(--gb-text2) !important;
 }

@@ -1211,6 +1211,7 @@ public sealed class WebUiBridge : IDisposable
                 "msSaveRule" => await MsSaveRuleAsync(payload),
                 "msDeleteRule" => await MsDeleteRuleAsync(payload),
                 "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
+                "runLosslessProbe" => await RunLosslessProbeAsync(payload),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
 
@@ -4137,6 +4138,40 @@ public sealed class WebUiBridge : IDisposable
             });
         }
         return new { available = _armouryCrateAppId != null, launched = action == "launch" && _armouryCrateAppId != null };
+    }
+
+    private async Task<object> RunLosslessProbeAsync(JsonElement payload)
+    {
+        bool openIssue = MsReadBool(payload, "openIssue", true);
+        var result = await Task.Run(LosslessProbe.Run);
+        try
+        {
+            System.Windows.Clipboard.SetText(result.Report);
+        }
+        catch { }
+
+        bool opened = false;
+        if (openIssue && PluginRegistryClient.IsAllowedHttpsUrl(result.IssueUrl))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = result.IssueUrl,
+                    UseShellExecute = true
+                });
+                opened = true;
+            }
+            catch { }
+        }
+        return new
+        {
+            ok = true,
+            report = result.Report,
+            savedPath = result.SavedPath,
+            issueUrl = result.IssueUrl,
+            openedIssue = opened
+        };
     }
 
     private object OpenExternalUrl(JsonElement payload)

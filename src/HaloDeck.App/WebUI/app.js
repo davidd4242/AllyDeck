@@ -5777,6 +5777,23 @@ ${isPowerControlEnabled() ? `
     });
     if (state.qamTab === "screens") bindGamebarScreensEvents();
     document.querySelector("[data-gb-console]")?.addEventListener("click", () => rpc("showConsole").catch(() => {}));
+    document.querySelector("[data-lossless-probe]")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn) btn.disabled = true;
+      showToast("正在采集 Lossless Scaling 探针…", "info");
+      try {
+        const res = await rpc("runLosslessProbe", { openIssue: true }, 12000);
+        if (res?.openedIssue) {
+          showToast("探针报告已复制到剪贴板并打开 GitHub 上报页", "success");
+        } else {
+          showToast(res?.savedPath ? "探针报告已保存到桌面并复制到剪贴板" : "探针报告已复制到剪贴板", "success");
+        }
+      } catch (err) {
+        showToast(err?.message || "探针采集失败", "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     document.querySelector("[data-gb-acc]")?.addEventListener("click", async () => {
       try {
         const res = await rpc("armouryCrate", { action: "launch" });
@@ -6122,6 +6139,7 @@ ${powerCtl ? `
           </div>
           ${IS_GAMEBAR ? `
             <div class="gb-console-foot">
+              <button class="btn btn-sm" data-lossless-probe="true" data-focusable="true">上报 Lossless 探针</button>
               <button class="btn btn-sm" data-gb-console="true" data-focusable="true">打开桌面主控台窗口</button>
             </div>
           ` : ""}
