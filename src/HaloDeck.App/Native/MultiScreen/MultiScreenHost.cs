@@ -231,11 +231,26 @@ internal sealed class MultiScreenHost : IDisposable
 
     // 接手两个 HRGN；成功时系统取得 outer，失败时调用方也无需回收。
     internal static bool TrySetOutline(nint window, nint outer, nint inner)
+        => TrySetOutline(
+            window,
+            outer,
+            inner,
+            static (dst, src1, src2, mode) => CombineRgn(dst, src1, src2, mode),
+            static (hwnd, rgn, redraw) => SetWindowRgn(hwnd, rgn, redraw),
+            static obj => { _ = DeleteObject(obj); });
+
+    internal static bool TrySetOutline(
+        nint window,
+        nint outer,
+        nint inner,
+        Func<nint, nint, nint, int, int> combineRgn,
+        Func<nint, nint, bool, int> setWindowRgn,
+        Action<nint> deleteObject)
     {
-        bool transferred = outer != 0 && inner != 0 && CombineRgn(outer, outer, inner, RGN_DIFF) != 0
-            && SetWindowRgn(window, outer, true) != 0;
-        if (inner != 0) DeleteObject(inner);
-        if (!transferred && outer != 0) DeleteObject(outer);
+        bool transferred = outer != 0 && inner != 0 && combineRgn(outer, outer, inner, RGN_DIFF) != 0
+            && setWindowRgn(window, outer, true) != 0;
+        if (inner != 0) deleteObject(inner);
+        if (!transferred && outer != 0) deleteObject(outer);
         return transferred;
     }
 

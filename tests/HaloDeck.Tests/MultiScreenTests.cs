@@ -1202,13 +1202,39 @@ public class MultiScreenNativeAndBridgeTests
     [Fact]
     public void Failed_region_transfer_releases_both_gdi_regions()
     {
-        nint outer = MultiScreenNative.CreateRectRgn(0, 0, 100, 100);
-        nint inner = MultiScreenNative.CreateRectRgn(5, 5, 95, 95);
-        Assert.NotEqual((nint)0, outer);
-        Assert.NotEqual((nint)0, inner);
-        Assert.False(MultiScreenHost.TrySetOutline(0, outer, inner));
-        Assert.False(MultiScreenNative.DeleteObject(outer));
-        Assert.False(MultiScreenNative.DeleteObject(inner));
+        var deletedOnSetFail = new List<nint>();
+        Assert.False(MultiScreenHost.TrySetOutline(
+            window: 0,
+            outer: (nint)101,
+            inner: (nint)202,
+            combineRgn: (_, _, _, _) => 1,
+            setWindowRgn: (_, _, _) => 0,
+            deleteObject: h => deletedOnSetFail.Add(h)));
+        Assert.Contains((nint)101, deletedOnSetFail);
+        Assert.Contains((nint)202, deletedOnSetFail);
+        Assert.Equal(2, deletedOnSetFail.Count);
+
+        var deletedOnCombineFail = new List<nint>();
+        Assert.False(MultiScreenHost.TrySetOutline(
+            window: (nint)1,
+            outer: (nint)303,
+            inner: (nint)404,
+            combineRgn: (_, _, _, _) => 0,
+            setWindowRgn: (_, _, _) => throw new InvalidOperationException("SetWindowRgn should not be called when CombineRgn fails"),
+            deleteObject: h => deletedOnCombineFail.Add(h)));
+        Assert.Contains((nint)303, deletedOnCombineFail);
+        Assert.Contains((nint)404, deletedOnCombineFail);
+        Assert.Equal(2, deletedOnCombineFail.Count);
+
+        var deletedOnSuccess = new List<nint>();
+        Assert.True(MultiScreenHost.TrySetOutline(
+            window: (nint)1,
+            outer: (nint)505,
+            inner: (nint)606,
+            combineRgn: (_, _, _, _) => 1,
+            setWindowRgn: (_, _, _) => 1,
+            deleteObject: h => deletedOnSuccess.Add(h)));
+        Assert.Equal(new[] { (nint)606 }, deletedOnSuccess);
     }
 
     [Fact]
