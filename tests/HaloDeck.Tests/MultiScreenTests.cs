@@ -705,7 +705,7 @@ public class MultiScreenForegroundTests
     public void Current_eligible_foreground_wins()
     {
         var p = ForegroundResolver.Pick(10, IsEligible, 20, new[] { (30L, false) });
-        Assert.Equal((10L, ForegroundResolver.SourceCurrent), p);
+        Assert.Equal((10L, ForegroundResolver.SourceCurrent), p!.Value);
     }
 
     [Fact]
@@ -713,16 +713,16 @@ public class MultiScreenForegroundTests
     {
         // 99 = Game Bar 浮层（不合格）
         var p = ForegroundResolver.Pick(99, IsEligible, 20, new[] { (30L, false) });
-        Assert.Equal((20L, ForegroundResolver.SourceLast), p);
+        Assert.Equal((20L, ForegroundResolver.SourceLast), p!.Value);
     }
 
     [Fact]
     public void Closed_last_window_falls_back_to_zorder_preferring_unminimized()
     {
         var p = ForegroundResolver.Pick(99, IsEligible, 55, new[] { (10L, true), (30L, false) });
-        Assert.Equal((30L, ForegroundResolver.SourceZOrder), p);
+        Assert.Equal((30L, ForegroundResolver.SourceZOrder), p!.Value);
         var q = ForegroundResolver.Pick(99, IsEligible, 0, new[] { (10L, true) });
-        Assert.Equal((10L, ForegroundResolver.SourceZOrder), q);
+        Assert.Equal((10L, ForegroundResolver.SourceZOrder), q!.Value);
     }
 
     [Fact]
