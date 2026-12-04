@@ -395,14 +395,21 @@ body.host-gamebar .gb-soon strong { color: var(--gb-text); font-size: 14px; }
 /* ================== 多屏分配 ================== */
 body.host-gamebar .gb-ms { display: flex; flex-direction: column; gap: 8px; padding: 0; }
 body.host-gamebar .gb-ms-map { position: relative; margin: 2px auto 0; }
-body.host-gamebar .gb-ms-screen { position: absolute; padding: 2px; box-sizing: border-box; }
+body.host-gamebar .gb-ms-screen {
+  position: absolute; padding: 2px; box-sizing: border-box;
+  background: transparent; border: 0; font: inherit; color: var(--gb-text); cursor: pointer;
+}
 body.host-gamebar .gb-ms-screen-in {
   width: 100%; height: 100%; box-sizing: border-box;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
   padding: 2px 4px; overflow: hidden; text-align: center;
   background: var(--gb-card); border: 1px solid var(--gb-line); border-radius: 8px;
 }
-body.host-gamebar .gb-ms-screen.is-fg .gb-ms-screen-in { background: var(--gb-red-soft); border: 2px solid var(--gb-red); }
+body.host-gamebar .gb-ms-screen:hover .gb-ms-screen-in { background: var(--gb-card-hover); }
+body.host-gamebar .gb-ms-screen.is-fg .gb-ms-screen-in { background: var(--gb-red); border: 1px solid var(--gb-red); }
+body.host-gamebar .gb-ms-screen.is-fg .gb-ms-spec { color: rgba(255, 255, 255, 0.88); }
+body.host-gamebar .gb-ms-screen.gp-focused { outline: none !important; }
+body.host-gamebar .gb-ms-screen.gp-focused .gb-ms-screen-in { outline: 2px solid #ffffff !important; outline-offset: 1px !important; }
 body.host-gamebar .gb-ms-num { font-size: 20px; line-height: 1; }
 body.host-gamebar .gb-ms-name { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 body.host-gamebar .gb-ms-spec { font-size: 10px; color: var(--gb-text2); white-space: nowrap; }

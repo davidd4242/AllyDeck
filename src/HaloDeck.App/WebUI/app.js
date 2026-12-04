@@ -5372,6 +5372,13 @@ ${isPowerControlEnabled() ? `
     return "";
   }
 
+  function msSelectedDisplay() {
+    const ms = msState();
+    const hit = ms.selectedDisplayId ? msDisplayById(ms.selectedDisplayId) : null;
+    if (hit) return hit;
+    return msForegroundDisplay() || ms.displays[0] || null;
+  }
+
   function renderMsLayout() {
     const ms = msState();
     const ds = ms.displays;
@@ -5381,25 +5388,26 @@ ${isPowerControlEnabled() ? `
     const maxY = Math.max(...ds.map((d) => d.y + d.h));
     const W = Math.max(1, maxX - minX);
     const H = Math.max(1, maxY - minY);
-    const fg = msForegroundDisplay();
+    const sel = msSelectedDisplay();
     const boxes = ds.map((d) => {
       const l = ((d.x - minX) / W) * 100;
       const t = ((d.y - minY) / H) * 100;
       const w = (d.w / W) * 100;
       const h = (d.h / H) * 100;
       const spec = `${d.w}×${d.h}${d.hz ? ` · ${Math.round(d.hz)}Hz` : ""}`;
+      const isSel = sel && sel.id === d.id;
       return `
-        <div class="gb-ms-screen ${fg && fg.id === d.id ? "is-fg" : ""}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%;">
+        <button type="button" class="gb-ms-screen ${isSel ? "is-fg" : ""}" data-ms-display="${esc(d.id)}" data-focusable="true" aria-pressed="${isSel ? "true" : "false"}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%;">
           <div class="gb-ms-screen-in">
             <span class="gb-ms-num">${d.index}</span>
             <span class="gb-ms-name">${esc(msDisplayTitle(d))}</span>
             <span class="gb-ms-spec">${esc(spec)}</span>
           </div>
-        </div>`;
+        </button>`;
     }).join("");
     return `
       <div class="gb-card gb-ms-layout">
-        <div class="gb-card-title"><span>屏幕布局</span><span class="gb-card-sub">${esc(fg ? `当前焦点在屏幕 ${fg.index}` : "")}</span></div>
+        <div class="gb-card-title"><span>屏幕布局</span><span class="gb-card-sub">${esc(sel ? `已选屏幕 ${sel.index} · 点选切换` : "")}</span></div>
         <div class="gb-ms-map" style="width:min(100%, calc(130px * ${W} / ${H}));aspect-ratio:${W} / ${H};">${boxes}</div>
       </div>`;
   }
@@ -5532,12 +5540,16 @@ ${isPowerControlEnabled() ? `
           <span>接上第二块屏幕后，就可以在这里分配程序</span>
         </div>`;
     } else {
+      const sel = msSelectedDisplay();
+      const visibleWins = sel ? ms.windows.filter((w) => w.displayId === sel.id) : ms.windows;
+      const progTitle = sel ? `屏幕 ${sel.index} 上运行的程序` : "正在运行的程序";
+      const emptyHint = sel ? `屏幕 ${sel.index} 上暂无可分配的程序窗口` : "没有可分配的程序窗口";
       body = `
         ${renderMsLayout()}
         <div class="gb-card gb-ms-programs">
-          <div class="gb-card-title"><span>正在运行的程序</span><span class="gb-card-sub">${ms.windows.length}</span></div>
+          <div class="gb-card-title"><span>${esc(progTitle)}</span><span class="gb-card-sub">${visibleWins.length}</span></div>
           <div class="gb-ms-list">
-            ${ms.windows.length ? ms.windows.map(renderMsWindowRow).join("") : `<div class="gb-ms-hint gb-ms-none">没有可分配的程序窗口</div>`}
+            ${visibleWins.length ? visibleWins.map(renderMsWindowRow).join("") : `<div class="gb-ms-hint gb-ms-none">${esc(emptyHint)}</div>`}
           </div>
         </div>
         <div class="gb-card gb-ms-rules">
@@ -5633,6 +5645,13 @@ ${isPowerControlEnabled() ? `
     const ms = msState();
     const on = (sel, fn) => document.querySelectorAll(sel).forEach((el) => el.addEventListener("click", () => fn(el)));
     on("[data-ms-refresh]", () => { ms.loaded = false; ms.error = ""; render(); });
+    on("[data-ms-display]", (el) => {
+      ms.selectedDisplayId = el.dataset.msDisplay;
+      const idx = state.focusIndex;
+      render();
+      state.focusIndex = idx;
+      applySpatialFocus();
+    });
     on("[data-ms-win]", (el) => {
       const w = ms.windows.find((x) => x.hwnd === el.dataset.msWin);
       if (!w) return;
