@@ -232,7 +232,9 @@ public sealed class GameBarActivationSignalTests
         string name = UniqueName();
         var primary = GameBarActivationSignal.CreatePrimary(name);
         primary.Dispose();
-        Assert.False(GameBarActivationSignal.TrySignalExisting(name));
+        // 线程池等待线程可能在 Unregister 回调之后才释放它持有的句柄引用，允许短暂延迟
+        bool gone = SpinWait.SpinUntil(() => !GameBarActivationSignal.TrySignalExisting(name), TimeSpan.FromSeconds(2));
+        Assert.True(gone, "named event still exists 2s after the primary was disposed");
     }
 
     [Fact]
