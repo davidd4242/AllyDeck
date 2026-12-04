@@ -3723,7 +3723,7 @@ public sealed class WebUiBridge : IDisposable
         };
     }
 
-    private const string ElevatedStartupTaskName = "HaloDeck_AutoStart";
+    private const string ElevatedStartupTaskName = "AllyDeck_AutoStart";
 
     private static void ApplyWindowsStartup(bool enabled, bool runAsAdmin = false)
     {
@@ -3738,7 +3738,7 @@ public sealed class WebUiBridge : IDisposable
                 // HKCU\Run cannot launch elevated apps without UAC prompts; register an ONLOGON HIGHEST task instead.
                 if (TryRegisterElevatedStartupTask(exePath))
                 {
-                    key?.DeleteValue("HaloDeck", throwOnMissingValue: false);
+                    key?.DeleteValue("AllyDeck", throwOnMissingValue: false);
                     return;
                 }
             }
@@ -3753,12 +3753,12 @@ public sealed class WebUiBridge : IDisposable
             {
                 if (!string.IsNullOrWhiteSpace(exePath))
                 {
-                    key.SetValue("HaloDeck", $"\"{exePath}\" --minimized");
+                    key.SetValue("AllyDeck", $"\"{exePath}\" --minimized");
                 }
             }
             else
             {
-                key.DeleteValue("HaloDeck", throwOnMissingValue: false);
+                key.DeleteValue("AllyDeck", throwOnMissingValue: false);
             }
         }
         catch
@@ -3810,7 +3810,7 @@ public sealed class WebUiBridge : IDisposable
 
             dynamic task = scheduler.NewTask(0);
             task.RegistrationInfo.Description = "HaloDeck Handheld Control Center";
-            task.RegistrationInfo.Author = "HaloDeck";
+            task.RegistrationInfo.Author = "AllyDeck";
             task.Principal.LogonType = 3; // TASK_LOGON_INTERACTIVE_TOKEN
             task.Principal.RunLevel = 1;  // TASK_RUNLEVEL_HIGHEST
 

@@ -1,4 +1,4 @@
-/* HaloDeck Bilingual i18n Runtime Engine (zh-CN / en-US / auto) */
+/* AllyDeck Bilingual i18n Runtime Engine (zh-CN / en-US / auto) */
 (function () {
   "use strict";
 
@@ -195,7 +195,7 @@
 
   function localizeChrome() {
     if (origDocumentTitle === null) {
-      origDocumentTitle = document.title || "HaloDeck · 掌机全能控制中心";
+      origDocumentTitle = document.title || "AllyDeck · 掌机全能控制中心";
     }
     document.title = currentLang === "en-US" ? tr(origDocumentTitle, "en-US") : origDocumentTitle;
 

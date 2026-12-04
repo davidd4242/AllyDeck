@@ -1375,7 +1375,7 @@
       // Multi-slot custom/factory macro with gaps or pauses: preserve unless user explicitly edits
       return { key: -1, combo: [], legacyMode0: false };
     }
-    // Legacy v0.5.x HaloDeck wrote mode=0; show its key so user can re-apply in fixed V2 mode=2 format
+    // Legacy v0.5.x AllyDeck wrote mode=0; show its key so user can re-apply in fixed V2 mode=2 format
     return { key: safeKey, combo: [], legacyMode0: mode === 0 && safeKey > 0 };
   }
 
@@ -2710,7 +2710,7 @@
       : level === 1
         ? [`${sys.currentFps > 0 ? `${sys.currentFps} FPS · ` : ""}APU ${sys.apuPowerWatts?.toFixed(1) || "--"}W · C${sys.cpuTempC || "--"}°/G${sys.gpuTempC || "--"}° · ${sys.hasBattery ? `${sys.batteryPercent}%` : "AC"}`]
         : [
-            `${getActiveGame()?.title || "HaloDeck"} · ${fpsText}`,
+            `${getActiveGame()?.title || "AllyDeck"} · ${fpsText}`,
             `APU ${sys.apuPowerWatts?.toFixed(1) || "--"}W · GPU ${sys.gpuUsagePercent || 0}% (${sys.gpuTempC || "--"}°C) · CPU ${sys.cpuUsagePercent || 0}% (${sys.cpuTempC || "--"}°C)`,
             `VRAM ${vramUsedGb}/${vramTotalGb}G (共享${sharedGb}G) · ${formatPowerBadge(sys)}`
           ];
@@ -3052,7 +3052,7 @@
     return { id: "custom", label: `自定义镜像 · ${host || clean}`, shortLabel: host || clean, prefix: clean };
   }
 
-  function getParentDirPath(filePath, fallback = "%LocalAppData%\\HaloDeck") {
+  function getParentDirPath(filePath, fallback = "%LocalAppData%\\AllyDeck") {
     const raw = String(filePath || "").trim();
     if (!raw) return fallback;
     const idx = Math.max(raw.lastIndexOf("\\"), raw.lastIndexOf("/"));
@@ -3097,8 +3097,8 @@
     const vramMb = snap.dedicatedVramMb > 0 ? snap.dedicatedVramMb : (sys.vramTotalMb || 16384);
     const vramTotalGb = (vramMb / 1024).toFixed(0);
     return [
-      "=== HaloDeck 环境诊断报告 ===",
-      `版本与权限: HaloDeck v${snap.appVersion || "0.6.3"} (${snap.isElevated ? "管理员权限" : "标准用户权限"})`,
+      "=== AllyDeck 环境诊断报告 ===",
+      `版本与权限: AllyDeck v${snap.appVersion || "0.6.3"} (${snap.isElevated ? "管理员权限" : "标准用户权限"})`,
       `硬件守护与驱动: HaloDeckHardwareSvc running=${!!hw.serviceRunning} v${hw.daemonVersion || 0} | PawnIO/SMU=${!!hw.smuReady} | EC=${!!hw.ecReady}`,
       `功耗与散热: TDP=${settings.currentTdpWatts || 40}W (PM SPL=${hw.hwStapmLimitWatts ?? "--"}W) | Fan=${settings.fanMode || "auto"} (${hw.fanRpm || 0} RPM)`,
       `显示与显存: ${sys.screenWidth || 1920}x${sys.screenHeight || 1080}@${sys.refreshRateHz || 120}Hz${sys.isDynamicRefreshRate ? " DRR" : ""} | VRAM=${vramTotalGb}GB | RAM=${sys.totalRamGb || "--"}GB`,
@@ -3494,7 +3494,7 @@
     const customExts = snap.customExtensions || [];
     const plugins = snap.plugins || [];
     const activeSlot = settings.activeOptiScalerSlot || "OptiScalerNightly";
-    const userDataDir = snap.userDataDirectory || getParentDirPath(snap.settingsFilePath, "C:\\Users\\***\\AppData\\Local\\HaloDeck");
+    const userDataDir = snap.userDataDirectory || getParentDirPath(snap.settingsFilePath, "C:\\Users\\***\\AppData\\Local\\AllyDeck");
     const logsDir = snap.logDirectory || `${userDataDir}\\logs`;
 
     const navIcons = {
@@ -3612,7 +3612,7 @@
             <div class="cw-row" style="min-height:42px;padding:8px 12px;">
               <div class="cw-row-copy">
                 <span class="cw-row-title">机身切换鼠标键呼出侧栏</span>
-                <span class="cw-row-sub">短按机身切换鼠标键直接呼出或收起 HaloDeck 快捷侧栏，不占用手柄 Menu 键</span>
+                <span class="cw-row-sub">短按机身切换鼠标键直接呼出或收起 AllyDeck 快捷侧栏，不占用手柄 Menu 键</span>
               </div>
               ${renderSwitch("swPhysicalMenuQam", interceptMenuBtn)}
             </div>
@@ -3893,7 +3893,7 @@
         <div class="settings-section-head">
           <div>
             <h2>组件与许可</h2>
-            <p>查看 HaloDeck 使用的底层驱动、开源超分组件状态与开源协议致谢</p>
+            <p>查看 AllyDeck 使用的底层驱动、开源超分组件状态与开源协议致谢</p>
           </div>
           <div style="display:flex;gap:6px;">
             <button id="btnOpenComponentsDir" class="btn btn-sm" data-focusable="true">打开组件目录</button>
@@ -4069,7 +4069,7 @@
               </div>
               <div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <strong class="about-brand-name">HaloDeck</strong>
+                  <strong class="about-brand-name">AllyDeck</strong>
                   <span class="hh-card-badge">v${esc(curVer)}</span>
                   ${hasUpd
                     ? `<span class="hh-card-badge live">发现新版 v${esc(upd.latestVersion)}${upd.isPrerelease ? " RC" : ""}</span>`
@@ -4199,7 +4199,7 @@
                     <span class="diag-chip ${env.registerHotKeyF13Ok ? "ok" : "warn"}">HotKey(F13): ${env.registerHotKeyF13Ok ? "就绪" : `占用(${env.registerHotKeyF13Error || 0})`}</span>
                     <span class="diag-chip">XInput: ${esc(env.xInputBackend || "unknown")} (${env.connectedXInputCount ?? 0})</span>
                     <span class="diag-chip ${env.gpdToolRunning ? "warn" : "ok"}">GPDTool: ${env.gpdToolRunning ? (env.gpdToolElevated ? "运行中(管理员)" : "运行中") : "未运行"}</span>
-                    <span class="diag-chip">${env.selfElevated ? "HaloDeck: 管理员" : "HaloDeck: 标准权限"}</span>
+                    <span class="diag-chip">${env.selfElevated ? "AllyDeck: 管理员" : "AllyDeck: 标准权限"}</span>
                   </div>
                   <div class="diag-capture-log">
                     ${evs.length === 0
@@ -6004,7 +6004,7 @@
               ${communityIndexEnabled ? `
                 <div class="plugin-community-disclaimer" role="note">
                   <span class="plugin-community-disclaimer-icon" aria-hidden="true">⚠</span>
-                  <span>已开启社区第三方插件源检索：标注「社区第三方 · 非官方」的插件由外部作者独立维护，HaloDeck 不保证其纯净性、安全性或反作弊兼容性，请自行审查源码与权限后按需安装。</span>
+                  <span>已开启社区第三方插件源检索：标注「社区第三方 · 非官方」的插件由外部作者独立维护，AllyDeck 不保证其纯净性、安全性或反作弊兼容性，请自行审查源码与权限后按需安装。</span>
                 </div>
               ` : ""}
 
@@ -6191,7 +6191,7 @@
         ${communityIndexEnabled ? `
           <div class="plugin-community-disclaimer is-qam" role="note">
             <span class="plugin-community-disclaimer-icon" aria-hidden="true">⚠</span>
-            <span>已开启社区第三方插件源检索：标注「社区第三方 · 非官方」的插件由外部作者独立维护，HaloDeck 不保证其纯净性、安全性或反作弊兼容性，请自行审查源码与权限后按需安装。</span>
+            <span>已开启社区第三方插件源检索：标注「社区第三方 · 非官方」的插件由外部作者独立维护，AllyDeck 不保证其纯净性、安全性或反作弊兼容性，请自行审查源码与权限后按需安装。</span>
           </div>
         ` : ""}
         <div id="pluginDlProgressBanner" class="plugin-dl-banner ${dlProg ? "" : "hidden"}">
@@ -6264,7 +6264,7 @@
     body.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:12px;">
         <div class="plugin-consent-warn">
-          该插件由第三方社区开发者提供，并非 HaloDeck 官方内置功能。启用后请自行甄别其来源与用途，切勿在联机反作弊游戏中使用违规工具。
+          该插件由第三方社区开发者提供，并非 AllyDeck 官方内置功能。启用后请自行甄别其来源与用途，切勿在联机反作弊游戏中使用违规工具。
         </div>
         <div>
           <div style="font-size:12px;font-weight:700;margin-bottom:6px;">该插件申请的权限：</div>
@@ -6766,7 +6766,7 @@
     });
   }
 
-  // Strict sandboxed iframe <-> HaloDeck host bridge (only trusts the currently mounted activePluginFrame)
+  // Strict sandboxed iframe <-> AllyDeck host bridge (only trusts the currently mounted activePluginFrame)
   window.addEventListener("message", async (event) => {
     const msg = event.data;
     if (!msg || !msg.__halodeckPlugin) return;
@@ -8160,7 +8160,7 @@
         // Non-fatal clipboard failure
       }
       try {
-        await rpc("openExternalUrl", { url: "https://github.com/Lokilankaaa/HaloDeck/issues/new" });
+        await rpc("openExternalUrl", { url: "https://github.com/davidd4242/AllyDeck/issues/new" });
       } catch (err) {
         showToast(err.message || "无法打开外部链接", "error");
       }
@@ -8244,7 +8244,7 @@
       }
     });
     document.getElementById("btnOpenUpdateNotes")?.addEventListener("click", async () => {
-      const url = state.snapshot?.latestUpdate?.htmlUrl || "https://github.com/Lokilankaaa/HaloDeck/releases";
+      const url = state.snapshot?.latestUpdate?.htmlUrl || "https://github.com/davidd4242/AllyDeck/releases";
       try {
         await rpc("openExternalUrl", { url });
       } catch (err) {
@@ -8927,7 +8927,7 @@
       const deployed = data?.manifest?.createdFiles || data?.manifest?.deployedFiles || [];
       const filesLine = deployed.length
         ? `已部署文件 (${deployed.length})：${deployed.join(", ")}`
-        : "当前尚未通过 HaloDeck 写入注入清单。";
+        : "当前尚未通过 AllyDeck 写入注入清单。";
       body.innerHTML = `
         <div class="pill-badge ${data?.iniExists ? "blue" : ""}" style="align-self:flex-start">${esc(filesLine)}</div>
         <div class="section-label" style="margin-top:4px;"><span>OptiScaler.ini 内容预览</span></div>
@@ -9544,7 +9544,7 @@
     const prog = state.appUpdateProgress;
     const includePre = !!state.appUpdateIncludePrerelease;
 
-    title.textContent = "HaloDeck 在线检查与自我更新";
+    title.textContent = "AllyDeck 在线检查与自我更新";
     sub.textContent = `当前版本 v${curVer} · GitHub Releases 安全更新通道（支持镜像加速与 SHA-256 校验）`;
 
     body.innerHTML = `
@@ -9615,7 +9615,7 @@
       }
     });
     document.getElementById("btnModalOpenReleases")?.addEventListener("click", async () => {
-      const url = state.snapshot?.latestUpdate?.htmlUrl || "https://github.com/Lokilankaaa/HaloDeck/releases";
+      const url = state.snapshot?.latestUpdate?.htmlUrl || "https://github.com/davidd4242/AllyDeck/releases";
       try { await rpc("openExternalUrl", { url }); } catch (err) { showToast(err.message, "error"); }
     });
   }

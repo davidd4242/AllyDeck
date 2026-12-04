@@ -14,7 +14,7 @@ public static class HaloDeckPaths
         }
 
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string newRoot = Path.Combine(localAppData, "HaloDeck");
+        string newRoot = Path.Combine(localAppData, "AllyDeck");
         Directory.CreateDirectory(newRoot);
 
         TryMigrateLegacyAppData(localAppData, newRoot);

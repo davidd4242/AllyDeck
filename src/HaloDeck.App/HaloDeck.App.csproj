@@ -10,8 +10,8 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>HaloDeck</AssemblyName>
     <RootNamespace>HaloDeck.App</RootNamespace>
-    <Product>HaloDeck</Product>
-    <Company>HaloDeck</Company>
+    <Product>AllyDeck</Product>
+    <Company>AllyDeck</Company>
     <Version>0.6.7</Version>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <StartupObject>HaloDeck.App.Program</StartupObject>

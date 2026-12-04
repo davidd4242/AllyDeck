@@ -136,7 +136,8 @@ app.js  rpc(method, payload)
 - 方案：`AllyDeck.Package`（Windows 应用打包项目 `.wapproj`），里面放两个应用：UWP 小组件 + 全信任的 AllyDeck.exe。
 - 签名：**决定长期使用自签名**（2026-12-04，用户决定：AllyDeck 只给自己用，不做正式代码签名，也不上架商店）。CI 改为**固定一张自签名证书**（PFX 和密码存在 GitHub Secrets，有效期 5 年），这样 Ally X 只需导入一次 `.cer`，以后每次更新双击 `.msix` 覆盖安装即可。因为智能应用控制会拦截未签名的 exe，**不再发布 Inno 安装 exe**，Release 附件只放 `.msix`、`.cer` 和依赖包。
 - CI：沿用 `build-and-release.yml`，新增 msbuild 打 MSIX 的步骤（`windows-latest` 自带 VS 2022；**需确认**它带 UWP 工作负载，没有的话就用 `vs_installer` 补装）。产物：`AllyDeck_x64.msix` + `AllyDeck.cer` + `install.ps1`。
-- 改名范围：程序集名、窗口标题、托盘、数据目录（`%LOCALAPPDATA%\AllyDeck`）、任务计划名、自动更新源（指向 `davidd4242/AllyDeck`）、插件商店源（暂时仍用 HaloDeck 官方商店）。代码命名空间 `HaloDeck.*` **暂不改名**，方便以后合并上游更新。
+- 改名范围（第 1 阶段已完成）：界面品牌文字（中英文同步）、窗口标题、托盘、数据目录（`%LOCALAPPDATA%\AllyDeck`）、单实例互斥锁、开机自启任务名与 Run 键、自动更新源和 issue 链接（指向 `davidd4242/AllyDeck`）。**保持不变**：可执行文件名 `HaloDeck.exe`（自更新脚本和插件运行器 `--plugin-worker` 都依赖它；用户在 Game Bar 和开始菜单里看到的名字由 MSIX 清单决定）、代码命名空间 `HaloDeck.*`、插件 SDK（`HaloDeckPlugin`）、插件商店及其名称、硬件服务名 `HaloDeckHardwareSvc`、关于页里对上游 HaloDeck 仓库的致谢链接。这样以后合并上游更新时冲突最少。
+- 打包为 MSIX 后，HaloDeck 原有的“原地替换 exe”式自更新不能用（安装目录只读），第 2 阶段要在打包运行时关闭它，只保留“检查新版本 → 打开 Release 页面”。
 
 ---
 
