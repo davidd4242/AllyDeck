@@ -28,6 +28,9 @@ namespace AllyDeck.GameBarWidget
 
         public WidgetPage()
         {
+            // 让 WebView2 的默认背景透明（ARGB=00FFFFFF），页面 body 为 transparent 时 Game Bar 自己的半透明面板会透出来。
+            // 必须在创建 WebView2 控件（InitializeComponent）之前设置。
+            Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "00FFFFFF");
             InitializeComponent();
             Loaded += OnLoaded;
             Unloaded += OnUnloaded;
