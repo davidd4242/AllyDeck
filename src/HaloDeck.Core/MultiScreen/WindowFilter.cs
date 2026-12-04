@@ -41,6 +41,7 @@ public static class WindowFilter
         "SystemSettingsBroker.exe",
         "ScreenClippingHost.exe",
         "PeopleExperienceHost.exe",
+        "LogonUI.exe",
     };
 
     /// <summary>shell / 桌面 / 任务栏窗口类。</summary>

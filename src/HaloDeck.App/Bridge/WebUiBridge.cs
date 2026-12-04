@@ -192,6 +192,7 @@ public sealed class WebUiBridge : IDisposable
         _multiScreen = new MultiScreenService(MultiScreenLog.Write);
         _multiScreen.DisplaysChanged += ev => BroadcastEvent("msDisplaysChanged", ev);
         _multiScreen.RuleApplied += ev => BroadcastEvent("msRuleApplied", ev);
+        _multiScreen.ForegroundChanged += ev => BroadcastEvent("msForegroundChanged", ev);
 
         if (!IsVerifyOrCaptureCliRun)
         {

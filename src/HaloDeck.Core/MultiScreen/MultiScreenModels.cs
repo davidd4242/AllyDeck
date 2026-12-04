@@ -192,6 +192,8 @@ public sealed record WindowInfo
 {
     public string Hwnd { get; init; } = "";
     public string Title { get; init; } = "";
+    /// <summary>显示名：exe 的 FileDescription，没有时用进程名去掉 .exe。</summary>
+    public string Name { get; init; } = "";
     public string ProcessName { get; init; } = "";
     public int ProcessId { get; init; }
     public string? ExePath { get; init; }
@@ -259,4 +261,36 @@ public sealed record PlacementResult
 
     public static PlacementResult Success(RectI bounds) => new() { Ok = true, Bounds = bounds };
     public static PlacementResult Fail(string code, string message) => new() { Ok = false, ErrorCode = code, Message = message };
+}
+
+/// <summary>“当前程序”的选取逻辑（纯逻辑）。</summary>
+public static class ForegroundResolver
+{
+    public const string SourceCurrent = "current";
+    public const string SourceLast = "last";
+    public const string SourceZOrder = "zorder";
+
+    /// <summary>
+    /// 1) 当前前台合格 → current；2) 跟踪到的最近合格前台仍有效 → last；
+    /// 3) Z 序里第一个合格窗口（优先未最小化）→ zorder；4) 都没有 → null（桌面）。
+    /// </summary>
+    public static (long Hwnd, string Source)? Pick(
+        long current, Func<long, bool> isEligible, long lastTracked,
+        IEnumerable<(long Hwnd, bool Minimized)> zOrderEligible)
+    {
+        if (current != 0 && isEligible(current)) return (current, SourceCurrent);
+        if (lastTracked != 0 && lastTracked != current && isEligible(lastTracked)) return (lastTracked, SourceLast);
+        var list = zOrderEligible.ToList();
+        var pick = list.FirstOrDefault(w => !w.Minimized);
+        if (pick.Hwnd == 0) pick = list.FirstOrDefault();
+        return pick.Hwnd != 0 ? (pick.Hwnd, SourceZOrder) : null;
+    }
+
+    /// <summary>显示名：FileDescription 优先（去空白），否则进程名去掉 .exe。</summary>
+    public static string DisplayName(string? fileDescription, string? processName)
+    {
+        if (!string.IsNullOrWhiteSpace(fileDescription)) return fileDescription.Trim();
+        string p = (processName ?? "").Trim();
+        return p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? p[..^4] : p;
+    }
 }

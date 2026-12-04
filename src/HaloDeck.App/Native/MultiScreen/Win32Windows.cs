@@ -249,6 +249,35 @@ internal sealed class Win32WindowEnumerator
         return n > 0 ? new string(buf, 0, n) : "";
     }
 
+    private readonly object _nameGate = new();
+    private readonly Dictionary<string, string> _nameCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>显示名：exe 的 FileDescription（如 "Google Chrome"），没有时用进程名。按 exe 路径缓存。</summary>
+    public string GetDisplayName(string? exePath, string processName)
+    {
+        if (string.IsNullOrEmpty(exePath)) return ForegroundResolver.DisplayName(null, processName);
+        lock (_nameGate)
+        {
+            if (_nameCache.TryGetValue(exePath, out var hit)) return hit;
+        }
+        string? desc = null;
+        try
+        {
+            desc = System.Diagnostics.FileVersionInfo.GetVersionInfo(exePath).FileDescription;
+        }
+        catch
+        {
+            // WindowsApps 等目录可能拒绝访问
+        }
+        string name = ForegroundResolver.DisplayName(desc, processName);
+        lock (_nameGate)
+        {
+            if (_nameCache.Count >= IconCacheMax) _nameCache.Clear();
+            _nameCache[exePath] = name;
+        }
+        return name;
+    }
+
     /// <summary>32px PNG 图标（data URI），按 exe 路径缓存；取不到 exe 图标时退回窗口图标（按 hwnd 缓存）。</summary>
     public string? GetIconDataUri(long hwnd, string? exePath)
     {

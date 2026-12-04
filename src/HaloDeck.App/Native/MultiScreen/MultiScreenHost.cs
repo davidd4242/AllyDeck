@@ -107,6 +107,7 @@ internal sealed class MultiScreenHost : IDisposable
             _winEventProc = OnWinEvent;
             uint flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             AddHook(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, _winEventProc, 0, 0, flags));
+            AddHook(SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, 0, _winEventProc, 0, 0, flags));
             AddHook(SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, 0, _winEventProc, 0, 0, flags));
             AddHook(SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, 0, _winEventProc, 0, 0, flags));
             _log($"multiscreen host: started, hooks={_hooks.Count}");
@@ -145,7 +146,7 @@ internal sealed class MultiScreenHost : IDisposable
     private void OnWinEvent(nint hook, uint eventType, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (hwnd == 0 || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
-        if (eventType != EVENT_SYSTEM_FOREGROUND && GetAncestor(hwnd, GA_ROOT) != hwnd) return; // 只关心顶层窗口
+        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return; // 只关心顶层窗口
         try
         {
             WindowEvent?.Invoke(eventType, hwnd);

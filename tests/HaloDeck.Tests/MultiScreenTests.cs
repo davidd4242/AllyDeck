@@ -695,3 +695,77 @@ public class MultiScreenRuleStoreTests : IDisposable
         Assert.Equal(2, n);
     }
 }
+
+public class MultiScreenForegroundTests
+{
+    private static readonly HashSet<long> Eligible = new() { 10, 20, 30 };
+    private static bool IsEligible(long h) => Eligible.Contains(h);
+
+    [Fact]
+    public void Current_eligible_foreground_wins()
+    {
+        var p = ForegroundResolver.Pick(10, IsEligible, 20, new[] { (30L, false) });
+        Assert.Equal((10L, ForegroundResolver.SourceCurrent), p);
+    }
+
+    [Fact]
+    public void Game_bar_in_front_falls_back_to_last_real_program()
+    {
+        // 99 = Game Bar 浮层（不合格）
+        var p = ForegroundResolver.Pick(99, IsEligible, 20, new[] { (30L, false) });
+        Assert.Equal((20L, ForegroundResolver.SourceLast), p);
+    }
+
+    [Fact]
+    public void Closed_last_window_falls_back_to_zorder_preferring_unminimized()
+    {
+        var p = ForegroundResolver.Pick(99, IsEligible, 55, new[] { (10L, true), (30L, false) });
+        Assert.Equal((30L, ForegroundResolver.SourceZOrder), p);
+        var q = ForegroundResolver.Pick(99, IsEligible, 0, new[] { (10L, true) });
+        Assert.Equal((10L, ForegroundResolver.SourceZOrder), q);
+    }
+
+    [Fact]
+    public void No_program_window_means_desktop()
+    {
+        Assert.Null(ForegroundResolver.Pick(99, IsEligible, 0, Array.Empty<(long, bool)>()));
+        var d = MsForegroundResult.Desktop("mon-a");
+        Assert.Equal("desktop", d.Kind);
+        Assert.Null(d.Hwnd);
+        Assert.Equal("desktop|", d.ChangeKey()[..8]);
+    }
+
+    [Fact]
+    public void Display_name_prefers_file_description()
+    {
+        Assert.Equal("Google Chrome", ForegroundResolver.DisplayName(" Google Chrome ", "chrome.exe"));
+        Assert.Equal("chrome", ForegroundResolver.DisplayName(null, "chrome.exe"));
+        Assert.Equal("chrome", ForegroundResolver.DisplayName("  ", "chrome.EXE"));
+        Assert.Equal("", ForegroundResolver.DisplayName(null, null));
+    }
+
+    [Fact]
+    public void Foreground_json_shape_matches_contract()
+    {
+        var w = new WindowInfo { Hwnd = "0x10", Name = "Google Chrome", Icon = "data:image/png;base64,AA==", DisplayId = "mon-a", ProcessName = "chrome.exe" };
+        var json = JsonSerializer.Serialize(MsForegroundResult.ForWindow(w, "last"), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        Assert.Equal("window", root.GetProperty("kind").GetString());
+        Assert.Equal("last", root.GetProperty("source").GetString());
+        Assert.Equal("0x10", root.GetProperty("hwnd").GetString());
+        Assert.Equal("Google Chrome", root.GetProperty("name").GetString());
+        Assert.Equal("mon-a", root.GetProperty("displayId").GetString());
+        Assert.Equal("Google Chrome", root.GetProperty("window").GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public void Game_bar_hosts_are_not_eligible_foreground()
+    {
+        foreach (var p in new[] { "GameBar.exe", "GameBarFTServer.exe", "XboxGameBarWidgets.exe", "GameBarPresenceWriter.exe", "LockApp.exe", "LogonUI.exe" })
+        {
+            var c = new WindowCandidate { Handle = 1, Title = "x", ClassName = "c", ProcessId = 5, ProcessName = p, IsVisible = true };
+            Assert.False(WindowFilter.IsEligible(c, 4242), p);
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# 多屏 RPC 契约（v1）
+# 多屏 RPC 契约（v1.1）
 
 内核：`feat/multiscreen-core`（HaloDeck.exe，`WebUiBridge` 分发表）。前端：`feat/multiscreen-ui`。
 本文件是两边唯一的约定；改动契约时先改这里，再通知另一方。
@@ -68,6 +68,7 @@
 {
   "hwnd": "0x1A2B3C",
   "title": "Discord",
+  "name": "Discord",                 // 显示名：exe 的 FileDescription（如 "Google Chrome"），没有时用进程名去掉 .exe
   "processName": "Discord.exe",      // 带扩展名；UWP 应用是真实进程（不是 ApplicationFrameHost.exe）
   "processId": 1234,
   "exePath": "C:\\…\\Discord.exe",  // 取不到（受保护 / 提权进程）时为 null
@@ -124,9 +125,25 @@
 
 ### `msGetForeground`
 - payload：`{}`
-- result：`{ "ok": true, "window": WindowInfo | null, "source": "current" | "last" | null }`
-  - 打开 Game Bar 时前台是 Game Bar 本身，所以返回**最近一个符合过滤条件的前台窗口**（`source: "last"`）；当前前台本身就合格时 `source: "current"`。都没有时 `window: null`。
-  - 不含图标以外的额外字段；`icon` 照常返回。
+- result（有程序窗口时）：
+```jsonc
+{ "ok": true, "kind": "window", "source": "current",   // current | last | zorder
+  "hwnd": "0x1A2B3C", "name": "Google Chrome", "icon": "data:image/png;base64,…", "displayId": "mon-…",
+  "window": WindowInfo }
+```
+- result（确实没有任何程序窗口时）：
+```jsonc
+{ "ok": true, "kind": "desktop", "source": null, "hwnd": null, "name": null, "icon": null,
+  "displayId": "mon-…",   // 主屏 ID（无屏幕时为 null），前端显示“桌面”+ 通用图标
+  "window": null }
+```
+- 取值顺序：
+  1. 当前前台窗口本身合格（过滤规则同 `msGetWindows`）→ `source: "current"`；
+  2. 否则（打开 Game Bar 时前台是 Game Bar 浮层）→ 内核持续跟踪 `EVENT_SYSTEM_FOREGROUND` 记住的**最近一个合格前台窗口** → `source: "last"`；
+  3. 那个窗口已关闭 / 隐藏 → Z 序里第一个合格窗口（优先未最小化的）→ `source: "zorder"`；
+  4. 都没有 → `kind: "desktop"`。
+- 跳过：Game Bar 及小组件宿主（GameBar.exe、GameBarFTServer.exe、XboxGameBarWidgets.exe、GameBarPresenceWriter.exe、AllyDeck.GameBarWidget.exe）、AllyDeck 自己、Shell / 任务栏 / 开始菜单 / 搜索 / 输入法 / 锁屏等。
+- `name` / `icon` / `displayId` 与 `window` 里的同名字段相同，放在顶层方便首页直接用；`icon` 与 `msGetWindows` 共用缓存。
 
 ### `msMoveWindow`
 - payload：
@@ -199,6 +216,9 @@
 }
 ```
 
+### `msForegroundChanged`
+载荷与 `msGetForeground` 的 result 完全相同（含 `ok: true`）。前台程序（`kind` / `hwnd`）或它所在的屏（`displayId`）变化后防抖约 300ms 发出；只是切到 Game Bar 时不发（因为“最近的程序”没变）。触发来源：前台切换、被跟踪窗口关闭 / 隐藏、窗口拖动结束、屏幕变化、`msMoveWindow` 之后。
+
 ## 4. 快照字段
 
 `getSnapshot` / `stateChanged` 的快照新增（轻量，不枚举窗口）：
@@ -210,3 +230,4 @@
 ## 5. 版本
 
 - v1（2026-12-04）：首版。
+- v1.1（2026-12-04）：`msGetForeground` 改为 `kind: window | desktop`，顶层加 `hwnd / name / icon / displayId`，`source` 加 `zorder`；`WindowInfo` 加 `name`（FileDescription）；新增事件 `msForegroundChanged`。

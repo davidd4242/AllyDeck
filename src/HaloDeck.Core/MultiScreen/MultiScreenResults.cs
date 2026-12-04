@@ -43,11 +43,34 @@ public sealed record MsWindowsResult
     public IReadOnlyList<WindowInfo> Windows { get; init; } = Array.Empty<WindowInfo>();
 }
 
+/// <summary>msGetForeground 结果，也是 msForegroundChanged 事件载荷。</summary>
 public sealed record MsForegroundResult
 {
     public bool Ok { get; init; } = true;
-    public WindowInfo? Window { get; init; }
+    /// <summary>window | desktop</summary>
+    public string Kind { get; init; } = "desktop";
     public string? Source { get; init; }
+    public string? Hwnd { get; init; }
+    public string? Name { get; init; }
+    public string? Icon { get; init; }
+    public string? DisplayId { get; init; }
+    public WindowInfo? Window { get; init; }
+
+    /// <summary>用于“变化时才广播”的比较键。</summary>
+    public string ChangeKey() => $"{Kind}|{Hwnd}|{DisplayId}";
+
+    public static MsForegroundResult ForWindow(WindowInfo w, string source) => new()
+    {
+        Kind = "window",
+        Source = source,
+        Hwnd = w.Hwnd,
+        Name = w.Name,
+        Icon = w.Icon,
+        DisplayId = w.DisplayId,
+        Window = w
+    };
+
+    public static MsForegroundResult Desktop(string? displayId) => new() { Kind = "desktop", DisplayId = displayId };
 }
 
 public sealed record MsMoveResult
