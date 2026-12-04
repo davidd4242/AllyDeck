@@ -602,7 +602,8 @@
       }
       render();
     } else if (name === "gamepadAction" && data?.action) {
-      const expectedTarget = IS_QAM ? "qam" : "console";
+      // Game Bar 小组件的手柄导航由小组件自己发送（target "gamebar"），HaloDeck 发给 QAM 窗口的 "qam" 动作在小组件里忽略
+      const expectedTarget = IS_GAMEBAR ? "gamebar" : IS_QAM ? "qam" : "console";
       if (!data.target || data.target === expectedTarget) {
         handleGamepadAction(data.action);
       }

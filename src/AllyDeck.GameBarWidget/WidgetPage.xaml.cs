@@ -25,6 +25,7 @@ namespace AllyDeck.GameBarWidget
         private XboxGameBarWidget _widget;
         private string _webFolder;
         private bool _initialized;
+        private GamepadNavigator _gamepad;
 
         public WidgetPage()
         {
@@ -51,6 +52,11 @@ namespace AllyDeck.GameBarWidget
                 _widget.VisibleChanged += OnWidgetVisibleChanged;
             }
             UpdateBanner(HostBridge.IsConnected);
+
+            // 小组件获得焦点时 HaloDeck.exe 不会推手柄导航（它只服务自己的 QAM/主控台窗口），由小组件自己把手柄转成导航动作
+            _gamepad = new GamepadNavigator(Window.Current.CoreWindow, _widget);
+            _gamepad.NavigationAction += OnGamepadNavigation;
+            _gamepad.Attach();
 
             // 先在后台拉起 / 通知 HaloDeck，WebView2 初始化和后台启动并行进行
             HostBridge.EnsureConnectedInBackground("widget opened");
@@ -80,6 +86,12 @@ namespace AllyDeck.GameBarWidget
 
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
+            if (_gamepad != null)
+            {
+                _gamepad.NavigationAction -= OnGamepadNavigation;
+                _gamepad.Detach();
+                _gamepad = null;
+            }
             HostBridge.HostMessage -= OnHostMessage;
             HostBridge.ConnectionChanged -= OnConnectionChanged;
             if (_widget != null)
@@ -165,6 +177,25 @@ namespace AllyDeck.GameBarWidget
             {
                 if (Web.CoreWebView2 != null) Web.CoreWebView2.PostWebMessageAsJson(json);
             });
+        }
+
+        /// <summary>
+        /// 把手柄导航动作按 HaloDeck 推送的同一格式交给页面：
+        /// {"type":"event","eventName":"gamepadAction","data":{"action":"DOWN","target":"gamebar"}}。
+        /// app.js 在 host=gamebar 时只接受 target 为 "gamebar" 的动作，HaloDeck 发给 QAM 窗口的 "qam" 动作不会在小组件里再走一遍。
+        /// </summary>
+        private void OnGamepadNavigation(string action)
+        {
+            if (Web.CoreWebView2 == null) return;
+            var data = new JsonObject();
+            data["action"] = JsonValue.CreateStringValue(action);
+            data["target"] = JsonValue.CreateStringValue("gamebar");
+            var msg = new JsonObject();
+            msg["type"] = JsonValue.CreateStringValue("event");
+            msg["eventName"] = JsonValue.CreateStringValue("gamepadAction");
+            msg["data"] = data;
+            try { Web.CoreWebView2.PostWebMessageAsJson(msg.Stringify()); }
+            catch (Exception ex) { WidgetLog.Write("gamepad post failed: " + ex.Message); }
         }
 
         private void OnConnectionChanged(object sender, bool connected)

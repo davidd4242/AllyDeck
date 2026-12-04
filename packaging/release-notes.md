@@ -2,6 +2,12 @@ AllyDeck __VERSION__（alpha 预发布，提交 __SHA__）
 
 这是 AllyDeck 第 2 阶段的测试包：HaloDeck 的快捷面板（QAM）现在可以从 **Xbox Game Bar 小组件**里打开，Windows 桌面模式和 Xbox 全屏体验（FSE）都能用。
 
+## 本版修复：小组件里可以用手柄操作了
+
+- 在 Game Bar 小组件里，**方向键 / 左摇杆**移动焦点（按住连续移动），**A** 确认，**B** 返回 / 关闭弹窗，**LB / RB** 切换页签。
+- 只在 Game Bar 打开、焦点在 AllyDeck 小组件上时生效；Game Bar 收起或焦点回到游戏后不会响应，也不会和 AllyDeck 自己的快捷面板重复移动。
+- Xbox 键、菜单键、视图键仍然交给 Game Bar（打开 / 关闭 Game Bar、切换小组件不受影响）。
+
 ## 本版变化：功耗与风扇默认交给 Armoury Crate
 
 - 新增开关 **“由 AllyDeck 管理功耗与风扇”**（设置 → 外观与系统；小组件里在“控制”页），**默认关闭**。
