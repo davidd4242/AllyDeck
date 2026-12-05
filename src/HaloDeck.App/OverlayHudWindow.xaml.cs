@@ -65,7 +65,7 @@ public partial class OverlayHudWindow : Window
                       Win32Interop.WS_EX_LAYERED |
                       Win32Interop.WS_EX_TOOLWINDOW |
                       Win32Interop.WS_EX_NOACTIVATE;
-        if (exStyle != desired)
+        if (exStyle != desired && ForegroundGuard.TryAllow("OverlayHudWindow.ApplyClickThroughStyles"))
         {
             Win32Interop.SetWindowLong(hwnd, Win32Interop.GWL_EXSTYLE, desired);
         }
@@ -87,7 +87,7 @@ public partial class OverlayHudWindow : Window
 
         ApplyClickThroughStyles();
         // Never demote OSD to HWND_NOTOPMOST before re-raising: doing so drops a frame behind the game and causes visible flicker.
-        Win32Interop.RaiseTopmostNoActivate(hwnd, forceReband: false);
+        Win32Interop.RaiseTopmostNoActivate(hwnd, "OverlayHudWindow.EnsureTopmostZOrder");
     }
 
     public void ApplySettings(int level, string position, double opacity)
@@ -116,6 +116,7 @@ public partial class OverlayHudWindow : Window
         bool newlyShown = !IsVisible;
         if (newlyShown)
         {
+            if (!ForegroundGuard.TryAllow("OverlayHudWindow.ApplySettings.Show")) return;
             Show();
             ApplyClickThroughStyles();
         }
@@ -162,6 +163,7 @@ public partial class OverlayHudWindow : Window
         bool newlyShown = !IsVisible;
         if (newlyShown)
         {
+            if (!ForegroundGuard.TryAllow("OverlayHudWindow.UpdateMetrics.Show")) return;
             Show();
             ApplyClickThroughStyles();
         }

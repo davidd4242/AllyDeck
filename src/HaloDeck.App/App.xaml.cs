@@ -8,7 +8,6 @@ using System.Windows.Threading;
 using HaloDeck.App.Bridge;
 using HaloDeck.App.Bridge.GameBar;
 using HaloDeck.App.Native;
-using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.Core.Components;
 using HaloDeck.Core.Config;
 using HaloDeck.Core.Discovery;
@@ -38,6 +37,8 @@ public partial class App : System.Windows.Application
     private GameBarActivationSignal? _gameBarSignal;
     private volatile GameBarBridgeHost? _gameBarHost;
     private volatile bool _gameBarConnectPending;
+    private volatile bool _gameBarColdStart;
+    private int _gameBarConnectionsInProgress;
     private MainWindow? _mainWindow;
     private QamWindow? _qamWindow;
     private OverlayHudWindow? _overlayHudWindow;
@@ -52,9 +53,7 @@ public partial class App : System.Windows.Application
     private int _consoleCloseVersion;
     private bool _isConsoleClosingShieldActive;
     private long _consoleFocusRetryUntil;
-    private nint _consoleSummonForeground;
     private nint _consoleFallbackForeground;
-    private bool _consoleSummonHadFocus;
     private bool _consoleRaisedTopmost;
     private bool _loggedUiTarget;
     private bool _mainWasParkedOffscreen;
@@ -66,6 +65,10 @@ public partial class App : System.Windows.Application
     private nint _displayPowerNotifyHandle;
     private int _lastConsoleDisplayState = -1;
     private bool _sessionSwitchSubscribed;
+
+    internal bool HasGameBarForegroundClaim => _gameBarColdStart || _gameBarConnectPending ||
+        Volatile.Read(ref _gameBarConnectionsInProgress) != 0 || _gameBarHost?.IsWidgetVisible == true;
+    internal int? TrackedGameProcessId => _bridge?.RunningGame is { IsCurrentlyRunning: true } game ? game.RunningPid : null;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -95,6 +98,7 @@ public partial class App : System.Windows.Application
             : 0;
 
         bool isVerifyMode = verifyStartup || verifyComponents || verifyGui || captureDocs;
+        _gameBarColdStart = startGameBar && !isVerifyMode;
 
         if (!isVerifyMode && relaunchWaitPid > 0 && relaunchWaitPid != Environment.ProcessId)
         {
@@ -151,11 +155,14 @@ public partial class App : System.Windows.Application
 
             if (!acquired)
             {
-                System.Windows.MessageBox.Show(
-                    "AllyDeck 已在后台运行，可通过右下角托盘图标或组合键 (Select + RB / Ctrl+Alt+O) 呼出。",
-                    "AllyDeck",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
+                if (ForegroundGuard.TryAllow("App.OnStartup.AlreadyRunning"))
+                {
+                    System.Windows.MessageBox.Show(
+                        "AllyDeck 已在后台运行，可通过右下角托盘图标或组合键 (Select + RB / Ctrl+Alt+O) 呼出。",
+                        "AllyDeck",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                }
                 Shutdown(0);
                 return;
             }
@@ -183,9 +190,9 @@ public partial class App : System.Windows.Application
             : new SettingsStore();
         var settings = settingsStore.Load();
 
-        if (!isVerifyMode && settings.RunAsAdministrator && !Win32Interop.IsCurrentProcessElevated() && !noAutoElevate)
+        if (!isVerifyMode && !startGameBar && settings.RunAsAdministrator && !Win32Interop.IsCurrentProcessElevated() && !noAutoElevate)
         {
-            if (TryRelaunchElevatedForStartup(startMinimized, startQam, startGameBar))
+            if (TryRelaunchElevatedForStartup(startMinimized, startQam))
             {
                 _gameBarSignal?.Dispose();
                 _gameBarSignal = null;
@@ -272,8 +279,7 @@ public partial class App : System.Windows.Application
         if (verifyStartup)
         {
             _bridge.SuppressHardwareCleanupOnDispose = true;
-            await RunStartupSelfVerifyAsync(_mainWindow, _bridge, _inputHub);
-            Shutdown(0);
+            Shutdown(await RunStartupSelfVerifyAsync(_mainWindow, _bridge, _inputHub) ? 0 : 1);
             return;
         }
 
@@ -295,6 +301,15 @@ public partial class App : System.Windows.Application
             ShutdownApplicationWithCode(exitCode);
             return;
         }
+
+        _gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
+        _gameBarHost.WidgetFocusChanged += () => _ = Dispatcher.InvokeAsync(() => UpdateUiActiveFlag());
+        if (startGameBar || _gameBarConnectPending)
+        {
+            _ = ConnectGameBarAsync(_gameBarHost, startGameBar ? "--gamebar launch" : "signal during startup");
+            _gameBarConnectPending = false;
+        }
+        _gameBarColdStart = false;
 
         ApplyOverlayHudFromSettings();
         InstallTopmostGuardianHooks();
@@ -360,26 +375,18 @@ public partial class App : System.Windows.Application
             _mainWindow.SetFullscreenMode(true);
         }
 
-        _gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
-        _gameBarHost.WidgetFocusChanged += () => _ = Dispatcher.InvokeAsync(() => UpdateUiActiveFlag());
-        if (startGameBar || _gameBarConnectPending)
-        {
-            _gameBarConnectPending = false;
-            _ = _gameBarHost.ConnectAsync(startGameBar ? "--gamebar launch" : "signal during startup");
-        }
-
-        if (startQam)
-        {
-            await _qamWindow.ShowOverlayAsync();
-        }
-        else if (startGameBar)
+        if (startGameBar)
         {
             // 由小组件拉起：只在后台提供引擎，不弹主控台窗口（FSE 下会盖住游戏）
         }
-        else if (!startMinimized && !settings.StartMinimizedToTray)
+        else if (startQam)
+        {
+            await _qamWindow.ShowOverlayAsync();
+        }
+        else if (!startMinimized && !settings.StartMinimizedToTray && ForegroundGuard.TryAllow("App.OnStartup.Show"))
         {
             _mainWindow.Show();
-            _mainWindow.Activate();
+            if (ForegroundGuard.TryAllow("App.OnStartup.Activate")) _mainWindow.Activate();
         }
         UpdateUiActiveFlag();
     }
@@ -393,9 +400,16 @@ public partial class App : System.Windows.Application
             _gameBarConnectPending = true;
             host = _gameBarHost;
             if (host is null) return;
-            _gameBarConnectPending = false;
         }
-        _ = host.ConnectAsync("signal from new instance");
+        _ = ConnectGameBarAsync(host, "signal from new instance");
+        _gameBarConnectPending = false;
+    }
+
+    private async Task ConnectGameBarAsync(GameBarBridgeHost host, string trigger)
+    {
+        Interlocked.Increment(ref _gameBarConnectionsInProgress);
+        try { await host.ConnectAsync(trigger).ConfigureAwait(false); }
+        finally { Interlocked.Decrement(ref _gameBarConnectionsInProgress); }
     }
 
     private static async Task WaitForPreviousInstanceExitAsync(int pid)
@@ -416,8 +430,9 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private static bool TryRelaunchElevatedForStartup(bool startMinimized, bool startQam, bool startGameBar)
+    private static bool TryRelaunchElevatedForStartup(bool startMinimized, bool startQam)
     {
+        if (!ForegroundGuard.TryAllow("App.TryRelaunchElevatedForStartup")) return false;
         try
         {
             // 打包运行时走 appExecutionAlias，提权后的进程仍带包身份（才能连小组件的 AppService）
@@ -427,7 +442,6 @@ public partial class App : System.Windows.Application
             var args = new List<string> { "--relaunch-wait-pid", Environment.ProcessId.ToString(), "--no-auto-elevate" };
             if (startMinimized) args.Add("--minimized");
             if (startQam) args.Add("--qam");
-            if (startGameBar) args.Add("--gamebar");
 
             Process.Start(new ProcessStartInfo
             {
@@ -445,9 +459,10 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private async Task RunStartupSelfVerifyAsync(MainWindow mainWindow, WebUiBridge bridge, InputHubService inputHub)
+    private async Task<bool> RunStartupSelfVerifyAsync(MainWindow mainWindow, WebUiBridge bridge, InputHubService inputHub)
     {
         // Trigger handle creation & WebView2 attachment offscreen
+        if (!ForegroundGuard.TryAllow("App.RunStartupSelfVerifyAsync.Show")) return false;
         mainWindow.ShowActivated = false;
         mainWindow.Left = -32000;
         mainWindow.Top = -32000;
@@ -467,6 +482,7 @@ public partial class App : System.Windows.Application
         Console.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
         mainWindow.AllowRealClose();
         mainWindow.Close();
+        return true;
     }
 
     private static async Task RunComponentVerifyAsync(ComponentManager componentManager)
@@ -598,7 +614,7 @@ public partial class App : System.Windows.Application
             });
         };
 
-        _bridge.RequestShowConsole += ShowOrActivateMainConsole;
+        _bridge.RequestShowConsole += ShowConsoleFromBridgeAsync;
         _bridge.RequestToggleFullscreen += () => _mainWindow.ToggleFullscreen();
         _bridge.RequestStartWindowDrag += () => Dispatcher.Invoke(() => _mainWindow?.BeginDragMove());
         _bridge.RequestRepositionQam += () => Dispatcher.Invoke(() => _qamWindow?.RepositionOnRightEdge());
@@ -650,8 +666,7 @@ public partial class App : System.Windows.Application
     {
         if (fg == 0 || !Win32Interop.IsWindow(fg)) return;
 
-        Win32Interop.GetWindowThreadProcessId(fg, out uint fgPid);
-        if (fgPid == (uint)Environment.ProcessId) return;
+        if (ForegroundGuard.Classify(fg) is ForegroundOwner.Self or ForegroundOwner.GameBar) return;
 
         _lastExternalForegroundHwnd = fg;
     }
@@ -664,7 +679,8 @@ public partial class App : System.Windows.Application
         _mainWindow.Top = _savedMainTop;
         if (_savedMainState == WindowState.Maximized)
         {
-            _mainWindow.WindowState = WindowState.Maximized;
+            if (ForegroundGuard.TryAllow("App.RestoreMainBoundsIfParked.Maximize"))
+                _mainWindow.WindowState = WindowState.Maximized;
         }
     }
 
@@ -680,9 +696,21 @@ public partial class App : System.Windows.Application
         ShowOrActivateMainConsole();
     }
 
-    private void ShowOrActivateMainConsole()
+    private void ShowOrActivateMainConsole() => TryShowMainConsole();
+
+    private async Task<bool> ShowConsoleFromBridgeAsync(GameBarUiChannel? widget)
     {
-        if (_mainWindow is null) return;
+        if (widget is not null && ForegroundGuard.IsProtected(Win32Interop.GetForegroundWindow()))
+        {
+            EndConsoleSummon();
+            if (!await ForegroundGuard.WaitForGameBarDismissalAsync(widget.NavigationActive)) return false;
+        }
+        return TryShowMainConsole();
+    }
+
+    private bool TryShowMainConsole()
+    {
+        if (_mainWindow is null || !ForegroundGuard.TryAllow("App.ShowOrActivateMainConsole")) return false;
         ++_consoleCloseVersion;
         EndConsoleSummon();
         _isConsoleClosingShieldActive = false;
@@ -707,27 +735,29 @@ public partial class App : System.Windows.Application
 
         if (!_mainWindow.IsVisible)
         {
+            if (!ForegroundGuard.TryAllow("App.ShowOrActivateMainConsole.Show")) return false;
             _mainWindow.Show();
         }
         if (_mainWindow.WindowState == WindowState.Minimized)
         {
+            if (!ForegroundGuard.TryAllow("App.ShowOrActivateMainConsole.Restore")) return false;
             _mainWindow.WindowState = WindowState.Normal;
         }
-        _consoleSummonForeground = originalForeground;
         _consoleFocusRetryUntil = Environment.TickCount64 + FrontendFocusArbitrator.ConsoleFocusRetryWindowMs;
         ActivateMainConsole(_mainWindow, retry: false);
         UpdateUiActiveFlag(logEvenIfUnchanged: true);
+        return true;
     }
 
     private void ActivateMainConsole(MainWindow window, bool retry)
     {
-        window.Activate();
+        string callSite = retry ? "App.RetryConsoleForeground" : "App.ActivateMainConsole";
+        if (!retry && ForegroundGuard.TryAllow(callSite + ".Activate")) window.Activate();
         nint hwnd = new WindowInteropHelper(window).Handle;
-        bool foregroundAcquired = Win32Interop.TryActivateWindow(hwnd);
-        bool webViewFocused = foregroundAcquired && window.ConsoleWebView.Focus();
-        var foregroundKind = GetConsoleForegroundKind(Win32Interop.GetForegroundWindow());
-        BridgeLog.Write($"Console activation retry={retry} foregroundAcquired={foregroundAcquired} webViewFocused={webViewFocused} " +
-            $"xboxShellForeground={foregroundKind == ConsoleForegroundKind.XboxShell} gameBarForeground={foregroundKind == ConsoleForegroundKind.GameBar}");
+        bool foregroundAcquired = Win32Interop.TryActivateWindow(hwnd, callSite, xboxShellOnly: retry);
+        bool webViewFocused = foregroundAcquired && ForegroundGuard.TryAllow(callSite + ".WebViewFocus") &&
+                              window.ConsoleWebView.Focus();
+        BridgeLog.Write($"Console activation retry={retry} foregroundAcquired={foregroundAcquired} webViewFocused={webViewFocused}");
     }
 
     private void RetryConsoleForeground()
@@ -737,69 +767,32 @@ public partial class App : System.Windows.Application
         var window = _mainWindow!;
         nint fg = Win32Interop.GetForegroundWindow();
         nint hwnd = new WindowInteropHelper(window).Handle;
-        var foregroundKind = GetConsoleForegroundKind(fg);
         if (FrontendFocusArbitrator.ShouldRetryConsoleForeground(
                 Environment.TickCount64 < _consoleFocusRetryUntil,
+                IsConsoleInteractive,
                 fg == hwnd || Win32Interop.IsChild(hwnd, fg),
                 HandheldToolboxService.ShouldCloseFromHookSnapshotFast(),
-                foregroundKind == ConsoleForegroundKind.XboxShell,
-                fg == _consoleSummonForeground,
-                _consoleSummonHadFocus,
-                gameBarOpen: GameBarOwnsForeground(foregroundKind)))
+                ForegroundGuard.Classify(fg),
+                ForegroundGuard.HasGameBarClaim))
         {
             ActivateMainConsole(window, retry: true);
             UpdateUiActiveFlag();
         }
     }
 
-    private enum ConsoleForegroundKind { Other, XboxShell, GameBar }
-
-    private bool GameBarOwnsForeground(ConsoleForegroundKind foregroundKind)
-        => foregroundKind == ConsoleForegroundKind.GameBar || _inputHub?.IsGameBarOverlayOpen == true;
-
-    private static ConsoleForegroundKind GetConsoleForegroundKind(nint hwnd)
-    {
-        if (hwnd == 0) return ConsoleForegroundKind.Other;
-        Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid > int.MaxValue || pid == (uint)Environment.ProcessId) return ConsoleForegroundKind.Other;
-
-        string? processName = TryGetProcessName((int)pid);
-        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
-        {
-            processName = TryGetProcessName(Win32WindowEnumerator.FindUwpCorePid(hwnd, (int)pid));
-        }
-
-        return processName?.ToUpperInvariant() switch
-        {
-            "XBOXAPP" or "XBOXPCAPP" or "XBOXPCAPPFT" => ConsoleForegroundKind.XboxShell,
-            "GAMEBAR" or "GAMEBARFTSERVER" or "XBOXGAMEBARWIDGETS" or "ALLYDECK.GAMEBARWIDGET" => ConsoleForegroundKind.GameBar,
-            _ => ConsoleForegroundKind.Other
-        };
-    }
-
-    private static string? TryGetProcessName(int pid)
-    {
-        if (pid <= 0) return null;
-        try
-        {
-            using var process = Process.GetProcessById(pid);
-            return process.ProcessName;
-        }
-        catch (InvalidOperationException) { return null; }
-        catch (ArgumentException) { return null; }
-        catch (System.ComponentModel.Win32Exception) { return null; }
-    }
-
     private void RaiseConsoleForShell()
     {
-        if (_mainWindow is not { Topmost: false } window) return;
+        if (_consoleFocusRetryUntil <= Environment.TickCount64 || !IsConsoleInteractive ||
+            _mainWindow is not { Topmost: false } window ||
+            !ForegroundGuard.TryAllow("App.RaiseConsoleForShell", xboxShellOnly: true)) return;
         _consoleRaisedTopmost = true;
         window.Topmost = true;
     }
 
     private void LowerConsoleAfterShell()
     {
-        if (!_consoleRaisedTopmost || _mainWindow is null) return;
+        if (!_consoleRaisedTopmost || _mainWindow is null ||
+            !ForegroundGuard.TryAllow("App.LowerConsoleAfterShell")) return;
         _consoleRaisedTopmost = false;
         _mainWindow.Topmost = false;
     }
@@ -807,9 +800,7 @@ public partial class App : System.Windows.Application
     private void EndConsoleSummon()
     {
         _consoleFocusRetryUntil = 0;
-        _consoleSummonForeground = 0;
         _consoleFallbackForeground = 0;
-        _consoleSummonHadFocus = false;
         LowerConsoleAfterShell();
     }
 
@@ -824,7 +815,6 @@ public partial class App : System.Windows.Application
         }
         if (mainFocused)
         {
-            _consoleSummonHadFocus = true;
             _consoleFallbackForeground = 0;
             LowerConsoleAfterShell();
             if (!withinSummonWindow) EndConsoleSummon();
@@ -837,9 +827,9 @@ public partial class App : System.Windows.Application
             if (fg != _consoleFallbackForeground && IsTouchKeyboardForegroundWindow(fg, pid)) return false;
         }
 
-        var kind = GetConsoleForegroundKind(fg);
-        if (FrontendFocusArbitrator.CanRaiseConsoleOverXboxShell(
-                kind == ConsoleForegroundKind.XboxShell, withinSummonWindow, fg == _consoleFallbackForeground))
+        var kind = ForegroundGuard.Classify(fg);
+        if (FrontendFocusArbitrator.CanKeepConsoleNavigationOverXboxShell(
+                kind == ForegroundOwner.XboxShell, withinSummonWindow, fg == _consoleFallbackForeground))
         {
             // Keep navigation only while the explicitly opened console is still in front of this shell window.
             if (withinSummonWindow) RaiseConsoleForShell();
@@ -853,11 +843,7 @@ public partial class App : System.Windows.Application
 
         _consoleFallbackForeground = 0;
         LowerConsoleAfterShell();
-        if (!withinSummonWindow || (kind == ConsoleForegroundKind.Other &&
-            (fg != _consoleSummonForeground || _consoleSummonHadFocus)))
-        {
-            EndConsoleSummon();
-        }
+        if (!withinSummonWindow || kind != ForegroundOwner.XboxShell) EndConsoleSummon();
         return false;
     }
 
@@ -940,7 +926,7 @@ public partial class App : System.Windows.Application
 
         if (shouldRestoreForeground && _lastExternalForegroundHwnd != 0 && Win32Interop.IsWindow(_lastExternalForegroundHwnd))
         {
-            Win32Interop.RestoreWindowFocusIfValid(_lastExternalForegroundHwnd);
+            Win32Interop.RestoreWindowFocusIfValid(_lastExternalForegroundHwnd, "App.HideMainConsole.Restore");
         }
 
         UpdateUiActiveFlag();
@@ -996,7 +982,7 @@ public partial class App : System.Windows.Application
         if (_qamWindow is null || !_qamWindow.IsInteractiveVisible) return;
 
         nint fg = Win32Interop.GetForegroundWindow();
-        if (fg == 0) return;
+        if (fg == 0 || ForegroundGuard.IsProtected(fg)) return;
 
         nint qamHwnd = new WindowInteropHelper(_qamWindow).Handle;
         if (fg == qamHwnd || Win32Interop.IsChild(qamHwnd, fg)) return;
@@ -1037,8 +1023,7 @@ public partial class App : System.Windows.Application
             : 0;
 
         bool tabTipOpen = HandheldToolboxService.ShouldCloseFromHookSnapshotFast();
-        if (_qamWindow is { IsInteractiveVisible: true } && !tabTipOpen &&
-            !GameBarOwnsForeground(GetConsoleForegroundKind(Win32Interop.GetForegroundWindow())))
+        if (_qamWindow is { IsInteractiveVisible: true } && !tabTipOpen)
         {
             _qamWindow.EnsureTopmostAboveGame(hudHwnd, forceReband);
         }
@@ -1170,9 +1155,12 @@ public partial class App : System.Windows.Application
         bool mainFocused = mainHwnd != 0 && fg != 0 && (fg == mainHwnd || Win32Interop.IsChild(mainHwnd, fg));
 
         bool tabTipVisible = HandheldToolboxService.ShouldCloseFromHookSnapshotFast();
-        bool gameBarOpen = GameBarOwnsForeground(GetConsoleForegroundKind(fg));
-        if (gameBarOpen && _consoleFocusRetryUntil != 0) EndConsoleSummon();
-        bool consoleShellFallback = !gameBarOpen &&
+        var owner = ForegroundGuard.Classify(fg);
+        bool gameBarProtected = FrontendFocusArbitrator.IsGameBarProtected(owner, ForegroundGuard.HasGameBarClaim);
+        bool gameBarOpen = owner == ForegroundOwner.GameBar || _inputHub.IsGameBarOverlayOpen;
+        if (gameBarProtected && _consoleFocusRetryUntil != 0) EndConsoleSummon();
+        if (!gameBarProtected && _consoleFocusRetryUntil == 0) LowerConsoleAfterShell();
+        bool consoleShellFallback = !gameBarProtected && !gameBarOpen &&
                                     UpdateConsoleShellFallback(fg, mainHwnd, mainFocused, qamInteractive, tabTipVisible);
 
         string? nextTarget = FrontendFocusArbitrator.ResolveActiveUiTarget(
@@ -1215,7 +1203,7 @@ public partial class App : System.Windows.Application
         }
         else if (nextTarget == "console" && mainFocused && Win32Interop.IsWindowOrChildForeground(mainHwnd))
         {
-            nint targetGameHwnd = GetConsoleForegroundKind(_lastExternalForegroundHwnd) == ConsoleForegroundKind.Other
+            nint targetGameHwnd = ForegroundGuard.Classify(_lastExternalForegroundHwnd) is ForegroundOwner.Game or ForegroundOwner.Other
                 ? _lastExternalForegroundHwnd : 0;
             _bridge?.MuteActiveGameControllerInput(targetGameHwnd);
         }
@@ -1574,8 +1562,9 @@ public partial class App : System.Windows.Application
 
         try
         {
+            if (!ForegroundGuard.TryAllow(nameof(RunCaptureDocsAsync) + ".Show")) return 1;
             mainWindow.Show();
-            mainWindow.Activate();
+            if (ForegroundGuard.TryAllow(nameof(RunCaptureDocsAsync) + ".Activate")) mainWindow.Activate();
             await mainWindow.EnsureInitializedOffscreenForVerifyAsync();
 
             var mainCore = mainWindow.ConsoleWebView.CoreWebView2
@@ -1758,8 +1747,9 @@ public partial class App : System.Windows.Application
 
         try
         {
+            if (!ForegroundGuard.TryAllow(nameof(RunGuiSelfVerifyAsync) + ".Show")) return 1;
             mainWindow.Show();
-            mainWindow.Activate();
+            if (ForegroundGuard.TryAllow(nameof(RunGuiSelfVerifyAsync) + ".Activate")) mainWindow.Activate();
             await mainWindow.EnsureInitializedOffscreenForVerifyAsync();
 
             var mainCore = mainWindow.ConsoleWebView.CoreWebView2
@@ -2269,10 +2259,11 @@ public partial class App : System.Windows.Application
                         ShowInTaskbar = false,
                         Background = System.Windows.Media.Brushes.Black
                     };
+                    if (!ForegroundGuard.TryAllow("App.RunGuiSelfVerifyAsync.DummyShow")) return 1;
                     dummyGame.Show();
-                    dummyGame.Activate();
+                    if (ForegroundGuard.TryAllow("App.RunGuiSelfVerifyAsync.DummyActivate")) dummyGame.Activate();
                     var dummyHwnd = new WindowInteropHelper(dummyGame).Handle;
-                    Win32Interop.ForceForegroundOverlay(dummyHwnd);
+                    Win32Interop.ForceForegroundOverlay(dummyHwnd, "App.RunGuiSelfVerifyAsync.DummyForce");
                     await Task.Delay(80);
 
                     var testHudHwnd = new WindowInteropHelper(overlayHudWindow).Handle;
@@ -2314,10 +2305,11 @@ public partial class App : System.Windows.Application
                     await Task.Delay(60);
 
                     // Verify SW_RESTORE path for minimized exclusive-fullscreen games
-                    Win32Interop.ShowWindow(dummyHwnd, 6 /* SW_MINIMIZE */);
+                    if (ForegroundGuard.TryAllow("App.RunGuiSelfVerifyAsync.DummyMinimize"))
+                        Win32Interop.ShowWindow(dummyHwnd, 6 /* SW_MINIMIZE */);
                     await Task.Delay(50);
                     bool wasIconic = Win32Interop.IsIconic(dummyHwnd);
-                    Win32Interop.RestoreWindowFocusIfValid(dummyHwnd);
+                    Win32Interop.RestoreWindowFocusIfValid(dummyHwnd, "App.RunGuiSelfVerifyAsync.DummyRestore");
                     await Task.Delay(50);
                     bool iconicGameRestored = wasIconic && !Win32Interop.IsIconic(dummyHwnd);
 

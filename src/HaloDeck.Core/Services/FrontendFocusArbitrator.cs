@@ -1,4 +1,8 @@
+using HaloDeck.Core.MultiScreen;
+
 namespace HaloDeck.Core.Services;
+
+public enum ForegroundOwner { Other, XboxShell, GameBar, Game, Self }
 
 /// <summary>
 /// Pure focus &amp; controller-target arbitration rules ensuring HaloDeck UI and a game
@@ -11,6 +15,30 @@ public static class FrontendFocusArbitrator
     public const long RecentGamepadCloseWindowMs = 350;
     public const int MaxCloseReleaseWaitMs = 2500;
     public const int PostReleaseDrainMs = 160;
+
+    public static ForegroundOwner ClassifyForeground(string? processName, bool isSelf, bool isTrackedGame)
+    {
+        if (isSelf) return ForegroundOwner.Self;
+        return WindowFilter.NormalizeProcessName(processName).ToUpperInvariant() switch
+        {
+            "GAMEBAR.EXE" or "GAMEBARFTSERVER.EXE" or "GAMEBARPRESENCEWRITER.EXE" or
+                "XBOXGAMEBARWIDGETS.EXE" or "ALLYDECK.GAMEBARWIDGET.EXE" => ForegroundOwner.GameBar,
+            "XBOXAPP.EXE" or "XBOXPCAPP.EXE" or "XBOXPCAPPFT.EXE" => ForegroundOwner.XboxShell,
+            _ => isTrackedGame ? ForegroundOwner.Game : ForegroundOwner.Other
+        };
+    }
+
+    public static bool IsGameBarProtected(ForegroundOwner owner, bool widgetVisible)
+        => widgetVisible || owner == ForegroundOwner.GameBar;
+
+    public static bool CanChangeForegroundOrZOrder(ForegroundOwner owner, bool widgetVisible, bool xboxShellOnly = false)
+        => !IsGameBarProtected(owner, widgetVisible) && (!xboxShellOnly || owner == ForegroundOwner.XboxShell);
+
+    public static bool HasGameBarReleasedForeground(ForegroundOwner owner, bool widgetVisible, bool hasForeground)
+        => hasForeground && !IsGameBarProtected(owner, widgetVisible);
+
+    public static bool ShouldRequestGameBarDismissal(ForegroundOwner owner, bool widgetVisible, bool widgetActive)
+        => owner == ForegroundOwner.GameBar || (owner == ForegroundOwner.XboxShell && widgetVisible && widgetActive);
 
     public static bool ShouldEngageCloseFocusShield(
         bool isAnyButtonOrTriggerHeld,
@@ -57,7 +85,7 @@ public static class FrontendFocusArbitrator
     public static string? ResolveActiveGamepadTarget(string? desktopUiTarget, bool gameBarOpen, bool widgetActive)
         => gameBarOpen ? (widgetActive ? "gamebar" : null) : desktopUiTarget;
 
-    public static bool CanRaiseConsoleOverXboxShell(
+    public static bool CanKeepConsoleNavigationOverXboxShell(
         bool xboxShellForeground,
         bool withinSummonWindow,
         bool sameShellAsCurrentFallback)
@@ -65,22 +93,22 @@ public static class FrontendFocusArbitrator
 
     public static bool ShouldRetryConsoleForeground(
         bool withinSummonWindow,
+        bool consoleInteractive,
         bool mainFocused,
         bool tabTipVisible,
-        bool xboxShellForeground,
-        bool originalForegroundUnchanged,
-        bool consolePreviouslyTookFocus,
-        bool gameBarOpen = false)
-        => withinSummonWindow && !mainFocused && !tabTipVisible && !gameBarOpen &&
-           (xboxShellForeground || (originalForegroundUnchanged && !consolePreviouslyTookFocus));
+        ForegroundOwner owner,
+        bool widgetVisible)
+        => withinSummonWindow && consoleInteractive && !mainFocused && !tabTipVisible &&
+           CanChangeForegroundOrZOrder(owner, widgetVisible, xboxShellOnly: true);
 
     public static bool ShouldReassertQamForeground(
         bool qamInteractiveVisible,
         double msSinceShown,
         nint foregroundHwnd,
-        bool qamIsForeground)
+        bool qamIsForeground,
+        bool gameBarOpen = false)
     {
-        if (!qamInteractiveVisible || foregroundHwnd == 0 || qamIsForeground)
+        if (!qamInteractiveVisible || foregroundHwnd == 0 || qamIsForeground || gameBarOpen)
         {
             return false;
         }

@@ -80,7 +80,6 @@ public sealed class GameBarBridgeHost : IDisposable
             if (existing is { IsOpen: true })
             {
                 BridgeLog.Write($"game bar connect ({trigger}): already connected as {existing.Id}, re-pushing snapshot");
-                existing.IsVisible = true;
                 _bridge.PushSnapshotTo(existing);
                 return true;
             }

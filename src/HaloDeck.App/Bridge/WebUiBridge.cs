@@ -109,7 +109,7 @@ public sealed class WebUiBridge : IDisposable
     public event Action? RequestHideQam;
     public event Func<Task>? RequestHideQamAsync;
     public event Action? RequestToggleQam;
-    public event Action? RequestShowConsole;
+    public event Func<GameBarUiChannel?, Task<bool>>? RequestShowConsole;
     public event Action? RequestToggleFullscreen;
     public event Action? RequestMinimizeToTray;
     public event Action? RequestStartWindowDrag;
@@ -218,6 +218,7 @@ public sealed class WebUiBridge : IDisposable
 
     public void MuteActiveGameControllerInput(nint externalForegroundHwnd)
     {
+        if (ForegroundGuard.IsProtected(Win32Interop.GetForegroundWindow())) return;
         if (!_settings.MuteGameGamepadInOverlay)
         {
             if (_xinputIsolator.HasMutedProcesses)
@@ -233,7 +234,8 @@ public sealed class WebUiBridge : IDisposable
             _xinputIsolator.TryMuteProcess(runPid, knownHighRiskAntiCheat: highRisk);
         }
 
-        if (externalForegroundHwnd != 0 && Win32Interop.IsWindow(externalForegroundHwnd))
+        if (externalForegroundHwnd != 0 && Win32Interop.IsWindow(externalForegroundHwnd) &&
+            ForegroundGuard.Classify(externalForegroundHwnd) is ForegroundOwner.Game or ForegroundOwner.Other)
         {
             Win32Interop.GetWindowThreadProcessId(externalForegroundHwnd, out uint fgPid);
             if (fgPid > 4 && fgPid != (uint)Environment.ProcessId)
@@ -1281,8 +1283,8 @@ public sealed class WebUiBridge : IDisposable
                 "toggleLiveFg" => await TriggerFgToggleFromUiAsync(),
                 "hideQam" => InvokeUiAction(() => RequestHideQam?.Invoke()),
                 "toggleQam" => InvokeUiAction(() => RequestToggleQam?.Invoke()),
-                "showConsole" => ShowConsoleAndNavigate(payload),
-                "armouryCrate" => await ArmouryCrateAsync(payload),
+                "showConsole" => await ShowConsoleAndNavigateAsync(sender, payload),
+                "armouryCrate" => await ArmouryCrateAsync(sender, payload),
                 "toggleFullscreen" => InvokeUiAction(() => RequestToggleFullscreen?.Invoke()),
                 "minimizeToTray" => InvokeUiAction(() => RequestMinimizeToTray?.Invoke()),
                 "runAutoInjectNow" => await RunBackgroundAutoInjectAsync(),
@@ -1360,15 +1362,15 @@ public sealed class WebUiBridge : IDisposable
                 "msGetDisplays" => await Task.Run(() => _multiScreen.GetDisplays()),
                 "msGetWindows" => await Task.Run(() => MsGetWindows(sender, requestId, payload)),
                 "msGetForeground" => await Task.Run(() => _multiScreen.GetForeground()),
-                "msMoveWindow" => await MsMoveWindowAsync(payload),
+                "msMoveWindow" => await MsMoveWindowAsync(sender, payload),
                 "msFlashWindow" => await MsFlashWindowAsync(payload),
                 "msGetRules" => await Task.Run(() => _multiScreen.GetRules()),
                 "msSaveRule" => await MsSaveRuleAsync(payload),
                 "msDeleteRule" => await MsDeleteRuleAsync(payload),
                 "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
-                "runLosslessProbe" => await RunLosslessProbeAsync(payload),
+                "runLosslessProbe" => await RunLosslessProbeAsync(sender, payload),
                 "lsGetStatus" => await Task.Run(() => LosslessSummarySafe(MsReadBool(payload, "refresh", false))),
-                "lsToggle" => await LsToggleAsync(payload),
+                "lsToggle" => await LsToggleAsync(sender, payload),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
 
@@ -1527,6 +1529,7 @@ public sealed class WebUiBridge : IDisposable
             {
                 string exePath = Environment.ProcessPath
                     ?? throw new InvalidOperationException("无法定位当前 AllyDeck 程序");
+                ForegroundGuard.RequireAllowed("WebUiBridge.ExpandPagefileAsync");
                 using var process = Process.Start(new ProcessStartInfo(exePath)
                 {
                     Arguments = PagefileRegistry.Command,
@@ -1650,10 +1653,12 @@ public sealed class WebUiBridge : IDisposable
 
         if (!string.IsNullOrWhiteSpace(game.LaunchUri))
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.LaunchGame");
             Process.Start(new ProcessStartInfo { FileName = game.LaunchUri, UseShellExecute = true });
         }
         else if (!string.IsNullOrWhiteSpace(game.MainExecutablePath) && File.Exists(game.MainExecutablePath))
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.LaunchGame");
             Process.Start(new ProcessStartInfo
             {
                 FileName = game.MainExecutablePath,
@@ -1673,6 +1678,7 @@ public sealed class WebUiBridge : IDisposable
         var path = payload.GetProperty("path").GetString();
         if (!string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.OpenFolder");
             Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = $"\"{path}\"", UseShellExecute = true });
         }
         return new { opened = true };
@@ -1691,6 +1697,7 @@ public sealed class WebUiBridge : IDisposable
                 {
                     Description = "选择游戏安装根目录"
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.AddCustomGameByBrowseAsync.ShowDialog");
                 if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK)
                 {
                     selectedPath = dialog.SelectedPath;
@@ -1703,6 +1710,7 @@ public sealed class WebUiBridge : IDisposable
                     Title = "选择游戏主程序 (.exe)",
                     Filter = "可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*"
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.AddCustomGameByBrowseAsync.ShowDialog");
                 if (dlg.ShowDialog() == true)
                 {
                     selectedPath = dlg.FileName;
@@ -1796,6 +1804,7 @@ public sealed class WebUiBridge : IDisposable
                 Title = $"导入 {slot} 离线包或二进制文件",
                 Filter = "组件压缩包或二进制 (*.7z;*.zip;*.dll;*.asi)|*.7z;*.zip;*.dll;*.asi|所有文件 (*.*)|*.*"
             };
+            ForegroundGuard.RequireAllowed("WebUiBridge.ImportComponentFileAsync.ShowDialog");
             if (dlg.ShowDialog() == true)
             {
                 file = dlg.FileName;
@@ -1822,6 +1831,7 @@ public sealed class WebUiBridge : IDisposable
                 Title = "导入附加扩展文件 (如 FSR 4 DLL / dlssg-to-fsr3 / 自定义 ASI)",
                 Filter = "DLL / ASI / INI (*.dll;*.asi;*.ini)|*.dll;*.asi;*.ini|所有文件 (*.*)|*.*"
             };
+            ForegroundGuard.RequireAllowed("WebUiBridge.ImportCustomExtensionAsync.ShowDialog");
             if (dlg.ShowDialog() == true)
             {
                 file = dlg.FileName;
@@ -1945,6 +1955,7 @@ public sealed class WebUiBridge : IDisposable
 
         try
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.RelaunchAsAdmin");
             Process.Start(new ProcessStartInfo
             {
                 FileName = exePath,
@@ -1971,6 +1982,7 @@ public sealed class WebUiBridge : IDisposable
     private static object OpenPawnIoDownloadPage()
     {
         const string url = "https://pawnio.eu/";
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenPawnIoDownloadPage");
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         return new { ok = true, url };
     }
@@ -2148,7 +2160,7 @@ public sealed class WebUiBridge : IDisposable
         return new { ok = true };
     }
 
-    private object ShowConsoleAndNavigate(JsonElement payload)
+    private async Task<object> ShowConsoleAndNavigateAsync(IUiChannel sender, JsonElement payload)
     {
         string? targetTab = payload.ValueKind == JsonValueKind.Object &&
                             payload.TryGetProperty("tab", out var tp) &&
@@ -2161,18 +2173,18 @@ public sealed class WebUiBridge : IDisposable
             ? sp.GetString()
             : null;
 
-        _dispatcher.BeginInvoke(() =>
+        var showConsole = RequestShowConsole;
+        if (!sender.IsOpen || showConsole is null || !await showConsole(sender as GameBarUiChannel))
+            throw new InvalidOperationException("无法打开主控台，请先收起 Game Bar 后再试。");
+
+        if (!string.IsNullOrWhiteSpace(targetTab))
         {
-            RequestShowConsole?.Invoke();
-            if (!string.IsNullOrWhiteSpace(targetTab))
+            BroadcastEvent("navigateConsoleTab", new
             {
-                BroadcastEvent("navigateConsoleTab", new
-                {
-                    tab = targetTab,
-                    subtab = targetSubTab
-                });
-            }
-        });
+                tab = targetTab,
+                subtab = targetSubTab
+            });
+        }
         return new { ok = true };
     }
 
@@ -2976,6 +2988,7 @@ public sealed class WebUiBridge : IDisposable
     {
         FlushPendingSettingsSave();
         _settingsStore.Save(_settings);
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenSettingsJson");
         Process.Start(new ProcessStartInfo
         {
             FileName = "notepad.exe",
@@ -3255,6 +3268,7 @@ public sealed class WebUiBridge : IDisposable
                     }
                 }
             }
+            ForegroundGuard.RequireAllowed("WebUiBridge.PickCustomActionFileAsync.ShowDialog");
             bool? ok = owner != null ? dlg.ShowDialog(owner) : dlg.ShowDialog();
             return ok == true ? dlg.FileName : null;
         });
@@ -3312,6 +3326,7 @@ public sealed class WebUiBridge : IDisposable
             }
         }
 
+        ForegroundGuard.RequireAllowed("WebUiBridge.LaunchCustomActionAsync");
         Process.Start(psi);
         return new { ok = true, message = $"已启动「{label}」" };
     }
@@ -3359,6 +3374,7 @@ public sealed class WebUiBridge : IDisposable
 
         try
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.InstallHardwareServiceAsync");
             using var proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("无法拉起管理员安装进程。");
             await proc.WaitForExitAsync().ConfigureAwait(false);
@@ -3429,6 +3445,7 @@ public sealed class WebUiBridge : IDisposable
         };
         try
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.ToggleGpdServiceAsync");
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法请求管理员权限。");
             await proc.WaitForExitAsync().ConfigureAwait(false);
             if (proc.ExitCode != 0) throw new InvalidOperationException($"切换 GPDToolService 失败 (退出码 {proc.ExitCode})");
@@ -4192,6 +4209,7 @@ public sealed class WebUiBridge : IDisposable
                     CheckFileExists = true,
                     Multiselect = false
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.InstallPluginZipAsync.ShowDialog");
                 return dlg.ShowDialog() == true ? dlg.FileName : null;
             });
         }
@@ -4227,6 +4245,7 @@ public sealed class WebUiBridge : IDisposable
                     Title = "选择未打包的 HaloDeck 插件目录（需包含 plugin.json）",
                     Multiselect = false
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.InstallPluginFolderAsync.ShowDialog");
                 return dlg.ShowDialog() == true ? dlg.FolderName : null;
             });
         }
@@ -4256,6 +4275,7 @@ public sealed class WebUiBridge : IDisposable
         {
             throw new DirectoryNotFoundException($"插件目录不存在：{plugin.RootDirectory}");
         }
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenPluginDirectory");
         Process.Start(new ProcessStartInfo
         {
             FileName = plugin.RootDirectory,
@@ -4280,7 +4300,7 @@ public sealed class WebUiBridge : IDisposable
     private string? _armouryCrateAppId;
     private bool _armouryCrateProbed;
 
-    private async Task<object> ArmouryCrateAsync(JsonElement payload)
+    private async Task<object> ArmouryCrateAsync(IUiChannel sender, JsonElement payload)
     {
         if (!_armouryCrateProbed)
         {
@@ -4313,6 +4333,8 @@ public sealed class WebUiBridge : IDisposable
         string action = (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("action", out var ap) ? ap.GetString() : null) ?? "probe";
         if (action == "launch" && _armouryCrateAppId != null)
         {
+            if (!await CanRunForegroundActionAsync(sender, "WebUiBridge.ArmouryCrateAsync.Launch"))
+                throw new InvalidOperationException("请先收起 Game Bar，再打开 Armoury Crate SE");
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
@@ -4335,11 +4357,21 @@ public sealed class WebUiBridge : IDisposable
 
     private void PublishLosslessStatus() => BroadcastEvent("losslessStatusChanged", LosslessSummarySafe());
 
-    private async Task<LosslessToggleResult> LsToggleAsync(JsonElement payload)
+    private static async Task<bool> CanRunForegroundActionAsync(IUiChannel sender, string callSite)
+    {
+        if (sender is GameBarUiChannel widget && (!widget.IsOpen ||
+            !await ForegroundGuard.WaitForGameBarDismissalAsync(widget.NavigationActive)))
+            return false;
+        return ForegroundGuard.TryAllow(callSite);
+    }
+
+    private async Task<LosslessToggleResult> LsToggleAsync(IUiChannel sender, JsonElement payload)
     {
         long? hwnd = null;
         if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("hwnd", out _))
             hwnd = MsReadHwnd(payload);
+        if (!await CanRunForegroundActionAsync(sender, "WebUiBridge.LsToggleAsync"))
+            return new(false, "none", "FocusFailed", "请先收起 Game Bar，再切换 Lossless 缩放", LosslessSummarySafe());
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(14));
         try
@@ -4357,7 +4389,7 @@ public sealed class WebUiBridge : IDisposable
 
     private sealed record ProbeStep(bool Attempted, bool Ok, string? ErrorCode = null);
 
-    private async Task<object> RunLosslessProbeAsync(JsonElement payload)
+    private async Task<object> RunLosslessProbeAsync(IUiChannel sender, JsonElement payload)
     {
         bool openIssue = MsReadBool(payload, "openIssue", true);
         string report = await Task.Run(() => LosslessProbe.Collect(_lossless));
@@ -4384,8 +4416,12 @@ public sealed class WebUiBridge : IDisposable
         {
             try
             {
-                using var process = Process.Start(new ProcessStartInfo(LosslessProbe.IssueUrl) { UseShellExecute = true });
-                browser = new(true, true);
+                if (await CanRunForegroundActionAsync(sender, "WebUiBridge.RunLosslessProbeAsync.OpenBrowser"))
+                {
+                    using var process = Process.Start(new ProcessStartInfo(LosslessProbe.IssueUrl) { UseShellExecute = true });
+                    browser = new(true, true);
+                }
+                else browser = new(true, false, "ForegroundBlocked");
             }
             catch { browser = new(true, false, "BrowserOpenFailed"); }
         }
@@ -4408,6 +4444,7 @@ public sealed class WebUiBridge : IDisposable
         {
             throw new ArgumentException("仅允许在默认浏览器中打开安全的 https:// 链接");
         }
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenExternalUrl");
         Process.Start(new ProcessStartInfo
         {
             FileName = url,
@@ -4760,6 +4797,7 @@ public sealed class WebUiBridge : IDisposable
     private static object OpenDirectorySafe(string directoryPath)
     {
         Directory.CreateDirectory(directoryPath);
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenDirectorySafe");
         Process.Start(new ProcessStartInfo
         {
             FileName = "explorer.exe",
@@ -4814,6 +4852,7 @@ public sealed class WebUiBridge : IDisposable
     private object OpenPluginsFolder()
     {
         Directory.CreateDirectory(_pluginStore.PluginsRoot);
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenPluginsFolder");
         Process.Start(new ProcessStartInfo
         {
             FileName = _pluginStore.PluginsRoot,
@@ -5193,6 +5232,7 @@ public sealed class WebUiBridge : IDisposable
             case "openDataFolder":
                 RequirePerm(plugin, "shell:openFolder");
                 string dataDir = _pluginStore.EnsurePluginDataDirectory(plugin.Id);
+                ForegroundGuard.RequireAllowed("WebUiBridge.PluginHostApi.OpenDataFolder");
                 Process.Start(new ProcessStartInfo { FileName = dataDir, UseShellExecute = true });
                 return new { ok = true };
 
@@ -5204,6 +5244,7 @@ public sealed class WebUiBridge : IDisposable
                 {
                     throw new ArgumentException("仅允许打开安全的 https:// 外部链接");
                 }
+                ForegroundGuard.RequireAllowed("WebUiBridge.PluginHostApi.OpenUrl");
                 Process.Start(new ProcessStartInfo { FileName = targetUrl, UseShellExecute = true });
                 return new { ok = true, url = targetUrl };
             }
@@ -5537,7 +5578,7 @@ public sealed class WebUiBridge : IDisposable
             includeIcons ? _multiScreen.AddWindowIcon : null);
     }
 
-    private async Task<object> MsMoveWindowAsync(JsonElement payload)
+    private async Task<object> MsMoveWindowAsync(IUiChannel sender, JsonElement payload)
     {
         long hwnd = MsReadHwnd(payload);
         string displayId = MsReadString(payload, "displayId") ?? throw new ArgumentException("缺少 displayId");
@@ -5560,6 +5601,9 @@ public sealed class WebUiBridge : IDisposable
         }
         if (identity is null)
             return MoveError(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
+        if ((scale || _multiScreen.PlacementNeedsActivation(hwnd, mode)) &&
+            !await CanRunForegroundActionAsync(sender, "WebUiBridge.MsMoveWindowAsync"))
+            return MoveError("ForegroundBlocked", "请先收起 Game Bar，再执行需要激活窗口的移屏操作");
 
         using var moveTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         MsMoveResult move;

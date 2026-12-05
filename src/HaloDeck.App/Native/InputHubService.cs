@@ -734,6 +734,9 @@ public sealed class InputHubService : IDisposable
             Interlocked.Increment(ref _keyboardHookHitCount);
 
             bool isInjected = (kb.flags & Win32Interop.LLKHF_INJECTED) != 0;
+            if (isInjected && kb.dwExtraInfo == Win32Interop.GameBarDismissalExtraInfo)
+                return Win32Interop.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+
             int msgHook = wParam.ToInt32();
             bool isKeyDownHook = msgHook is Win32Interop.WM_KEYDOWN or Win32Interop.WM_SYSKEYDOWN;
             bool isKeyUpHook = msgHook is Win32Interop.WM_KEYUP or Win32Interop.WM_SYSKEYUP;
@@ -1529,13 +1532,20 @@ public sealed class InputHubService : IDisposable
         }
 
         bool wantLeft = buttons.HasFlag(XInputButtons.A);
+        bool wantRight = buttons.HasFlag(XInputButtons.B);
+        if (((wantLeft && !_mouseLeftHeld) || (wantRight && !_mouseRightHeld)) &&
+            !ForegroundGuard.TryAllow("InputHubService.ProcessDesktopMouseTick.Click"))
+        {
+            ReleaseHeldMouseButtons();
+            SuppressUntilGamepadRelease();
+            return;
+        }
         if (wantLeft != _mouseLeftHeld)
         {
             _mouseLeftHeld = wantLeft;
             Win32Interop.SendMouseButton(isLeft: true, isDown: wantLeft);
         }
 
-        bool wantRight = buttons.HasFlag(XInputButtons.B);
         if (wantRight != _mouseRightHeld)
         {
             _mouseRightHeld = wantRight;

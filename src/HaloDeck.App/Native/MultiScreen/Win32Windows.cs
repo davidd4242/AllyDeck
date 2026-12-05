@@ -32,6 +32,7 @@ internal sealed class Win32WindowOps : IWindowOps
 
     public int Restore(long hwnd)
     {
+        if (!ForegroundGuard.TryAllow("Win32WindowOps.Restore")) return PlacementEngine.ErrorAccessDenied;
         ShowWindow((nint)hwnd, SW_RESTORE);
         // ShowWindow 返回此前可见性，调用方按实际状态判断是否需要再次还原。
         return 0;
@@ -39,6 +40,7 @@ internal sealed class Win32WindowOps : IWindowOps
 
     public int Maximize(long hwnd)
     {
+        if (!ForegroundGuard.TryAllow("Win32WindowOps.Maximize")) return PlacementEngine.ErrorAccessDenied;
         ShowWindow((nint)hwnd, SW_SHOWMAXIMIZED);
         return 0;
     }

@@ -62,7 +62,6 @@ internal sealed class LosslessScalingService
     private const ushort VkMenu = 0x12; // Alt
     private const ushort VkShift = 0x10;
     private const ushort VkLwin = 0x5B;
-    private const int SwRestore = 9;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT
@@ -121,12 +120,6 @@ internal sealed class LosslessScalingService
 
     [DllImport("user32.dll")]
     private static extern bool IsIconic(nint hwnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindowAsync(nint hwnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(nint hwnd);
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(nint hwnd, out RECT lpRect);
@@ -192,6 +185,8 @@ internal sealed class LosslessScalingService
             var target = requiredTarget ?? WindowIdentity.Capture((nint)hwnd);
             if (target is null || target.Handle != (nint)hwnd || target.ProcessId == observation.ProcessId)
                 return Fail("WindowGone", "找不到可缩放的目标窗口");
+            if (!ForegroundGuard.TryAllow("LosslessScalingService.ToggleAsync"))
+                return Fail("FocusFailed", "请先收起 Game Bar，再切换 Lossless 缩放");
 
             bool launched = false;
             if (!observation.Running)
@@ -240,13 +235,13 @@ internal sealed class LosslessScalingService
 
             if (IsIconic(target.Handle))
             {
-                if (!ShowWindowAsync(target.Handle, SwRestore))
+                if (!Win32Interop.RestoreWindowAsync(target.Handle, "LosslessScalingService.ToggleAsync.Restore"))
                     return Fail("FocusFailed", "无法还原目标窗口");
                 await Task.Delay(100, ct).ConfigureAwait(false);
             }
             if (Win32Interop.GetForegroundWindow() != target.Handle)
             {
-                bool requested = SetForegroundWindow(target.Handle);
+                bool requested = Win32Interop.RequestForeground(target.Handle, "LosslessScalingService.ToggleAsync.Activate");
                 if (!requested && Win32Interop.GetForegroundWindow() != target.Handle)
                     return Fail("FocusFailed", "无法切回目标窗口，请先激活目标程序");
                 await Task.Delay(100, ct).ConfigureAwait(false);
@@ -271,6 +266,8 @@ internal sealed class LosslessScalingService
                 return Fail("InputFailed", "Lossless Scaling 的权限高于当前进程，无法确认快捷键注入");
 
             ct.ThrowIfCancellationRequested();
+            if (!ForegroundGuard.TryAllow("LosslessScalingService.ToggleAsync.SendHotkey"))
+                return Fail("FocusFailed", "请先收起 Game Bar，再切换 Lossless 缩放");
             if (Win32Interop.GetForegroundWindow() != target.Handle)
                 return Fail("FocusFailed", "目标窗口已失去前台焦点");
             string? inputError = SendHotkey(config.Settings.Hotkey);
@@ -319,6 +316,8 @@ internal sealed class LosslessScalingService
 
     private static void LaunchViaSteam()
     {
+        if (!ForegroundGuard.TryAllow("LosslessScalingService.LaunchViaSteam"))
+            throw new InvalidOperationException("请先收起 Game Bar，再启动 Lossless Scaling");
         if (!Win32Interop.IsCurrentProcessElevated())
         {
             using var process = Process.Start(new ProcessStartInfo(SteamLaunchUri) { UseShellExecute = true });
@@ -338,7 +337,10 @@ internal sealed class LosslessScalingService
         dynamic desktop = windows.FindWindowSW(ref location, ref root, 8, out desktopHwnd, 1);
         GetWindowThreadProcessId((nint)desktopHwnd, out uint desktopPid);
         if (desktopPid != pid) throw new InvalidOperationException("无法确认桌面 Shell 身份");
-        desktop.Document.Application.ShellExecute(SteamLaunchUri, "", "", "open", 1);
+        if (ForegroundGuard.TryAllow("LosslessScalingService.LaunchViaSteam.ShellExecute"))
+            desktop.Document.Application.ShellExecute(SteamLaunchUri, "", "", "open", 1);
+        else
+            throw new InvalidOperationException("请先收起 Game Bar，再启动 Lossless Scaling");
     }
 
     internal string? ResolveExePath() => ResolveInstallation().ExePath;

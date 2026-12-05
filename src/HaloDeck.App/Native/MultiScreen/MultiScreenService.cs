@@ -330,6 +330,9 @@ internal sealed class MultiScreenService : IDisposable
         return target is not null && _ops.IsWindow(hwnd) && target.MonitorHandles.Contains(_ops.GetMonitor(hwnd));
     }
 
+    public bool PlacementNeedsActivation(long hwnd, PlacementMode mode)
+        => mode == PlacementMode.Maximize || _ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd);
+
     public MsMoveResult MoveWindow(long hwnd, string displayId, PlacementMode mode, bool remember, string? titleContains,
         Func<bool>? identityMatches = null, uint? expectedProcessId = null)
     {
@@ -341,6 +344,9 @@ internal sealed class MultiScreenService : IDisposable
         {
             return new MsMoveResult { Ok = false, ErrorCode = MsErrorCodes.WindowGone, Message = "窗口已关闭", Hwnd = hText, DisplayId = displayId, Mode = PlacementModes.ToWire(mode) };
         }
+
+        if (PlacementNeedsActivation(hwnd, mode) && !ForegroundGuard.TryAllow("MultiScreenService.MoveWindow"))
+            return new MsMoveResult { Ok = false, ErrorCode = "ForegroundBlocked", Message = "请先收起 Game Bar 再移动此窗口", Hwnd = hText, DisplayId = displayId };
 
         var target = snap.FindById(displayId);
         var result = target is null || identityMatches is null
@@ -550,6 +556,7 @@ internal sealed class MultiScreenService : IDisposable
     private void Apply(RuleDecision decision, Win32WindowEnumerator.RawWindow raw, string trigger, long? appearance = null)
     {
         long h = raw.Candidate.Handle;
+        if (PlacementNeedsActivation(h, decision.Mode) && !ForegroundGuard.TryAllow("MultiScreenService.ApplyRule")) return;
         bool Current() => !_disposed && _rules.IsCurrent(decision.Rule)
             && (appearance is null || _runner.IsCurrentAppearance(h, appearance.Value));
         DisplayInfo? SelectTarget()

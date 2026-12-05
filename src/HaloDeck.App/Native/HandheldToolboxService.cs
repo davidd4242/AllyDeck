@@ -79,7 +79,12 @@ public sealed class HandheldToolboxService : IDisposable
         bool? forceCloseOsk = null,
         bool fromPhysicalChord = false)
     {
-        switch ((action ?? string.Empty).Trim().ToLowerInvariant())
+        string command = (action ?? string.Empty).Trim().ToLowerInvariant();
+        if (command is "show_desktop" or "task_view" or "screenshot" or "taskmgr" &&
+            !ForegroundGuard.TryAllow("HandheldToolboxService.ExecuteAction." + command))
+            throw new InvalidOperationException("请先收起 Game Bar，再使用此快捷工具");
+
+        switch (command)
         {
             case "show_desktop":
                 Win32Interop.SendWinChord(0x44); // Win + D
@@ -337,10 +342,10 @@ public sealed class HandheldToolboxService : IDisposable
                 if (hwnd == 0 || !Win32Interop.IsWindow(hwnd)) return;
                 if (Win32Interop.IsIconic(hwnd))
                 {
-                    Win32Interop.ShowWindowAsync(hwnd, Win32Interop.SW_RESTORE);
+                    if (!Win32Interop.RestoreWindowAsync(hwnd, "HandheldToolboxService.RestoreResumedGameWindowAsync.Restore")) return;
                     await Task.Delay(80).ConfigureAwait(false);
                 }
-                Win32Interop.SetForegroundWindow(hwnd);
+                Win32Interop.RequestForeground(hwnd, "HandheldToolboxService.RestoreResumedGameWindowAsync.Activate");
             }
             catch { }
         });
@@ -723,6 +728,8 @@ public sealed class HandheldToolboxService : IDisposable
         bool? forceClose = null,
         bool fromPhysicalChord = false)
     {
+        if (!ForegroundGuard.TryAllow("HandheldToolboxService.ToggleOnScreenKeyboard"))
+            return "请先收起 Game Bar，再切换屏幕键盘";
         EnsureTabTipMonitorStarted();
         if (Interlocked.CompareExchange(ref _oskToggleGate, 1, 0) != 0)
         {

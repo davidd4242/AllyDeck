@@ -36,24 +36,26 @@ public sealed class FrontendFocusArbitratorConsoleTests
     public void ShellFallbackStartsOnSummonAndContinuesOnlyOverTheSameXboxWindow(
         bool xboxForeground, bool withinSummonWindow, bool sameShell, bool expected)
     {
-        Assert.Equal(expected, FrontendFocusArbitrator.CanRaiseConsoleOverXboxShell(
+        Assert.Equal(expected, FrontendFocusArbitrator.CanKeepConsoleNavigationOverXboxShell(
             xboxForeground, withinSummonWindow, sameShell));
     }
 
     [Theory]
-    [InlineData(true, false, false, true, false, true, true)]  // Xbox takes focus during the handoff.
-    [InlineData(true, false, false, false, true, false, true)] // The original app still has focus.
-    [InlineData(true, false, false, false, true, true, false)] // The original app got focus back.
-    [InlineData(true, false, false, false, false, false, false)] // A different app got focus.
-    [InlineData(false, false, false, true, false, false, false)]
-    [InlineData(true, true, false, true, false, false, false)]
-    [InlineData(true, false, true, true, false, false, false)]
-    public void ForegroundRetryStopsWhenAnotherAppTakesOverOrTheAttemptEnds(
-        bool withinSummonWindow, bool mainFocused, bool tabTipVisible, bool shellOrGameBar,
-        bool originalForegroundUnchanged, bool consolePreviouslyTookFocus, bool expected)
+    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, false, true)]
+    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, true, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.GameBar, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.Game, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.Other, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.Self, false, false)]
+    [InlineData(false, true, false, false, ForegroundOwner.XboxShell, false, false)]
+    [InlineData(true, false, false, false, ForegroundOwner.XboxShell, false, false)]
+    [InlineData(true, true, true, false, ForegroundOwner.XboxShell, false, false)]
+    [InlineData(true, true, false, true, ForegroundOwner.XboxShell, false, false)]
+    public void RetryRequiresAnInteractiveConsoleRecentSummonAndXboxForeground(
+        bool withinSummonWindow, bool consoleInteractive, bool mainFocused, bool tabTipVisible,
+        ForegroundOwner owner, bool widgetVisible, bool expected)
     {
         Assert.Equal(expected, FrontendFocusArbitrator.ShouldRetryConsoleForeground(
-            withinSummonWindow, mainFocused, tabTipVisible, shellOrGameBar,
-            originalForegroundUnchanged, consolePreviouslyTookFocus));
+            withinSummonWindow, consoleInteractive, mainFocused, tabTipVisible, owner, widgetVisible));
     }
 }

@@ -209,6 +209,7 @@ internal sealed class MultiScreenHost : IDisposable
             any = true;
         }
         if (!any || rect.Width <= 0 || rect.Height <= 0) return;
+        if (!ForegroundGuard.TryAllow("MultiScreenHost.ShowFlash")) return;
 
         DestroyOverlay();
         const int thickness = 6;
@@ -221,6 +222,11 @@ internal sealed class MultiScreenHost : IDisposable
         nint outer = CreateRectRgn(0, 0, w, h);
         nint inner = CreateRectRgn(thickness, thickness, w - thickness, h - thickness);
         if (!TrySetOutline(_overlay, outer, inner))
+        {
+            DestroyOverlay();
+            return;
+        }
+        if (!ForegroundGuard.TryAllow("MultiScreenHost.ShowFlash.Topmost"))
         {
             DestroyOverlay();
             return;
