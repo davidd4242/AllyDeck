@@ -361,6 +361,7 @@ public partial class App : System.Windows.Application
         }
 
         _gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
+        _gameBarHost.WidgetFocusChanged += () => _ = Dispatcher.InvokeAsync(() => UpdateUiActiveFlag());
         if (startGameBar || _gameBarConnectPending)
         {
             _gameBarConnectPending = false;
@@ -736,13 +737,15 @@ public partial class App : System.Windows.Application
         var window = _mainWindow!;
         nint fg = Win32Interop.GetForegroundWindow();
         nint hwnd = new WindowInteropHelper(window).Handle;
+        var foregroundKind = GetConsoleForegroundKind(fg);
         if (FrontendFocusArbitrator.ShouldRetryConsoleForeground(
                 Environment.TickCount64 < _consoleFocusRetryUntil,
                 fg == hwnd || Win32Interop.IsChild(hwnd, fg),
                 HandheldToolboxService.ShouldCloseFromHookSnapshotFast(),
-                GetConsoleForegroundKind(fg) != ConsoleForegroundKind.Other,
+                foregroundKind == ConsoleForegroundKind.XboxShell,
                 fg == _consoleSummonForeground,
-                _consoleSummonHadFocus))
+                _consoleSummonHadFocus,
+                gameBarOpen: GameBarOwnsForeground(foregroundKind)))
         {
             ActivateMainConsole(window, retry: true);
             UpdateUiActiveFlag();
@@ -750,6 +753,9 @@ public partial class App : System.Windows.Application
     }
 
     private enum ConsoleForegroundKind { Other, XboxShell, GameBar }
+
+    private bool GameBarOwnsForeground(ConsoleForegroundKind foregroundKind)
+        => foregroundKind == ConsoleForegroundKind.GameBar || _inputHub?.IsGameBarOverlayOpen == true;
 
     private static ConsoleForegroundKind GetConsoleForegroundKind(nint hwnd)
     {
@@ -1031,7 +1037,8 @@ public partial class App : System.Windows.Application
             : 0;
 
         bool tabTipOpen = HandheldToolboxService.ShouldCloseFromHookSnapshotFast();
-        if (_qamWindow is { IsInteractiveVisible: true } && !tabTipOpen)
+        if (_qamWindow is { IsInteractiveVisible: true } && !tabTipOpen &&
+            !GameBarOwnsForeground(GetConsoleForegroundKind(Win32Interop.GetForegroundWindow())))
         {
             _qamWindow.EnsureTopmostAboveGame(hudHwnd, forceReband);
         }
@@ -1163,7 +1170,10 @@ public partial class App : System.Windows.Application
         bool mainFocused = mainHwnd != 0 && fg != 0 && (fg == mainHwnd || Win32Interop.IsChild(mainHwnd, fg));
 
         bool tabTipVisible = HandheldToolboxService.ShouldCloseFromHookSnapshotFast();
-        bool consoleShellFallback = UpdateConsoleShellFallback(fg, mainHwnd, mainFocused, qamInteractive, tabTipVisible);
+        bool gameBarOpen = GameBarOwnsForeground(GetConsoleForegroundKind(fg));
+        if (gameBarOpen && _consoleFocusRetryUntil != 0) EndConsoleSummon();
+        bool consoleShellFallback = !gameBarOpen &&
+                                    UpdateConsoleShellFallback(fg, mainHwnd, mainFocused, qamInteractive, tabTipVisible);
 
         string? nextTarget = FrontendFocusArbitrator.ResolveActiveUiTarget(
             qamInteractive,
@@ -1173,7 +1183,8 @@ public partial class App : System.Windows.Application
             desktopHasNoForeground,
             qamFocusBlockedByElevation,
             tabTipVisible: tabTipVisible,
-            consoleAboveXboxShellAfterSummon: consoleShellFallback);
+            consoleAboveXboxShellAfterSummon: consoleShellFallback,
+            gameBarOpen: gameBarOpen);
 
         string? previousTarget = _inputHub.ActiveUiTarget;
         bool comboRecordingActive = _inputHub.IsGamepadComboRecordingActive;
@@ -1190,12 +1201,12 @@ public partial class App : System.Windows.Application
                 $"mainVisible={mainVisible} mainFocused={mainFocused} desktopHasNoForeground={desktopHasNoForeground} " +
                 $"tabTipVisible={tabTipVisible} comboRecordingActive={comboRecordingActive} " +
                 $"backButtonRecordingActive={_inputHub.IsBackButtonGamepadRecordingActive} gyroRecordingActive={_inputHub.IsRecordingGyroTrigger} " +
-                $"gameBarNavigationActive={_inputHub.IsGameBarNavigationActive} consoleShellFallback={consoleShellFallback} " +
+                $"gameBarOpen={gameBarOpen} gameBarNavigationActive={_inputHub.IsGameBarNavigationActive} consoleShellFallback={consoleShellFallback} " +
                 $"consoleClosingShield={_isConsoleClosingShieldActive} waitingForRelease={_inputHub.IsNavigationWaitingForRelease} " +
-                $"controllers={_inputHub.ConnectedControllerCount}");
+                $"controllerPresent={_inputHub.ConnectedControllerCount > 0}");
         }
 
-        if (nextTarget == "qam" || (tabTipVisible && qamInteractive))
+        if (nextTarget == "qam" || (!gameBarOpen && tabTipVisible && qamInteractive))
         {
             nint targetGameHwnd = _qamWindow is { PreviousForegroundHwnd: not 0 }
                 ? _qamWindow.PreviousForegroundHwnd

@@ -57,6 +57,7 @@
       <DependentUpon>WidgetPage.xaml</DependentUpon>
     </Compile>
     <Compile Include="GamepadNavigator.cs" />
+    <Compile Include="GameBarNavigationInput.cs" />
     <Compile Include="HostBridge.cs" />
     <Compile Include="WidgetLog.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

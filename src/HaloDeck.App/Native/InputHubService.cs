@@ -48,7 +48,8 @@ public sealed class InputHubService : IDisposable
     private readonly GamepadChordArbiter _chords = new();
     private volatile GamepadChordArbiter.Binding[] _gamepadBindings = [];
     private volatile bool _suppressNavigationUntilRelease;
-    private volatile bool _gameBarNavigationActive;
+    private sealed record GameBarRoute(bool OverlayOpen, long RouteId);
+    private volatile GameBarRoute _gameBarRoute = new(false, 0);
     private int _resetGamepadNavigation;
     private readonly GamepadComboRecorder _comboRecorder = new();
     private volatile bool _recordingBackButtonGamepad;
@@ -103,7 +104,7 @@ public sealed class InputHubService : IDisposable
     public event Action? CycleOsdRequested;
     public event Action? ToggleMouseModeRequested;
     public event Action<bool>? ToggleOnScreenKeyboardRequested;
-    public event Action<string, string>? UiGamepadAction;
+    public event Action<string, string, long>? UiGamepadAction;
     public event Action<int>? GamepadCountChanged;
     public event Action<List<ushort>>? BackButtonGamepadRecorded;
     public event Action<uint, uint>? QamKeyCaptured;
@@ -123,37 +124,38 @@ public sealed class InputHubService : IDisposable
     }
     public string? ActiveUiTarget => _activeUiRoute?.Target;
     public bool IsUiActive => _activeUiRoute is not null;
-    public bool IsGameBarNavigationActive => _gameBarNavigationActive;
+    public bool IsGameBarNavigationActive => _gameBarRoute.RouteId != 0;
+    public bool IsGameBarOverlayOpen => _gameBarRoute.OverlayOpen;
     public bool IsGamepadComboRecordingActive => _comboRecorder.IsActive;
     internal bool IsBackButtonGamepadRecordingActive => _recordingBackButtonGamepad;
     internal bool IsNavigationWaitingForRelease => _suppressNavigationUntilRelease || Volatile.Read(ref _resetGamepadNavigation) != 0;
-    public string? ActiveGamepadTarget
+    public string? ActiveGamepadTarget => GetGamepadTarget(out _);
+
+    internal string? GetGamepadTarget(out long gameBarRouteId)
     {
-        get
-        {
-            var route = _activeUiRoute;
-            // Foreground can change before the WPF dispatcher handles the WinEvent.
-            if (route is { Target: "console" } && route.ForegroundHwnd != Win32Interop.GetForegroundWindow())
-            {
-                return null;
-            }
-            return route?.Target ?? (_gameBarNavigationActive ? "gamebar" : null);
-        }
+        var widget = _gameBarRoute;
+        gameBarRouteId = widget.RouteId;
+        var route = _activeUiRoute;
+        // Game Bar can take foreground before WPF handles the WinEvent.
+        if (!widget.OverlayOpen && route is not null && route.ForegroundHwnd != Win32Interop.GetForegroundWindow())
+            route = null;
+        return FrontendFocusArbitrator.ResolveActiveGamepadTarget(route?.Target, widget.OverlayOpen, gameBarRouteId != 0);
     }
 
     internal void SetActiveUiTarget(string? target, nint foregroundHwnd)
     {
         var previous = _activeUiRoute;
-        if (previous?.Target == target && (target != "console" || previous?.ForegroundHwnd == foregroundHwnd)) return;
+        if (previous?.Target == target && (target is null || previous?.ForegroundHwnd == foregroundHwnd)) return;
         if (previous?.Target != target) SuppressUntilGamepadRelease();
         _activeUiRoute = target is null ? null : new UiRoute(target, foregroundHwnd);
     }
 
-    public void SetGameBarNavigationActive(bool active)
+    internal void SetGameBarNavigationState(bool overlayOpen, long routeId)
     {
-        if (_gameBarNavigationActive == active) return;
-        _gameBarNavigationActive = active;
-        if (_activeUiRoute is null) SuppressUntilGamepadRelease();
+        var current = _gameBarRoute;
+        if (current.OverlayOpen == overlayOpen && current.RouteId == routeId) return;
+        SuppressUntilGamepadRelease();
+        _gameBarRoute = new GameBarRoute(overlayOpen, routeId);
     }
     public GamepadInputSnapshot LatestGamepadSnapshot => _latestGamepadSnapshot;
 
@@ -1326,7 +1328,7 @@ public sealed class InputHubService : IDisposable
                         _guideMenuGuard.Reset();
                     }
 
-                    string? target = ActiveGamepadTarget;
+                    string? target = GetGamepadTarget(out long gameBarRouteId);
                     var chord = _chords.Update(buttons, _prevButtons, _gamepadBindings, target is not null);
                     if (chord.Command is not null || (buttons & XInputButtons.Guide) != 0)
                     {
@@ -1357,37 +1359,37 @@ public sealed class InputHubService : IDisposable
                     if (target is not null && navigationReady)
                     {
                         var pressed = (buttons & ~_prevButtons & ~chord.Deferred) | chord.Released;
-                        DispatchButtonAction(pressed, XInputButtons.A, "A", target);
-                        DispatchButtonAction(pressed, XInputButtons.B, "B", target);
-                        DispatchButtonAction(pressed, XInputButtons.X, "X", target);
-                        DispatchButtonAction(pressed, XInputButtons.Y, "Y", target);
-                        DispatchButtonAction(pressed, XInputButtons.LeftShoulder, "LB", target);
-                        DispatchButtonAction(pressed, XInputButtons.RightShoulder, "RB", target);
-                        DispatchButtonAction(pressed, XInputButtons.Start, "START", target);
+                        DispatchButtonAction(pressed, XInputButtons.A, "A", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.B, "B", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.X, "X", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.Y, "Y", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.LeftShoulder, "LB", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.RightShoulder, "RB", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.Start, "START", target, gameBarRouteId);
 
                         var now = DateTime.UtcNow;
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadUp, "UP", target);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadUp, "UP", target, gameBarRouteId);
                         HandleDirectionalRepeat("UP",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadUp) || gamepad.sThumbLY > StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadUp),
-                            now, target);
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadDown, "DOWN", target);
+                            now, target, gameBarRouteId);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadDown, "DOWN", target, gameBarRouteId);
                         HandleDirectionalRepeat("DOWN",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadDown) || gamepad.sThumbLY < -StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadDown),
-                            now, target);
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadLeft, "LEFT", target);
+                            now, target, gameBarRouteId);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadLeft, "LEFT", target, gameBarRouteId);
                         HandleDirectionalRepeat("LEFT",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadLeft) || gamepad.sThumbLX < -StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadLeft),
-                            now, target);
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadRight, "RIGHT", target);
+                            now, target, gameBarRouteId);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadRight, "RIGHT", target, gameBarRouteId);
                         HandleDirectionalRepeat("RIGHT",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadRight) || gamepad.sThumbLX > StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadRight),
-                            now, target);
+                            now, target, gameBarRouteId);
                     }
-                    else if (target is null && _gamepadMouseModeEnabled && navigationReady)
+                    else if (target is null && !IsGameBarOverlayOpen && _gamepadMouseModeEnabled && navigationReady)
                     {
                         ProcessDesktopMouseTick(gamepad, buttons);
                     }
@@ -1447,15 +1449,15 @@ public sealed class InputHubService : IDisposable
         return codes;
     }
 
-    private void DispatchButtonAction(XInputButtons newlyPressed, XInputButtons flag, string actionName, string target)
+    private void DispatchButtonAction(XInputButtons newlyPressed, XInputButtons flag, string actionName, string target, long gameBarRouteId)
     {
         if (newlyPressed.HasFlag(flag))
         {
-            UiGamepadAction?.Invoke(actionName, target);
+            UiGamepadAction?.Invoke(actionName, target, gameBarRouteId);
         }
     }
 
-    private void HandleDirectionalRepeat(string direction, bool isHeld, bool wasDpadHeld, DateTime now, string target)
+    private void HandleDirectionalRepeat(string direction, bool isHeld, bool wasDpadHeld, DateTime now, string target, long gameBarRouteId)
     {
         if (!isHeld)
         {
@@ -1466,12 +1468,12 @@ public sealed class InputHubService : IDisposable
         if (!_directionRepeatAt.TryGetValue(direction, out var nextAt))
         {
             _directionRepeatAt[direction] = now.AddMilliseconds(InitialRepeatMs);
-            UiGamepadAction?.Invoke(direction, target);
+            UiGamepadAction?.Invoke(direction, target, gameBarRouteId);
         }
         else if (now >= nextAt || (!wasDpadHeld && nextAt > now.AddMilliseconds(InitialRepeatMs)))
         {
             _directionRepeatAt[direction] = now.AddMilliseconds(RepeatIntervalMs);
-            UiGamepadAction?.Invoke(direction, target);
+            UiGamepadAction?.Invoke(direction, target, gameBarRouteId);
         }
     }
 

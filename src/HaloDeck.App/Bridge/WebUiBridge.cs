@@ -178,7 +178,13 @@ public sealed class WebUiBridge : IDisposable
         SyncGyroEffectiveProfile(null);
 
         _inputHub.GamepadCountChanged += count =>
+        {
+            lock (_gameBarNavigationGate)
+            {
+                if (_gameBarNavigationChannel is { } channel) RefreshGameBarNavigation(channel);
+            }
             BroadcastEvent("gamepadStatus", new { connectedCount = count });
+        };
 
         _inputHub.UiGamepadAction += PublishGamepadAction;
 
@@ -1065,7 +1071,15 @@ public sealed class WebUiBridge : IDisposable
 
     public void DetachChannel(IUiChannel channel)
     {
-        if (channel is GameBarUiChannel) SetGameBarNavigation(channel, false);
+        lock (_gameBarNavigationGate)
+        {
+            if (ReferenceEquals(channel, _gameBarNavigationChannel))
+            {
+                _gameBarNavigationChannel = null;
+                _inputHub.SetGameBarNavigationState(false, 0);
+                BridgeLog.Write("game bar: source=Local handshakeGranted=False reason=ChannelClosed");
+            }
+        }
         _inputHub.CancelRecordGamepadCombo(channel);
         _channels.Unregister(channel);
     }
@@ -1078,9 +1092,18 @@ public sealed class WebUiBridge : IDisposable
         if (FindWebViewChannel(target) is { } channel) _inputHub.CancelRecordGamepadCombo(channel, notify: true);
     }
 
-    private void PublishGamepadAction(string action, string target)
+    private void PublishGamepadAction(string action, string target, long gameBarRouteId)
     {
-        if (_inputHub.ActiveGamepadTarget != target) return;
+        if (target == "gamebar")
+        {
+            PublishGameBarAction(action, gameBarRouteId);
+            return;
+        }
+        if (_inputHub.ActiveGamepadTarget != target)
+        {
+            BridgeLog.Write("game bar: gamepadAction dropped reason=TargetChanged");
+            return;
+        }
         var data = new { action, target };
         if (target == "console")
         {
@@ -1093,24 +1116,102 @@ public sealed class WebUiBridge : IDisposable
     }
 
     private readonly object _gameBarNavigationGate = new();
-    private IUiChannel? _gameBarNavigationChannel;
+    private GameBarUiChannel? _gameBarNavigationChannel;
+    private long _gameBarRouteId;
+    private long _gameBarActionSequence;
 
-    internal void SetGameBarNavigation(IUiChannel channel, bool active)
+    internal bool SetGameBarWidgetState(GameBarUiChannel channel, long sequence,
+        bool visible, bool active, bool overlayOpen, bool requestNavigation)
     {
         lock (_gameBarNavigationGate)
         {
-            if (active && channel.IsOpen)
-            {
-                _gameBarNavigationChannel = channel;
-                _inputHub.SetGameBarNavigationActive(true);
-            }
-            else if (ReferenceEquals(channel, _gameBarNavigationChannel))
-            {
-                _gameBarNavigationChannel = null;
-                _inputHub.SetGameBarNavigationActive(false);
-            }
+            if (!channel.IsOpen || !channel.Navigation.Update(sequence, ++_gameBarRouteId, active && requestNavigation))
+                return false;
+
+            _gameBarNavigationChannel = channel;
+            channel.IsVisible = visible;
+            channel.NavigationActive = active;
+            _inputHub.SetGameBarNavigationState(overlayOpen, active ? channel.Navigation.RouteId : 0);
+            RefreshGameBarNavigation(channel);
         }
         if (!active) _inputHub.CancelRecordGamepadCombo(channel);
+        return true;
+    }
+
+    internal void DeclineGameBarNavigation(GameBarUiChannel channel, long sequence)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            if (ReferenceEquals(channel, _gameBarNavigationChannel) && channel.Navigation.Decline(sequence))
+                RefreshGameBarNavigation(channel);
+        }
+    }
+
+    // Observation of the widget (for focus and global chords) is independent of
+    // whether the current AppService channel has agreed to deliver actions.
+    private void RefreshGameBarNavigation(GameBarUiChannel channel)
+    {
+        var session = channel.Navigation;
+        var decision = session.Decide(_inputHub.ConnectedControllerCount > 0,
+            _inputHub.GetGamepadTarget(out long routeId) == "gamebar" && routeId == session.RouteId);
+        if (decision == session.LastDecision) return;
+
+        bool granted = decision == GameBarNavigationReason.Granted;
+        var message = JsonSerializer.Serialize(new
+        {
+            __allydeck = "navigationState", sequence = session.WidgetSequence, granted
+        }, JsonOptions);
+        try
+        {
+            channel.PostJson(message);
+            session.ApplyDecision(decision);
+            BridgeLog.Write($"game bar: source={(granted ? "Central" : "Local")} handshakeGranted={granted} reason={decision}");
+        }
+        catch (InvalidOperationException)
+        {
+            session.ApplyDecision(null);
+            BridgeLog.Write("game bar: source=Local handshakeGranted=False reason=ChannelClosed");
+        }
+    }
+
+    private void PublishGameBarAction(string action, long sampledRouteId)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            var channel = _gameBarNavigationChannel;
+            if (!CanDeliverGameBarAction(channel, sampledRouteId) || channel is null) return;
+
+            long grantVersion = channel.Navigation.GrantVersion;
+            try
+            {
+                channel.PostNavigationAction(JsonSerializer.Serialize(new
+                {
+                    __allydeck = "gamepadAction",
+                    sequence = channel.Navigation.WidgetSequence,
+                    actionSequence = ++_gameBarActionSequence,
+                    action
+                }, JsonOptions), () =>
+                {
+                    lock (_gameBarNavigationGate) return CanDeliverGameBarAction(channel, sampledRouteId, grantVersion);
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                BridgeLog.Write("game bar: gamepadAction dropped reason=ChannelClosed");
+            }
+        }
+    }
+
+    private bool CanDeliverGameBarAction(GameBarUiChannel? channel, long sampledRouteId, long? grantVersion = null)
+    {
+        var reason = channel is null ? GameBarNavigationReason.NoChannel :
+            !channel.IsOpen ? GameBarNavigationReason.ChannelClosed :
+            !ReferenceEquals(channel, _gameBarNavigationChannel) ? GameBarNavigationReason.ScopeChanged :
+            channel.Navigation.CheckDelivery(sampledRouteId, _inputHub.GetGamepadTarget(out long routeId) == "gamebar" &&
+                routeId == sampledRouteId, grantVersion);
+        if (reason == GameBarNavigationReason.Granted) return true;
+        BridgeLog.Write($"game bar: gamepadAction dropped reason={reason}");
+        return false;
     }
 
     /// <summary>只给指定通道推一份最新快照（小组件重新连上 / 重新可见时用）。</summary>

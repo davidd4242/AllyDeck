@@ -41,7 +41,7 @@ public sealed class FrontendFocusArbitratorConsoleTests
     }
 
     [Theory]
-    [InlineData(true, false, false, true, false, true, true)]  // Xbox or Game Bar takes focus during the handoff.
+    [InlineData(true, false, false, true, false, true, true)]  // Xbox takes focus during the handoff.
     [InlineData(true, false, false, false, true, false, true)] // The original app still has focus.
     [InlineData(true, false, false, false, true, true, false)] // The original app got focus back.
     [InlineData(true, false, false, false, false, false, false)] // A different app got focus.

@@ -33,9 +33,10 @@ public static class FrontendFocusArbitrator
         bool desktopHasNoForeground,
         bool qamFocusBlockedByElevation = false,
         bool tabTipVisible = false,
-        bool consoleAboveXboxShellAfterSummon = false)
+        bool consoleAboveXboxShellAfterSummon = false,
+        bool gameBarOpen = false)
     {
-        if (tabTipVisible)
+        if (tabTipVisible || gameBarOpen)
         {
             return null;
         }
@@ -53,6 +54,9 @@ public static class FrontendFocusArbitrator
         return null;
     }
 
+    public static string? ResolveActiveGamepadTarget(string? desktopUiTarget, bool gameBarOpen, bool widgetActive)
+        => gameBarOpen ? (widgetActive ? "gamebar" : null) : desktopUiTarget;
+
     public static bool CanRaiseConsoleOverXboxShell(
         bool xboxShellForeground,
         bool withinSummonWindow,
@@ -63,11 +67,12 @@ public static class FrontendFocusArbitrator
         bool withinSummonWindow,
         bool mainFocused,
         bool tabTipVisible,
-        bool xboxShellOrGameBarForeground,
+        bool xboxShellForeground,
         bool originalForegroundUnchanged,
-        bool consolePreviouslyTookFocus)
-        => withinSummonWindow && !mainFocused && !tabTipVisible &&
-           (xboxShellOrGameBarForeground || (originalForegroundUnchanged && !consolePreviouslyTookFocus));
+        bool consolePreviouslyTookFocus,
+        bool gameBarOpen = false)
+        => withinSummonWindow && !mainFocused && !tabTipVisible && !gameBarOpen &&
+           (xboxShellForeground || (originalForegroundUnchanged && !consolePreviouslyTookFocus));
 
     public static bool ShouldReassertQamForeground(
         bool qamInteractiveVisible,
