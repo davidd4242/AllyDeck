@@ -1266,7 +1266,7 @@ public sealed class WebUiBridge : IDisposable
                 "msDeleteRule" => await MsDeleteRuleAsync(payload),
                 "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
                 "runLosslessProbe" => await RunLosslessProbeAsync(payload),
-                "lsGetStatus" => await Task.Run(() => _lossless.GetStatus()),
+                "lsGetStatus" => await Task.Run(() => LosslessSummarySafe(MsReadBool(payload, "refresh", false))),
                 "lsToggle" => await LsToggleAsync(payload),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
@@ -4222,10 +4222,14 @@ public sealed class WebUiBridge : IDisposable
         return new { available = _armouryCrateAppId != null, launched = action == "launch" && _armouryCrateAppId != null };
     }
 
-    private LosslessStatus LosslessSummarySafe()
+    private LosslessStatus LosslessSummarySafe(bool refresh = false)
     {
-        try { return _lossless.GetStatus(); }
-        catch { return new(false, false, null, "", "", false); }
+        try { return _lossless.GetStatus(refresh); }
+        catch
+        {
+            BridgeLog.Write("lossless status: failed=true");
+            return new(false, false, null, "", "", false, "DetectionFailed");
+        }
     }
 
     private void PublishLosslessStatus() => BroadcastEvent("losslessStatusChanged", LosslessSummarySafe());
@@ -5446,8 +5450,14 @@ public sealed class WebUiBridge : IDisposable
             ErrorCode = code, Message = message, Hwnd = HwndText.Format(hwnd), DisplayId = displayId
         };
 
-        if (identity is null || (payload.TryGetProperty("processId", out var pp) &&
-            (pp.ValueKind != JsonValueKind.Number || !pp.TryGetUInt32(out uint expectedPid) || identity.ProcessId != expectedPid)))
+        uint? expectedPid = null;
+        if (payload.TryGetProperty("processId", out var pp))
+        {
+            if (pp.ValueKind != JsonValueKind.Number || !pp.TryGetUInt32(out uint pid))
+                return MoveError(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
+            expectedPid = pid;
+        }
+        if (identity is null)
             return MoveError(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
 
         using var moveTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -5455,7 +5465,8 @@ public sealed class WebUiBridge : IDisposable
         try
         {
             move = await Task.Run(() => _multiScreen.MoveWindow(hwnd, displayId, mode, remember, titleContains,
-                () => !moveTimeout.IsCancellationRequested && LosslessScalingService.WindowIdentity.Capture((nint)hwnd) == identity),
+                () => !moveTimeout.IsCancellationRequested && LosslessScalingService.WindowIdentity.Capture((nint)hwnd) == identity,
+                expectedPid),
                 moveTimeout.Token).WaitAsync(moveTimeout.Token);
         }
         catch (OperationCanceledException) when (moveTimeout.IsCancellationRequested)

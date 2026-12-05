@@ -2,11 +2,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Windows.Threading;
+using HaloDeck.App.Bridge;
 using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.Core.MultiScreen;
-using Microsoft.Win32;
 
 namespace HaloDeck.App.Native;
 
@@ -16,7 +15,8 @@ public sealed record LosslessStatus(
     bool? Scaling,
     string HotkeyText,
     string ProfileSummary,
-    bool MultiDisplayMode);
+    bool MultiDisplayMode,
+    string? InstallErrorCode = null);
 
 public sealed record LosslessToggleResult(
     bool Ok,
@@ -148,21 +148,25 @@ internal sealed class LosslessScalingService
 
     private readonly object _cacheGate = new();
     private readonly SemaphoreSlim _toggleGate = new(1, 1);
-    private string? _cachedExePath;
+    private readonly Func<LosslessSteamDiscovery.Result> _findInstallation;
+    private LosslessSteamDiscovery.Result? _cachedInstallation;
     private long _exeCheckedAt;
     private (DateTime ModifiedUtc, long Length) _settingsStamp;
     private LosslessConfigResult? _cachedSettings;
 
-    public LosslessStatus GetStatus()
+    internal LosslessScalingService(Func<LosslessSteamDiscovery.Result>? findInstallation = null)
+        => _findInstallation = findInstallation ?? (() => LosslessSteamDiscovery.FindViaSteam(BridgeLog.Write));
+
+    public LosslessStatus GetStatus(bool refresh = false)
     {
-        string? exe = ResolveExePath();
-        return BuildStatus(exe, InspectProcesses(exe), ReadSettings());
+        var install = ResolveInstallation(refresh);
+        return BuildStatus(install, InspectProcesses(install.ExePath), ReadSettings());
     }
 
-    private static LosslessStatus BuildStatus(string? exe, Observation observation, LosslessConfigResult config)
-        => new(exe is not null, observation.Running, observation.Scaling,
+    private static LosslessStatus BuildStatus(LosslessSteamDiscovery.Result install, Observation observation, LosslessConfigResult config)
+        => new(install.ExePath is not null, observation.Running, observation.Scaling,
             config.Settings?.Hotkey.DisplayText ?? "", config.Settings?.ProfileSummary ?? "",
-            config.Settings?.MultiDisplayMode ?? false);
+            config.Settings?.MultiDisplayMode ?? false, install.ErrorCode);
 
     public async Task<LosslessToggleResult> ToggleAsync(
         long? targetHwnd, bool ensureStart, MultiScreenService multiScreen, Dispatcher dispatcher,
@@ -171,13 +175,14 @@ internal sealed class LosslessScalingService
         await _toggleGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            string? exe = ResolveExePath();
+            var install = ResolveInstallation();
+            string? exe = install.ExePath;
             var observation = InspectProcesses(exe);
             var config = ReadSettings();
             LosslessToggleResult Fail(string code, string message)
-                => new(false, "none", code, message, BuildStatus(exe, observation, config));
+                => new(false, "none", code, message, BuildStatus(install, observation, config));
 
-            if (exe is null) return Fail("NotInstalled", "未检测到 Lossless Scaling（Steam）");
+            if (exe is null) return Fail(install.ErrorCode ?? "NotInstalled", "未检测到 Lossless Scaling（Steam）");
             if (observation.Scaling is null)
                 return Fail("ScalingStateUnknown", "无法确认当前 Lossless 缩放状态");
             if (ensureStart && observation.Scaling == true)
@@ -288,7 +293,7 @@ internal sealed class LosslessScalingService
                 if (ConfirmsTransition(before, observation, target.Handle, foreground, monitor, overlayMonitor))
                 {
                     string action = stopping ? "stopped" : launched ? "launched_and_started" : "started";
-                    return new(true, action, null, null, BuildStatus(exe, observation, config));
+                    return new(true, action, null, null, BuildStatus(install, observation, config));
                 }
 
                 if (!stopping && foreground != target.Handle && foreground != observation.Overlay)
@@ -336,70 +341,20 @@ internal sealed class LosslessScalingService
         desktop.Document.Application.ShellExecute(SteamLaunchUri, "", "", "open", 1);
     }
 
-    internal string? ResolveExePath()
+    internal string? ResolveExePath() => ResolveInstallation().ExePath;
+
+    internal LosslessSteamDiscovery.Result ResolveInstallation(bool refresh = false)
     {
-        long now = Environment.TickCount64;
         lock (_cacheGate)
         {
-            if (_exeCheckedAt != 0 && now - _exeCheckedAt < 30_000)
-            {
-                if (_cachedExePath is null || File.Exists(_cachedExePath)) return _cachedExePath;
-            }
-        }
+            if (!refresh && _cachedInstallation is { } cached && Environment.TickCount64 - _exeCheckedAt < 30_000 &&
+                (cached.ExePath is null || File.Exists(cached.ExePath)))
+                return cached;
 
-        string? found = FindViaSteam();
-        lock (_cacheGate)
-        {
-            _cachedExePath = found;
-            _exeCheckedAt = now;
+            _cachedInstallation = _findInstallation();
+            _exeCheckedAt = Environment.TickCount64;
+            return _cachedInstallation;
         }
-        return found;
-    }
-
-    private static string? FindViaSteam()
-    {
-        string? steamPath = null;
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
-            steamPath = key?.GetValue("SteamPath") as string;
-        }
-        catch { }
-
-        if (string.IsNullOrWhiteSpace(steamPath)) return null;
-
-        var libs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { steamPath.Replace('/', '\\') };
-        string vdf = Path.Combine(steamPath, "steamapps", "libraryfolders.vdf");
-        if (File.Exists(vdf))
-        {
-            try
-            {
-                foreach (string line in File.ReadLines(vdf))
-                {
-                    var m = Regex.Match(line, "\"path\"\\s+\"(.+?)\"");
-                    if (m.Success) libs.Add(m.Groups[1].Value.Replace("\\\\", "\\"));
-                }
-            }
-            catch { }
-        }
-
-        foreach (string lib in libs)
-        {
-            string acf = Path.Combine(lib, "steamapps", "appmanifest_993090.acf");
-            if (!File.Exists(acf)) continue;
-            try
-            {
-                string acfText = File.ReadAllText(acf);
-                var mInst = Regex.Match(acfText, "\"installdir\"\\s+\"(.+?)\"");
-                string inst = mInst.Success ? mInst.Groups[1].Value : "Lossless Scaling";
-                if (!Path.IsPathFullyQualified(lib) || inst is "." or ".." || inst.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-                    continue;
-                string exe = Path.GetFullPath(Path.Combine(lib, "steamapps", "common", inst, "LosslessScaling.exe"));
-                if (File.Exists(exe)) return exe;
-            }
-            catch { }
-        }
-        return null;
     }
 
     private LosslessConfigResult ReadSettings(bool useCache = true)

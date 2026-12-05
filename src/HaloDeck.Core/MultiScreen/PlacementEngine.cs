@@ -49,6 +49,9 @@ public interface IWindowOps
     int CheckResponsive(long hwnd);
     bool IsMinimized(long hwnd);
     bool IsMaximized(long hwnd);
+    bool IsVisible(long hwnd);
+    WindowCloak GetCloak(long hwnd);
+    bool? IsOnCurrentVirtualDesktop(long hwnd);
     int Restore(long hwnd);
     int Maximize(long hwnd);
     RectI GetRect(long hwnd);
@@ -121,7 +124,10 @@ public sealed class PlacementEngine
         if (target is null) return PlacementResult.Fail(MsErrorCodes.DisplayGone, "目标屏幕未连接");
         if (_ops.IsTargetElevated(hwnd) && !_ops.IsSelfElevated)
             return PlacementResult.Fail(MsErrorCodes.ElevationRequired, "目标程序以管理员身份运行，AllyDeck 未提权，无法移动它的窗口");
-        if (_ops.IsExclusiveFullscreen(hwnd))
+        var cloak = _ops.GetCloak(hwnd);
+        var visibility = CheckCloak(hwnd, allowShellCloak: true, knownCloak: cloak);
+        if (visibility is not null) return visibility;
+        if (cloak == WindowCloak.None && _ops.IsExclusiveFullscreen(hwnd))
             return PlacementResult.Fail(MsErrorCodes.ExclusiveFullscreen, "目标程序处于独占全屏");
         return null;
     }
@@ -302,7 +308,7 @@ public sealed class PlacementEngine
         check();
         int error = _ops.SetRect(hwnd, mode == PlacementMode.Borderless ? display.Bounds : keep, frameChanged);
         if (error != 0) return MapError(hwnd, error);
-        if (mode == PlacementMode.Borderless) return Verify(hwnd, display, mode);
+        if (mode == PlacementMode.Borderless) return Verify(hwnd, display, mode, check);
         if (mode == PlacementMode.Maximize)
         {
             if (!display.MonitorHandles.Contains(_ops.GetMonitor(hwnd))) return Unmet(hwnd);
@@ -323,11 +329,18 @@ public sealed class PlacementEngine
             }
         }
         if (error != 0) return MapError(hwnd, error);
-        return Verify(hwnd, display, mode);
+        return Verify(hwnd, display, mode, check);
     }
 
-    private PlacementResult Verify(long hwnd, DisplayInfo display, PlacementMode mode)
+    private PlacementResult Verify(long hwnd, DisplayInfo display, PlacementMode mode, Action check)
     {
+        // 外壳可能在 SetWindowPos 返回后才更新 cloak；留出短暂的合成器处理时间。
+        for (int attempt = 0; attempt < 3 && _ops.GetCloak(hwnd) == WindowCloak.Shell; attempt++)
+        {
+            check();
+            Thread.Sleep(50);
+        }
+        check();
         var rect = _ops.GetRect(hwnd);
         long monitor = _ops.GetMonitor(hwnd);
         bool matches = rect.Area > 0 && monitor != 0 && display.MonitorHandles.Contains(monitor) && !_ops.IsMinimized(hwnd);
@@ -338,7 +351,9 @@ public sealed class PlacementEngine
                 && rect.Y < display.Bounds.Bottom && rect.Bottom > display.Bounds.Y,
             _ => !_ops.IsMaximized(hwnd) && rect == PlacementMath.CenterInWorkArea(rect.Width, rect.Height, display.WorkArea)
         };
-        return matches && _ops.IsWindow(hwnd) ? PlacementResult.Success(rect) : Unmet(hwnd);
+        return matches && _ops.IsWindow(hwnd)
+            ? CheckCloak(hwnd, allowShellCloak: false) ?? PlacementResult.Success(rect)
+            : Unmet(hwnd);
     }
 
     private bool HasBorderStyles(long hwnd, uint style, uint exStyle)
@@ -348,8 +363,23 @@ public sealed class PlacementEngine
     }
 
     private PlacementResult Unmet(long hwnd) => _ops.IsWindow(hwnd)
-        ? PlacementResult.Fail(MsErrorCodes.Unknown, "窗口未达到请求的位置或状态")
+        ? CheckCloak(hwnd, allowShellCloak: false) ?? PlacementResult.Fail(MsErrorCodes.Unknown, "窗口未达到请求的位置或状态")
         : PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
+
+    private PlacementResult? CheckCloak(long hwnd, bool allowShellCloak, WindowCloak? knownCloak = null)
+    {
+        var cloak = knownCloak ?? _ops.GetCloak(hwnd);
+        if (cloak == WindowCloak.None && (allowShellCloak || _ops.IsVisible(hwnd))) return null;
+        if (cloak == WindowCloak.Shell)
+        {
+            bool? currentDesktop = _ops.IsOnCurrentVirtualDesktop(hwnd);
+            if (currentDesktop == false)
+                return PlacementResult.Fail(MsErrorCodes.WindowOnOtherDesktop, "请切换到目标窗口所在的虚拟桌面后再移屏");
+            if (allowShellCloak && currentDesktop == true) return null;
+        }
+        return PlacementResult.Fail(MsErrorCodes.WindowCloaked,
+            "窗口仍被隐藏或可见性无法确认，请先在 Xbox 全屏体验或桌面中打开该窗口再重试");
+    }
 
     private PlacementResult MapError(long hwnd, int win32Error)
     {
@@ -358,6 +388,7 @@ public sealed class PlacementEngine
         if (win32Error == ErrorTimeout) return TimeoutResult();
         if (win32Error == ErrorAccessDenied)
             return PlacementResult.Fail(MsErrorCodes.ElevationRequired, "访问被拒绝（目标程序权限更高），请以管理员身份运行 AllyDeck");
-        return PlacementResult.Fail(MsErrorCodes.Unknown, $"Win32 错误 {win32Error}");
+        return CheckCloak(hwnd, allowShellCloak: false)
+            ?? PlacementResult.Fail(MsErrorCodes.Unknown, $"Win32 错误 {win32Error}");
     }
 }

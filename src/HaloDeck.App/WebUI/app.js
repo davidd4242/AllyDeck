@@ -499,11 +499,8 @@
     if (name === "stateChanged") {
       applySnapshot(data);
       if (IS_GAMEBAR && state.qamTab === "home") msRefreshForeground();
-    } else if (name === "losslessStatusChanged" && data && state.snapshot) {
-      const previous = state.snapshot.lossless;
-      state.snapshot.lossless = data;
-      if (IS_GAMEBAR && (state.qamTab === "home" || state.qamTab === "screens") &&
-          (!previous || Object.keys(data).some(key => previous[key] !== data[key]))) render();
+    } else if (name === "losslessStatusChanged" && data) {
+      applyLosslessStatus(data);
     } else if (name === "msDisplaysChanged") {
       if (IS_GAMEBAR) { if (data) msApplyDisplays(data); msReload(true); }
     } else if (name === "msForegroundChanged") {
@@ -5140,12 +5137,12 @@ ${isPowerControlEnabled() ? `
           ` : "")}
 
           ${(() => {
-            const ls = snap.lossless;
-            if (!ls || !ls.installed) return "";
-            const sub = ls.profileSummary ? ` · ${esc(ls.profileSummary)}` : "";
-            const st = ls.scaling === true ? "缩放中" : ls.scaling == null ? "状态未确认" : ls.running ? "待命" : "一键开启";
+            const ls = getLosslessStatus();
+            const sub = ls?.installed && ls.profileSummary ? ` · ${esc(ls.profileSummary)}` : "";
+            const st = !ls?.installed ? "未检测到" : ls.scaling === true ? "缩放中"
+              : ls.scaling == null ? "状态未确认" : ls.running ? "待命" : "一键开启";
             return `
-            <button class="gb-row gb-lossless ${ls.scaling ? "is-on" : ""}" data-ls-toggle="true" data-focusable="true">
+            <button class="gb-row gb-lossless ${ls?.scaling ? "is-on" : ""}" data-ls-toggle="true" data-focusable="true">
               <span class="gb-row-icon">${gbIcon("opti")}</span>
               <span class="gb-row-title">Lossless 缩放${sub}</span>
               <span class="gb-row-status">${st}</span>
@@ -5192,6 +5189,8 @@ ${isPowerControlEnabled() ? `
     WindowGone: "该程序的窗口已经关闭",
     DisplayGone: "目标屏幕未连接",
     MoveTimeout: "等待窗口响应超时，请刷新确认当前位置",
+    WindowCloaked: "窗口仍被隐藏或可见性无法确认，请先打开该窗口再重试",
+    WindowOnOtherDesktop: "请切换到该窗口所在的虚拟桌面后再移屏",
     TopologyFailed: "切换失败，请到 Windows 显示设置里选择“扩展这些显示器”"
   };
 
@@ -5557,7 +5556,7 @@ ${isPowerControlEnabled() ? `
           <span>记住：以后自动放到这块屏幕</span>
           <button class="cw-switch ${ms.remember ? "on" : ""}" role="switch" aria-checked="${ms.remember}" aria-label="记住：以后自动放到这块屏幕" data-ms-remember="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
         </div>
-        ${state.snapshot?.lossless?.installed ? `
+        ${getLosslessStatus()?.installed ? `
         <div class="gb-sheet-switch">
           <span>移动后开启 Lossless 缩放</span>
           <button class="cw-switch ${ms.losslessAfterMove ? "on" : ""}" role="switch" aria-checked="${!!ms.losslessAfterMove}" aria-label="移动后开启 Lossless 缩放" data-ms-lossless="true" data-focusable="true"><span class="cw-switch-thumb"></span></button>
@@ -5627,7 +5626,7 @@ ${isPowerControlEnabled() ? `
         </div>`;
     } else {
       const sel = msSelectedDisplay();
-      const visibleWins = sel ? ms.windows.filter((w) => w.displayId === sel.id) : ms.windows;
+      const visibleWins = sel ? ms.windows.filter((w) => !w.displayId || w.displayId === sel.id) : ms.windows;
       const progTitle = sel ? `屏幕 ${sel.index} 上运行的程序` : "正在运行的程序";
       const emptyHint = sel ? `屏幕 ${sel.index} 上暂无可分配的程序窗口` : "没有可分配的程序窗口";
       body = `
@@ -5854,6 +5853,73 @@ ${isPowerControlEnabled() ? `
     `;
   }
 
+  function getLosslessStatus() {
+    return state.snapshot?.lossless ?? state.gamebarLosslessStatus;
+  }
+
+  function applyLosslessStatus(status) {
+    if (!status) return;
+    const previous = getLosslessStatus();
+    if (state.snapshot) state.snapshot.lossless = status;
+    if (IS_GAMEBAR) {
+      state.gamebarLosslessStatus = status;
+      if ((state.qamTab === "home" || state.qamTab === "screens") &&
+          (!previous || Object.keys(status).some(key => previous[key] !== status[key]))) render();
+    }
+  }
+
+  function losslessDetectionReason(status) {
+    switch (status?.installErrorCode) {
+      case "SteamPathNotFound": return "未找到 Steam 安装路径。";
+      case "NotInstalled": return "Steam 库中未安装 Lossless Scaling。";
+      case "ManifestMissing": return "未找到 Lossless Scaling 的 Steam 安装清单。";
+      case "ManifestInvalid": return "Lossless Scaling 的 Steam 安装清单缺少有效的安装目录。";
+      case "ManifestUnreadable": return "无法读取 Lossless Scaling 的 Steam 安装清单。";
+      case "ExecutableMissing": return "已找到 Steam 安装清单，但缺少 LosslessScaling.exe。";
+      case "DetectionFailed": return "检测失败，请重试。";
+      default: return "还未取得检测结果。";
+    }
+  }
+
+  function openLosslessDetection() {
+    const modal = document.getElementById("modalBackdrop");
+    const body = document.getElementById("modalBody");
+    document.getElementById("modalTitle").textContent = "Lossless 缩放";
+    document.getElementById("modalSubtitle").textContent = "";
+    body.innerHTML = `<p data-ls-reason aria-live="polite"></p>
+      <button class="btn btn-primary" data-ls-retry="true" data-focusable="true">重新检测</button>`;
+    const reason = body.querySelector("[data-ls-reason]");
+    const retry = body.querySelector("[data-ls-retry]");
+    reason.textContent = losslessDetectionReason(getLosslessStatus());
+    modal.classList.remove("hidden");
+    state.focusIndex = getFocusableItems().indexOf(retry);
+    applySpatialFocus();
+
+    retry.addEventListener("click", async () => {
+      retry.disabled = true;
+      reason.textContent = "正在检测…";
+      try {
+        const status = await rpc("lsGetStatus", { refresh: true }, 8000);
+        applyLosslessStatus(status);
+        if (status?.installed) {
+          if (body.contains(retry) && !modal.classList.contains("hidden"))
+            document.getElementById("btnCloseModal").click();
+          showToast("已检测到 Lossless Scaling", "success");
+        } else {
+          reason.textContent = losslessDetectionReason(status);
+        }
+      } catch (err) {
+        reason.textContent = err?.message || "检测失败，请重试。";
+      } finally {
+        retry.disabled = false;
+        if (body.contains(retry) && !modal.classList.contains("hidden")) {
+          state.focusIndex = getFocusableItems().indexOf(retry);
+          applySpatialFocus();
+        }
+      }
+    });
+  }
+
   function bindGamebarEvents() {
     document.querySelectorAll("[data-gb-go]").forEach((el) => {
       el.addEventListener("click", () => {
@@ -5904,12 +5970,17 @@ ${isPowerControlEnabled() ? `
       }
     });
     document.querySelector("[data-ls-toggle]")?.addEventListener("click", async (ev) => {
+      const cur = getLosslessStatus();
+      if (!cur?.installed) {
+        openLosslessDetection();
+        return;
+      }
       const btn = ev.currentTarget;
       if (btn) btn.disabled = true;
-      const cur = state.snapshot?.lossless;
       showToast(cur?.scaling ? "正在关闭 Lossless 缩放…" : "正在触发 Lossless 缩放…", "info");
       try {
         const res = await rpc("lsToggle", {}, 15000);
+        if (res?.status) applyLosslessStatus(res.status);
         if (!res?.ok) {
           showToast(res?.message || "Lossless Scaling 触发失败", "error");
         } else if (res.action === "stopped") {
@@ -10688,6 +10759,12 @@ ${powerCtl ? `
     }
   }
 
+  function restoreLosslessTileFocus(modal) {
+    if (!IS_GAMEBAR || !modal.querySelector("[data-ls-retry]")) return;
+    const index = getFocusableItems().findIndex(el => el.dataset.lsToggle);
+    if (index >= 0) state.focusIndex = index;
+  }
+
   function moveSpatial(dir) {
     state.lastInputModality = "gamepad";
     const items = getFocusableItems();
@@ -10805,6 +10882,7 @@ ${powerCtl ? `
             cleanupBackModal();
           } else {
             modal.classList.add("hidden");
+            restoreLosslessTileFocus(modal);
           }
           applySpatialFocus();
         } else if (state.mirrorDropdownOpen) {
@@ -11388,7 +11466,9 @@ ${powerCtl ? `
     if (state.backModal.open) {
       cleanupBackModal();
     } else {
-      document.getElementById("modalBackdrop").classList.add("hidden");
+      const modal = document.getElementById("modalBackdrop");
+      modal.classList.add("hidden");
+      restoreLosslessTileFocus(modal);
     }
     applySpatialFocus();
   });
@@ -11489,6 +11569,7 @@ ${powerCtl ? `
 
   (async function boot() {
     if (IS_GAMEBAR) {
+      rpc("lsGetStatus", {}, 8000).then(applyLosslessStatus).catch(() => {});
       rpc("armouryCrate", { action: "probe" })
         .then((r) => { state.accAvailable = !!r?.available; if (state.qamTab === "home") render(); })
         .catch(() => {});
