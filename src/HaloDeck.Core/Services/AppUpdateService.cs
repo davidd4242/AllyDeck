@@ -54,7 +54,9 @@ public sealed class AppUpdateService : IDisposable
     public const string ReleasesPageUrl = "https://github.com/davidd4242/AllyDeck/releases";
 
     private const long MaxUpdateZipBytes = 350L * 1024L * 1024L;
-    private static readonly Regex Sha256HexRegex = new(@"\b[a-fA-F0-9]{64}\b", RegexOptions.Compiled);
+    private static readonly Regex Sha256HexRegex = new(
+        @"\A\s*(?<hash>[a-fA-F0-9]{64})(?:[ \t]+\*?HaloDeck-win-x64-portable\.zip)?\s*\z",
+        RegexOptions.Compiled);
     private static readonly Regex HtmlTagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
     private static readonly Regex TagInUrlRegex = new(@"/releases/tag/(?<tag>[^/?#]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -384,11 +386,11 @@ public sealed class AppUpdateService : IDisposable
             throw new InvalidOperationException("该版本未提供有效的便携版下载链接，请前往 GitHub Releases 手动下载");
         }
 
-        string? expectedSha256 = null;
-        if (PluginRegistryClient.IsAllowedHttpsUrl(info.Sha256Url))
-        {
-            expectedSha256 = await TryFetchExpectedSha256Async(info.Sha256Url, mirrorPrefix, ct).ConfigureAwait(false);
-        }
+        if (!PluginRegistryClient.IsAllowedHttpsUrl(info.Sha256Url))
+            throw new InvalidOperationException("便携版更新缺少 SHA-256 校验文件");
+
+        string expectedSha256 = await TryFetchExpectedSha256Async(info.Sha256Url, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("无法取得有效的便携版更新 SHA-256 校验值");
 
         string stageRoot = Path.Combine(Path.GetTempPath(), $"HaloDeck_Update_{Guid.NewGuid():N}");
         string zipPath = Path.Combine(stageRoot, "HaloDeck-win-x64-portable.zip");
@@ -435,10 +437,7 @@ public sealed class AppUpdateService : IDisposable
                         }
                     }
 
-                    if (!string.IsNullOrWhiteSpace(expectedSha256))
-                    {
-                        PluginRegistryClient.VerifySha256(zipPath, expectedSha256);
-                    }
+                    PluginRegistryClient.VerifySha256(zipPath, expectedSha256);
 
                     downloaded = true;
                     break;
@@ -486,7 +485,7 @@ public sealed class AppUpdateService : IDisposable
                 StageRoot = stageRoot,
                 PayloadDir = payloadDir,
                 Version = info.LatestVersion,
-                VerifiedSha256 = expectedSha256 ?? string.Empty
+                VerifiedSha256 = expectedSha256
             };
         }
         catch
@@ -800,22 +799,19 @@ public sealed class AppUpdateService : IDisposable
         return string.Compare(pa.Pre, pb.Pre, StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<string?> TryFetchExpectedSha256Async(string shaUrl, string? mirrorPrefix, CancellationToken ct)
+    private async Task<string?> TryFetchExpectedSha256Async(string shaUrl, CancellationToken ct)
     {
-        foreach (string url in PluginRegistryClient.BuildDownloadCandidateUrls(shaUrl, mirrorPrefix))
+        // 校验值从发布源获取，镜像只提供待校验的压缩包。
+        try
         {
-            try
-            {
-                string text = await _http.GetStringAsync(url, ct).ConfigureAwait(false);
-                var m = Sha256HexRegex.Match(text);
-                if (m.Success) return m.Value.ToLowerInvariant();
-            }
-            catch
-            {
-                // try next candidate
-            }
+            string text = await _http.GetStringAsync(shaUrl, ct).ConfigureAwait(false);
+            var match = Sha256HexRegex.Match(text);
+            return match.Success ? match.Groups["hash"].Value.ToLowerInvariant() : null;
         }
-        return null;
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     private static void ExtractZipSafely(string zipPath, string destDir)

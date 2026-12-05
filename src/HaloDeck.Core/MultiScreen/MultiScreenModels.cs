@@ -29,6 +29,9 @@ public static class MsErrorCodes
     public const string ExclusiveFullscreen = "ExclusiveFullscreen";
     public const string WindowGone = "WindowGone";
     public const string DisplayGone = "DisplayGone";
+    public const string MoveTimeout = "MoveTimeout";
+    public const string WindowCloaked = "WindowCloaked";
+    public const string WindowOnOtherDesktop = "WindowOnOtherDesktop";
     public const string NotFound = "NotFound";
     public const string InvalidRule = "InvalidRule";
     public const string TopologyFailed = "TopologyFailed";
@@ -171,6 +174,16 @@ public interface IDisplaySource
 
 // ───────────── 窗口 ─────────────
 
+[Flags]
+public enum WindowCloak : uint
+{
+    None = 0,
+    App = 1,
+    Shell = 2,
+    Inherited = 4,
+    Unknown = uint.MaxValue
+}
+
 /// <summary>EnumWindows 枚举到的一个顶层窗口的原始属性（过滤前）。</summary>
 public sealed record WindowCandidate
 {
@@ -184,7 +197,10 @@ public sealed record WindowCandidate
     public uint Style { get; init; }
     public uint ExStyle { get; init; }
     public bool HasOwner { get; init; }
-    public bool IsCloaked { get; init; }
+    public WindowCloak Cloak { get; init; }
+    public bool? IsOnCurrentVirtualDesktop { get; init; }
+    public bool IsFseShell { get; init; }
+    public bool HasLiveUwpContent { get; init; }
 }
 
 /// <summary>契约 §1.2 WindowInfo。</summary>

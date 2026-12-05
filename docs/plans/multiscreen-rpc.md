@@ -22,12 +22,13 @@
 | `ExclusiveFullscreen` | 目标窗口疑似独占全屏（D3D exclusive），强行移动会黑屏或被游戏拉回 | “该程序处于独占全屏，请在游戏内改为无边框/窗口化后再移动” |
 | `WindowGone` | hwnd 已失效（窗口关闭了） | “窗口已关闭”，并刷新列表 |
 | `DisplayGone` | `displayId` 对应的屏幕当前未连接 | “目标屏幕未连接” |
+| `WindowCloaked` | 窗口仍被隐藏或无法确认可见性，坐标可能已经改变 | “请先打开该窗口再重试” |
+| `WindowOnOtherDesktop` | 外壳隐藏的窗口属于另一虚拟桌面 | “请切换到该窗口所在的虚拟桌面后再移屏” |
+| `MoveTimeout` | 等待窗口响应超时 | “请刷新确认当前位置” |
 | `NotFound` | 规则 id 不存在（`msDeleteRule` / `msSaveRule` 更新时） | — |
 | `InvalidRule` | 规则字段不合法（进程名为空、模式非法等） | 显示 `message` |
 | `TopologyFailed` | `SetDisplayConfig` 切换扩展失败 | “切换失败，请到 Windows 显示设置里选择‘扩展这些显示器’” |
 | `Unknown` | 其他 Win32 失败 | 显示 `message` |
-
-移动 / 闪烁窗口只会返回前五个里的 `ElevationRequired / ExclusiveFullscreen / WindowGone / DisplayGone / Unknown`。
 
 ### 0.2 放置方式 `mode`
 
@@ -121,7 +122,8 @@
 - payload：`{ "includeIcons": true }`（可省略，默认 true；图标有缓存，第二次起很快）
 - result：`{ "ok": true, "selfElevated": false, "windows": [WindowInfo] }`
   - 顺序：Z 序（最上面的在前）。
-  - 已排除：AllyDeck 自己的窗口、Game Bar 及其小组件、桌面 / 任务栏 / 开始菜单等 shell 窗口、不可见 / 工具窗口 / 有 owner / 被 cloak（含其他虚拟桌面上的窗口）/ 标题为空的窗口。
+  - 已排除：AllyDeck 自己的窗口、Game Bar 及其小组件、桌面 / 任务栏 / 开始菜单 / Xbox 全屏体验外壳、不可见 / 工具窗口 / 有 owner / 幽灵窗口 / 标题为空的窗口。
+  - 检测到 Xbox 全屏体验时，当前虚拟桌面上仅带 `DWM_CLOAKED_SHELL` 的合格窗口可进入列表。应用自行隐藏、继承隐藏、组合标志、其他虚拟桌面和无法确认桌面归属的窗口仍被过滤。UWP 外框还须带有效的应用内容窗口。
 
 ### `msGetForeground`
 - payload：`{}`
@@ -142,7 +144,7 @@
   2. 否则（打开 Game Bar 时前台是 Game Bar 浮层）→ 内核持续跟踪 `EVENT_SYSTEM_FOREGROUND` 记住的**最近一个合格前台窗口** → `source: "last"`；
   3. 那个窗口已关闭 / 隐藏 → Z 序里第一个合格窗口（优先未最小化的）→ `source: "zorder"`；
   4. 都没有 → `kind: "desktop"`。
-- 跳过：Game Bar 及小组件宿主（GameBar.exe、GameBarFTServer.exe、XboxGameBarWidgets.exe、GameBarPresenceWriter.exe、AllyDeck.GameBarWidget.exe）、AllyDeck 自己、Shell / 任务栏 / 开始菜单 / 搜索 / 输入法 / 锁屏等。
+- 跳过：Game Bar 及小组件宿主（GameBar.exe、GameBarFTServer.exe、XboxGameBarWidgets.exe、GameBarPresenceWriter.exe、AllyDeck.GameBarWidget.exe）、AllyDeck 自己、Xbox 全屏体验外壳、Shell / 任务栏 / 开始菜单 / 搜索 / 输入法 / 锁屏等。
 - `name` / `icon` / `displayId` 与 `window` 里的同名字段相同，放在顶层方便首页直接用；`icon` 与 `msGetWindows` 共用缓存。
 
 ### `msMoveWindow`
@@ -151,8 +153,8 @@
 { "hwnd": "0x1A2B3C", "displayId": "mon-…", "mode": "keep", "remember": false, "titleContains": null }
 ```
   - `mode` 省略时为 `keep`；`remember` 省略为 false；`titleContains` 只在 `remember: true` 时用。
-- 同一 HWND 的移动依次执行。内核回读窗口外框、实际显示器和放置状态后才返回成功。
-- 等待窗口超时或窗口拒绝目标位置时返回 `Unknown`。超时涵盖同一 HWND 的排队时间。已经进入窗口过程的原生调用可能稍后才结束，在此期间该 HWND 的后续移动仍需等待。
+- 同一 HWND 的移动依次执行。内核回读窗口外框、实际显示器、放置状态和可见性后才返回成功。可尝试移动当前虚拟桌面上仅带外壳隐藏标志的窗口。Windows 仍隐藏窗口时返回 `WindowCloaked`。
+- 等待窗口超时返回 `MoveTimeout`，窗口拒绝目标位置时返回 `Unknown`。超时涵盖同一 HWND 的排队时间。已经进入窗口过程的原生调用可能稍后才结束，在此期间该 HWND 的后续移动仍需等待。
 - result 成功：
 ```jsonc
 { "ok": true, "hwnd": "0x1A2B3C", "displayId": "mon-…", "mode": "keep",

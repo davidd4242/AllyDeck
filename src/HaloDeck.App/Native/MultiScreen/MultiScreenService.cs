@@ -36,6 +36,7 @@ internal sealed class MultiScreenService : IDisposable
     private long _foregroundDue;
     private readonly ForegroundHistory _history = new();
     private readonly int _selfPid = Environment.ProcessId;
+    private string? _lastForegroundDiagnostic;
     private volatile bool _disposed;
 
     public event Action<MsDisplaysChangedEvent>? DisplaysChanged;
@@ -151,16 +152,17 @@ internal sealed class MultiScreenService : IDisposable
 
     // ───────────── 窗口 ─────────────
 
-    private bool TryReadEligible(long hwnd, Dictionary<int, string?>? exeCache, out Win32WindowEnumerator.RawWindow raw)
+    private Win32WindowEnumerator.RawWindow? ReadExternalWindow(long hwnd, Dictionary<int, string?>? exeCache)
     {
-        raw = null!;
         // 同进程 GetWindowText 会同步发送 WM_GETTEXT；退出时 UI 线程可能正在等待前台消费者。
         GetWindowThreadProcessId((nint)hwnd, out uint ownerPid);
-        if (ownerPid == _selfPid) return false;
-        var r = _enumerator.Read(hwnd, exeCache);
-        if (r is null || !WindowFilter.IsEligible(r.Candidate, _selfPid)) return false;
-        raw = r;
-        return true;
+        return ownerPid == _selfPid ? null : _enumerator.Read(hwnd, exeCache);
+    }
+
+    private bool TryReadEligible(long hwnd, Dictionary<int, string?>? exeCache, out Win32WindowEnumerator.RawWindow raw)
+    {
+        raw = ReadExternalWindow(hwnd, exeCache)!;
+        return raw is not null && WindowFilter.IsEligible(raw.Candidate, _selfPid);
     }
 
     private WindowInfo BuildInfo(Win32WindowEnumerator.RawWindow raw, DisplaySnapshot snap, bool includeIcon)
@@ -190,41 +192,56 @@ internal sealed class MultiScreenService : IDisposable
         };
     }
 
-    // AppService ValueSet 单条消息有体积上限（约 64–100 KB），限制窗口列表图标总字符数，避免整包超限断连。
-    private const int MaxWindowsIconBudgetChars = 32_000;
-
     public MsWindowsResult GetWindows(bool includeIcons)
     {
         var snap = CurrentDisplays();
         var cache = new Dictionary<int, string?>();
         var list = new List<WindowInfo>();
-        int iconChars = 0;
-        foreach (var h in _enumerator.EnumerateTopLevel())
+        long fg = GetForegroundWindow();
+        var handles = _enumerator.EnumerateTopLevel();
+        string shellProcess = "", shellClass = "";
+        var fse = new Lazy<bool>(() => _enumerator.HasActiveFseShell(fg, handles, cache, out shellProcess, out shellClass));
+        int visible = 0, minimized = 0, shellCloaked = 0, appCloaked = 0, inheritedCloak = 0, otherDesktop = 0, unknown = 0, failed = 0;
+        foreach (var h in handles)
         {
             try
             {
-                if (!TryReadEligible(h, cache, out var raw)) continue;
-                bool wantIcon = includeIcons && iconChars < MaxWindowsIconBudgetChars;
-                var info = BuildInfo(raw, snap, wantIcon);
-                if (info.Icon is not null)
+                var raw = ReadExternalWindow(h, cache);
+                if (raw is null) continue;
+                var c = raw.Candidate;
+                if (c.IsVisible) visible++;
+                if (c.Cloak == WindowCloak.Shell) shellCloaked++;
+                if (c.IsOnCurrentVirtualDesktop == false) otherDesktop++;
+                if (c.Cloak == WindowCloak.Unknown) unknown++;
+                else
                 {
-                    if (iconChars + info.Icon.Length > MaxWindowsIconBudgetChars)
-                    {
-                        info = info with { Icon = null };
-                    }
-                    else
-                    {
-                        iconChars += info.Icon.Length;
-                    }
+                    if ((c.Cloak & WindowCloak.App) != 0) appCloaked++;
+                    if ((c.Cloak & WindowCloak.Inherited) != 0) inheritedCloak++;
                 }
+                if (!WindowFilter.IsEligible(c, _selfPid, c.Cloak == WindowCloak.Shell && fse.Value)) continue;
+                var info = BuildInfo(raw, snap, includeIcons);
+                if (info.State == "minimized") minimized++;
                 list.Add(info);
             }
-            catch (Exception ex)
+            catch
             {
-                _log($"multiscreen: read window {h:X} failed {ex.Message}");
+                failed++;
             }
         }
+        _log($"multiscreen windows: total={handles.Count} visible={visible} eligible={list.Count} minimized={minimized} " +
+            $"shellCloaked={shellCloaked} appCloaked={appCloaked} inheritedCloak={inheritedCloak} otherDesktop={otherDesktop} " +
+            $"unknownCloak={unknown} failed={failed} fseActive={fse.Value} shellProcess={shellProcess} shellClass={shellClass}");
         return new MsWindowsResult { SelfElevated = _ops.IsSelfElevated, Windows = list };
+    }
+
+    public WindowInfo AddWindowIcon(WindowInfo window)
+    {
+        nint hwnd = (nint)window.Handle;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid != (uint)window.ProcessId &&
+            (!window.IsUwp || Win32WindowEnumerator.ReadClass(hwnd) != WindowFilter.UwpFrameClass ||
+             Win32WindowEnumerator.FindUwpCorePid(hwnd, (int)pid) != window.ProcessId)) return window;
+        return window with { Icon = _enumerator.GetIconDataUri(window.Handle, window.ExePath) };
     }
 
     /// <summary>
@@ -235,11 +252,19 @@ internal sealed class MultiScreenService : IDisposable
         var snap = CurrentDisplays();
         var cache = new Dictionary<int, string?>();
         var eligible = new Dictionary<long, Win32WindowEnumerator.RawWindow?>();
+        long fg = GetForegroundWindow();
+        var handles = new Lazy<IReadOnlyList<long>>(_enumerator.EnumerateTopLevel);
+        string shellProcess = "", shellClass = "";
+        var fse = new Lazy<bool>(() => _enumerator.HasActiveFseShell(fg, handles.Value, cache, out shellProcess, out shellClass));
+        Win32WindowEnumerator.RawWindow? current = null;
         bool IsEligible(long h)
         {
             if (!eligible.TryGetValue(h, out var r))
             {
-                r = TryReadEligible(h, cache, out var raw) ? raw : null;
+                var raw = ReadExternalWindow(h, cache);
+                if (h == fg) current = raw;
+                r = raw is not null && WindowFilter.IsEligible(raw.Candidate, _selfPid,
+                    raw.Candidate.Cloak == WindowCloak.Shell && fse.Value) ? raw : null;
                 eligible[h] = r;
             }
             return r is not null;
@@ -247,14 +272,18 @@ internal sealed class MultiScreenService : IDisposable
 
         IEnumerable<(long Hwnd, bool Minimized)> ZOrder()
         {
-            foreach (var h in _enumerator.EnumerateTopLevel())
+            foreach (var h in handles.Value)
             {
                 if (IsEligible(h)) yield return (h, _ops.IsMinimized(h));
             }
         }
 
-        long fg = GetForegroundWindow();
         var pick = ForegroundResolver.Pick(fg, IsEligible, _history.Last, ZOrder());
+        bool fseActive = (fse.IsValueCreated || current?.Candidate.IsFseShell == true) && fse.Value;
+        string diagnostic = $"multiscreen foreground: process={current?.Candidate.ProcessName} class={current?.Candidate.ClassName} " +
+            $"shell={current?.Candidate.IsFseShell == true} fseChecked={fse.IsValueCreated} fseActive={fseActive} " +
+            $"shellProcess={shellProcess} shellClass={shellClass} foundProgram={pick is not null}";
+        if (Interlocked.Exchange(ref _lastForegroundDiagnostic, diagnostic) != diagnostic) _log(diagnostic);
         if (pick is null)
         {
             string? primary = (snap.Displays.FirstOrDefault(d => d.IsPrimary) ?? snap.Displays.FirstOrDefault())?.Id;
@@ -295,18 +324,35 @@ internal sealed class MultiScreenService : IDisposable
         try { ForegroundChanged?.Invoke(result); } catch { }
     }
 
-    public MsMoveResult MoveWindow(long hwnd, string displayId, PlacementMode mode, bool remember, string? titleContains)
+    public bool IsWindowOnDisplay(long hwnd, string displayId)
+    {
+        var target = _displays.Query().FindById(displayId);
+        return target is not null && _ops.IsWindow(hwnd) && target.MonitorHandles.Contains(_ops.GetMonitor(hwnd));
+    }
+
+    public bool PlacementNeedsActivation(long hwnd, PlacementMode mode)
+        => mode == PlacementMode.Maximize || _ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd);
+
+    public MsMoveResult MoveWindow(long hwnd, string displayId, PlacementMode mode, bool remember, string? titleContains,
+        Func<bool>? identityMatches = null, uint? expectedProcessId = null)
     {
         string hText = HwndText.Format(hwnd);
         var snap = _displays.Query();
-        var raw = _enumerator.Read(hwnd);
-        if (raw is null)
+        var raw = ReadExternalWindow(hwnd, null);
+        if (raw is null || (expectedProcessId is uint expected &&
+            expected != raw.Candidate.ProcessId && expected != raw.ProcessHandleOwnerPid))
         {
             return new MsMoveResult { Ok = false, ErrorCode = MsErrorCodes.WindowGone, Message = "窗口已关闭", Hwnd = hText, DisplayId = displayId, Mode = PlacementModes.ToWire(mode) };
         }
 
+        if (PlacementNeedsActivation(hwnd, mode) && !ForegroundGuard.TryAllow("MultiScreenService.MoveWindow"))
+            return new MsMoveResult { Ok = false, ErrorCode = "ForegroundBlocked", Message = "请先收起 Game Bar 再移动此窗口", Hwnd = hText, DisplayId = displayId };
+
         var target = snap.FindById(displayId);
-        var result = _placement.Move(hwnd, target, mode);
+        var result = target is null || identityMatches is null
+            ? _placement.Move(hwnd, target, mode)
+            : _placement.MoveWhen(hwnd, mode, () => target, identityMatches)
+                ?? PlacementResult.Fail(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
 
         RuleView? ruleView = null;
         if (remember && result.ErrorCode != MsErrorCodes.WindowGone && !string.IsNullOrWhiteSpace(raw.Candidate.ProcessName))
@@ -325,7 +371,9 @@ internal sealed class MultiScreenService : IDisposable
         }
 
         ScheduleForegroundCheck();
-        _log($"multiscreen: move {hText} ({raw.Candidate.ProcessName}) -> {displayId} {mode}: {(result.Ok ? "ok" : result.ErrorCode)}");
+        _log($"multiscreen move: process={raw.Candidate.ProcessName} class={raw.Candidate.ClassName} " +
+            $"shellCloakedBefore={raw.Candidate.Cloak == WindowCloak.Shell} ok={result.Ok} " +
+            $"visibilityBlocked={result.ErrorCode is MsErrorCodes.WindowCloaked or MsErrorCodes.WindowOnOtherDesktop}");
         return new MsMoveResult
         {
             Ok = result.Ok,
@@ -413,6 +461,10 @@ internal sealed class MultiScreenService : IDisposable
                 break;
             case EVENT_OBJECT_SHOW:
             case EVENT_OBJECT_UNCLOAKED:
+                _foregroundQueue.Writer.TryWrite(() =>
+                {
+                    if (_history.NeedsRecheck(hwnd, destroyed: false, whenDesktop: true)) ScheduleForegroundCheck();
+                });
                 if (_rules.MayHaveEnabledRules && _runner.OnWindowShown(hwnd, out long appearance))
                 {
                     _ = Task.Delay(RuleDelayMs).ContinueWith(_ => SafeRun("rule evaluate", () => EvaluateShown(hwnd, appearance)));
@@ -504,6 +556,7 @@ internal sealed class MultiScreenService : IDisposable
     private void Apply(RuleDecision decision, Win32WindowEnumerator.RawWindow raw, string trigger, long? appearance = null)
     {
         long h = raw.Candidate.Handle;
+        if (PlacementNeedsActivation(h, decision.Mode) && !ForegroundGuard.TryAllow("MultiScreenService.ApplyRule")) return;
         bool Current() => !_disposed && _rules.IsCurrent(decision.Rule)
             && (appearance is null || _runner.IsCurrentAppearance(h, appearance.Value));
         DisplayInfo? SelectTarget()
@@ -521,7 +574,7 @@ internal sealed class MultiScreenService : IDisposable
 
     private void PublishRuleApplied(RuleDecision decision, Win32WindowEnumerator.RawWindow raw, string trigger, PlacementResult result)
     {
-        _log($"multiscreen: rule {decision.Rule.Id} ({trigger}) {raw.Candidate.ProcessName} -> {decision.Target.Id}: {(result.Ok ? "ok" : result.ErrorCode)}");
+        _log($"multiscreen rule: process={raw.Candidate.ProcessName} class={raw.Candidate.ClassName} ok={result.Ok}");
         try
         {
             RuleApplied?.Invoke(new MsRuleAppliedEvent
@@ -552,9 +605,9 @@ internal sealed class MultiScreenService : IDisposable
         {
             action();
         }
-        catch (Exception ex)
+        catch
         {
-            _log($"multiscreen: {what} failed {ex.GetType().Name}: {ex.Message}");
+            _log($"multiscreen: {what} failed=true");
         }
     }
 

@@ -14,11 +14,11 @@ public sealed class ForegroundHistory
         if (eligible) Interlocked.Exchange(ref _last, hwnd);
     }
 
-    public bool NeedsRecheck(long hwnd, bool destroyed)
+    public bool NeedsRecheck(long hwnd, bool destroyed, bool whenDesktop = false)
     {
         bool tracked = hwnd == Last;
         if (tracked && destroyed) Interlocked.Exchange(ref _last, 0);
-        return tracked || hwnd == _publishedWindow;
+        return tracked || hwnd == _publishedWindow || (whenDesktop && _publishedWindow == 0);
     }
 
     public void SetBaseline(MsForegroundResult initial)

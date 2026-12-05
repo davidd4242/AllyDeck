@@ -116,6 +116,7 @@ public sealed class RtssSharedMemoryClient : IDisposable
 
             string? rtssExe = FindRtssExecutablePath(forceProbe: true);
             bool installedNow = false;
+            const string foregroundBlocked = "请先收起 Game Bar，再安装或启动 RTSS";
 
             if (string.IsNullOrWhiteSpace(rtssExe))
             {
@@ -124,6 +125,8 @@ public sealed class RtssSharedMemoryClient : IDisposable
                     return new RtssEnsureResult(false, false, false, false, "未检测到已安装的 RTSS");
                 }
 
+                if (!ForegroundGuard.TryAllow("RtssSharedMemoryClient.EnsureRtssRunningAsync.Install"))
+                    return new RtssEnsureResult(false, false, false, false, foregroundBlocked);
                 var (okInstall, installErr) = await TryInstallRtssViaWingetAsync(ct).ConfigureAwait(false);
                 rtssExe = FindRtssExecutablePath(forceProbe: true);
                 if (okInstall && !string.IsNullOrWhiteSpace(rtssExe))
@@ -132,6 +135,8 @@ public sealed class RtssSharedMemoryClient : IDisposable
                 }
                 else
                 {
+                    if (!ForegroundGuard.TryAllow("RtssSharedMemoryClient.EnsureRtssRunningAsync.OpenDownload"))
+                        return new RtssEnsureResult(false, false, false, false, foregroundBlocked);
                     TryOpenOfficialDownloadPage();
                     return new RtssEnsureResult(
                         false,
@@ -144,6 +149,8 @@ public sealed class RtssSharedMemoryClient : IDisposable
                 }
             }
 
+            if (!ForegroundGuard.TryAllow("RtssSharedMemoryClient.EnsureRtssRunningAsync.Launch"))
+                return new RtssEnsureResult(false, true, false, installedNow, foregroundBlocked);
             try
             {
                 Process.Start(new ProcessStartInfo

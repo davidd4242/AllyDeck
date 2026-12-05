@@ -47,6 +47,8 @@ public partial class MainWindow : Window
             Win32Interop.EnableRoundedCorners(hwnd);
             ApplyBackdrop(_bridge.CurrentWindowBackdrop, UiThemeCatalog.IsLight(_bridge.Settings.UiTheme));
             await EnsureInitializedOffscreenForVerifyAsync();
+            if (IsVisible && Win32Interop.IsWindowOrChildForeground(hwnd) &&
+                ForegroundGuard.TryAllow("MainWindow.Loaded.WebViewFocus")) ConsoleWebView.Focus();
         };
     }
 
@@ -60,7 +62,7 @@ public partial class MainWindow : Window
 
     public void BeginDragMove()
     {
-        if (_isFullscreen) return;
+        if (_isFullscreen || !ForegroundGuard.TryAllow("MainWindow.BeginDragMove")) return;
         var hwnd = new WindowInteropHelper(this).Handle;
         Win32Interop.BeginWindowDrag(hwnd);
     }
@@ -124,6 +126,7 @@ public partial class MainWindow : Window
     public void SetFullscreenMode(bool fullscreen)
     {
         if (_isFullscreen == fullscreen) return;
+        if (IsVisible && !ForegroundGuard.TryAllow("MainWindow.SetFullscreenMode")) return;
         _isFullscreen = fullscreen;
 
         if (fullscreen)

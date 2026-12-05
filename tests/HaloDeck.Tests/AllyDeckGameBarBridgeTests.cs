@@ -149,6 +149,42 @@ public sealed class GameBarUiChannelTests
     }
 
     [Fact]
+    public async Task A_navigation_action_is_revalidated_after_waiting_in_the_send_queue()
+    {
+        var sent = new ConcurrentQueue<string>();
+        var sending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unblock = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var channel = new GameBarUiChannel("gamebar#1", async (json, ct) =>
+        {
+            if (json == "state")
+            {
+                sending.TrySetResult(true);
+                await unblock.Task.WaitAsync(ct);
+            }
+            sent.Enqueue(json);
+            return true;
+        });
+
+        try
+        {
+            bool stillOwnsNavigation = true;
+            channel.PostJson("state");
+            await sending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            channel.PostNavigationAction("stale action", () => stillOwnsNavigation);
+            stillOwnsNavigation = false;
+            channel.PostJson("next state");
+            unblock.TrySetResult(true);
+
+            await WaitUntil(() => sent.Contains("next state"));
+            Assert.Equal(new[] { "state", "next state" }, sent.ToArray());
+        }
+        finally
+        {
+            channel.Close("test done");
+        }
+    }
+
+    [Fact]
     public async Task SendFailure_ClosesChannel_AndHubRemovesIt()
     {
         var hub = new UiChannelHub();

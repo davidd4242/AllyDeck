@@ -44,6 +44,7 @@ public sealed class GameBarBridgeHost : IDisposable
 
     /// <summary>连接状态变化（任意线程）。</summary>
     public event Action<bool>? ConnectionChanged;
+    public event Action? WidgetFocusChanged;
 
     public bool IsConnected
     {
@@ -79,7 +80,6 @@ public sealed class GameBarBridgeHost : IDisposable
             if (existing is { IsOpen: true })
             {
                 BridgeLog.Write($"game bar connect ({trigger}): already connected as {existing.Id}, re-pushing snapshot");
-                existing.IsVisible = true;
                 _bridge.PushSnapshotTo(existing);
                 return true;
             }
@@ -134,6 +134,7 @@ public sealed class GameBarBridgeHost : IDisposable
             BridgeLog.Write($"game bar connected ({trigger}) as {channel.Id} in {(DateTime.UtcNow - started).TotalMilliseconds:0}ms, elevated={elevated}");
             LastError = null;
             RaiseConnectionChanged(true);
+            _bridge.Channels.Reply(channel, """{"__allydeck":"navigationReady"}""");
             _bridge.PushSnapshotTo(channel);
             return true;
         }
@@ -146,6 +147,12 @@ public sealed class GameBarBridgeHost : IDisposable
     private static async Task<bool> SendToWidgetAsync(AppServiceConnection connection, string json, CancellationToken ct)
     {
         var response = await connection.SendMessageAsync(new ValueSet { { JsonKey, json } }).AsTask(ct).ConfigureAwait(false);
+        if (response.Status == AppServiceResponseStatus.MessageSizeTooLarge)
+        {
+            string fallback = GameBarUiChannel.CreateOversizeReply(json);
+            await connection.SendMessageAsync(new ValueSet { { JsonKey, fallback } }).AsTask(ct).ConfigureAwait(false);
+            return true;
+        }
         if (response.Status != AppServiceResponseStatus.Success)
         {
             BridgeLog.Write($"game bar send failed: status={response.Status}, chars={json.Length}");
@@ -160,7 +167,7 @@ public sealed class GameBarBridgeHost : IDisposable
         try
         {
             string? json = args.Request.Message.TryGetValue(JsonKey, out object? value) ? value as string : null;
-            if (!string.IsNullOrWhiteSpace(json))
+            if (channel.IsOpen && !string.IsNullOrWhiteSpace(json))
             {
                 if (!TryHandleControlMessage(channel, json))
                 {
@@ -197,16 +204,35 @@ public sealed class GameBarBridgeHost : IDisposable
             switch (kind.GetString())
             {
                 case "widgetVisibility":
-                    bool visible = doc.RootElement.TryGetProperty("visible", out var v) && v.ValueKind == JsonValueKind.True;
-                    bool wasVisible = channel.IsVisible;
-                    channel.IsVisible = visible;
+                    var root = doc.RootElement;
+                    bool visible = IsTrue(root, "visible");
+                    bool active = visible && IsTrue(root, "active");
+                    bool requested = IsTrue(root, "requestNavigation");
+                    string displayMode = ReadDisplayMode(root);
+                    string activationMode = ReadActivationMode(root);
+                    bool overlayOpen = visible && (active || displayMode == "Foreground" ||
+                        activationMode == "ActivatedInForeground");
+                    bool wasVisible;
+                    lock (_gate)
+                    {
+                        if (!ReferenceEquals(_channel, channel)) break;
+                        wasVisible = channel.IsVisible;
+                        if (!_bridge.SetGameBarWidgetState(channel, ReadSequence(root), visible, active, overlayOpen, requested))
+                            break;
+                    }
+                    BridgeLog.Write($"game bar: widgetVisibility visible={visible} active={active} " +
+                        $"displayMode={displayMode} activationMode={activationMode} handshakeRequested={requested}");
+                    WidgetFocusChanged?.Invoke();
                     if (visible && !wasVisible) _bridge.PushSnapshotTo(channel);
+                    break;
+                case "navigationFallback":
+                    _bridge.DeclineGameBarNavigation(channel, ReadSequence(doc.RootElement));
                     break;
                 case "hello":
                     _bridge.PushSnapshotTo(channel);
                     break;
                 default:
-                    BridgeLog.Write("game bar: unknown control message " + kind.GetString());
+                    BridgeLog.Write("game bar: controlIgnored=True reason=UnknownMessage");
                     break;
             }
             return true;
@@ -216,6 +242,34 @@ public sealed class GameBarBridgeHost : IDisposable
             return false;
         }
     }
+
+    private static bool IsTrue(JsonElement root, string field)
+        => root.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.True;
+
+    private static long ReadSequence(JsonElement root)
+        => root.TryGetProperty("sequence", out var value) && value.ValueKind == JsonValueKind.Number &&
+           value.TryGetInt64(out long sequence) ? sequence : 0;
+
+    private static string? ReadString(JsonElement root, string field)
+        => root.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string ReadDisplayMode(JsonElement root) => ReadString(root, "displayMode") switch
+    {
+        "Foreground" => "Foreground",
+        "PinnedOnly" => "PinnedOnly",
+        "Background" => "Background",
+        "NotDisplayed" => "NotDisplayed",
+        _ => "Unknown"
+    };
+
+    private static string ReadActivationMode(JsonElement root) => ReadString(root, "activationMode") switch
+    {
+        "ActivatedInForeground" => "ActivatedInForeground",
+        "ActivatedNotForeground" => "ActivatedNotForeground",
+        "Deactivated" => "Deactivated",
+        "None" => "None",
+        _ => "Unknown"
+    };
 
     private void OnChannelClosed(GameBarUiChannel channel, AppServiceConnection connection)
     {
@@ -231,7 +285,11 @@ public sealed class GameBarBridgeHost : IDisposable
         }
         _bridge.DetachChannel(channel);
         try { connection.Dispose(); } catch { }
-        if (wasCurrent) RaiseConnectionChanged(false);
+        if (wasCurrent)
+        {
+            WidgetFocusChanged?.Invoke();
+            RaiseConnectionChanged(false);
+        }
     }
 
     private void RaiseConnectionChanged(bool connected)

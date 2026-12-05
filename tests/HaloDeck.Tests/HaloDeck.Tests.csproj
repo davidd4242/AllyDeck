@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\src\AllyDeck.GameBarWidget\GameBarNavigationInput.cs" Link="GameBarNavigationInput.cs" />
     <ProjectReference Include="..\..\src\HaloDeck.Core\HaloDeck.Core.csproj" />
     <ProjectReference Include="..\..\src\HaloDeck.App\HaloDeck.App.csproj" />
   </ItemGroup>

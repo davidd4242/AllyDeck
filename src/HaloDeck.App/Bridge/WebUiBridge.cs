@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows.Threading;
 using HaloDeck.App.Bridge.Channels;
+using HaloDeck.App.Bridge.GameBar;
 using HaloDeck.App.Native;
 using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.App.Plugins;
@@ -47,13 +48,14 @@ public sealed class WebUiBridge : IDisposable
                   string.Equals(a, "--capture-docs", StringComparison.OrdinalIgnoreCase));
 
     private readonly SystemControlService _systemControl;
+    private readonly PowerControlQueue _powerControlQueue = new();
     private readonly GpdControllerService _gpdController = new();
     private readonly HandheldToolboxService _toolbox = new();
     private readonly GameXInputIsolator _xinputIsolator = new();
     private readonly RtssSharedMemoryClient _rtssClient = new();
     private readonly GyroMotionService _gyroService;
     private readonly PluginStoreService _pluginStore = new();
-    private readonly PluginProcessHost _pluginHost = new();
+    private readonly PluginProcessHost _pluginHost;
     private readonly PluginRegistryClient _pluginRegistry = new();
     private readonly SemaphoreSlim _pluginInstallGate = new(1, 1);
     private readonly AppUpdateService _appUpdater = new();
@@ -69,6 +71,7 @@ public sealed class WebUiBridge : IDisposable
     private readonly UiChannelHub _channels = new(BridgeLog.Write);
     private readonly MultiScreenService _multiScreen;
     private readonly LosslessScalingService _lossless = new();
+    private DateTime _lastLosslessPollUtc;
     private readonly Dictionary<WebView2, WebView2UiChannel> _webViewChannels = new();
     private Task<CoreWebView2Environment>? _sharedEnvTask;
     private AppSettings _settings;
@@ -106,7 +109,7 @@ public sealed class WebUiBridge : IDisposable
     public event Action? RequestHideQam;
     public event Func<Task>? RequestHideQamAsync;
     public event Action? RequestToggleQam;
-    public event Action? RequestShowConsole;
+    public event Func<GameBarUiChannel?, Task<bool>>? RequestShowConsole;
     public event Action? RequestToggleFullscreen;
     public event Action? RequestMinimizeToTray;
     public event Action? RequestStartWindowDrag;
@@ -146,6 +149,7 @@ public sealed class WebUiBridge : IDisposable
         _backgroundAutoInjector = backgroundAutoInjector;
         _inputHub = inputHub;
         _dispatcher = dispatcher;
+        _pluginHost = new(_pluginStore);
         _settings = _settingsStore.Load();
         AllyDeckFeatureScope.SetPowerAndFanControl(_settings.EnablePowerAndFanControl);
         Win32Interop.IsProcessFrozenPredicate = _toolbox.IsPidFrozen;
@@ -174,13 +178,15 @@ public sealed class WebUiBridge : IDisposable
         SyncGyroEffectiveProfile(null);
 
         _inputHub.GamepadCountChanged += count =>
+        {
+            lock (_gameBarNavigationGate)
+            {
+                if (_gameBarNavigationChannel is { } channel) RefreshGameBarNavigation(channel);
+            }
             BroadcastEvent("gamepadStatus", new { connectedCount = count });
+        };
 
-        _inputHub.UiGamepadAction += action =>
-            BroadcastEvent("gamepadAction", new { action, target = _inputHub.ActiveUiTarget });
-
-        _inputHub.GamepadComboRecorded += buttons =>
-            BroadcastEvent("gamepadComboRecorded", new { buttons });
+        _inputHub.UiGamepadAction += PublishGamepadAction;
 
         _inputHub.BackButtonGamepadRecorded += codes =>
             BroadcastEvent("backButtonGamepadRecorded", new { codes });
@@ -212,6 +218,7 @@ public sealed class WebUiBridge : IDisposable
 
     public void MuteActiveGameControllerInput(nint externalForegroundHwnd)
     {
+        if (ForegroundGuard.IsProtected(Win32Interop.GetForegroundWindow())) return;
         if (!_settings.MuteGameGamepadInOverlay)
         {
             if (_xinputIsolator.HasMutedProcesses)
@@ -227,7 +234,8 @@ public sealed class WebUiBridge : IDisposable
             _xinputIsolator.TryMuteProcess(runPid, knownHighRiskAntiCheat: highRisk);
         }
 
-        if (externalForegroundHwnd != 0 && Win32Interop.IsWindow(externalForegroundHwnd))
+        if (externalForegroundHwnd != 0 && Win32Interop.IsWindow(externalForegroundHwnd) &&
+            ForegroundGuard.Classify(externalForegroundHwnd) is ForegroundOwner.Game or ForegroundOwner.Other)
         {
             Win32Interop.GetWindowThreadProcessId(externalForegroundHwnd, out uint fgPid);
             if (fgPid > 4 && fgPid != (uint)Environment.ProcessId)
@@ -317,12 +325,8 @@ public sealed class WebUiBridge : IDisposable
         {
             _ = Task.Run(() => _gyroService.InitializeProbe());
             _ = _multiScreen.StartAsync();
-            // 把开关同步给硬件服务：上次会话（开关打开时）留下的 TDP 锁回 / 风扇续写在关闭状态下要停掉
-            bool powerControl = _settings.EnablePowerAndFanControl;
-            _ = Task.Run(() =>
-            {
-                try { _systemControl.HardwareClient.SetPowerControl(powerControl); } catch { }
-            });
+            // 启动同步与 UI 归属切换共用同一个顺序。
+            _ = _powerControlQueue.RunAsync(() => SyncPowerControlAsync(_settings.EnablePowerAndFanControl));
         }
         if (_settingsStore.LastLoadWasFreshInstall && _settings.LaunchAtWindowsStartup && !IsVerifyOrCaptureCliRun)
         {
@@ -466,10 +470,9 @@ public sealed class WebUiBridge : IDisposable
             channel = existing ?? new WebView2UiChannel(webView, mode, _dispatcher);
             _webViewChannels[webView] = channel;
         }
-        _channels.Register(channel);
-
         if (isNewChannel)
         {
+            AttachChannel(channel);
             core.WebMessageReceived += async (_, args) =>
             {
                 await HandleChannelMessageAsync(channel, args.WebMessageAsJson);
@@ -597,6 +600,12 @@ public sealed class WebUiBridge : IDisposable
         {
             _lastPluginIdleReapUtc = DateTime.UtcNow;
             _pluginHost.ReapIdleWorkers();
+        }
+
+        if (uiVisible && nowUtc - _lastLosslessPollUtc >= TimeSpan.FromSeconds(2))
+        {
+            _lastLosslessPollUtc = nowUtc;
+            PublishLosslessStatus();
         }
 
         if (changed && uiVisible)
@@ -1056,9 +1065,156 @@ public sealed class WebUiBridge : IDisposable
     public UiChannelHub Channels => _channels;
 
     /// <summary>接入一个非 WPF 的前端通道（例如 Game Bar 小组件）。</summary>
-    public void AttachChannel(IUiChannel channel) => _channels.Register(channel);
+    public void AttachChannel(IUiChannel channel)
+    {
+        channel.Closed += (_, _) => _inputHub.CancelRecordGamepadCombo(channel);
+        _channels.Register(channel);
+    }
 
-    public void DetachChannel(IUiChannel channel) => _channels.Unregister(channel);
+    public void DetachChannel(IUiChannel channel)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            if (ReferenceEquals(channel, _gameBarNavigationChannel))
+            {
+                _gameBarNavigationChannel = null;
+                _inputHub.SetGameBarNavigationState(false, 0);
+                BridgeLog.Write("game bar: source=Local handshakeGranted=False reason=ChannelClosed");
+            }
+        }
+        _inputHub.CancelRecordGamepadCombo(channel);
+        _channels.Unregister(channel);
+    }
+
+    private WebView2UiChannel? FindWebViewChannel(string target)
+        => _channels.Snapshot().OfType<WebView2UiChannel>().FirstOrDefault(channel => channel.Kind == target);
+
+    internal void CancelGamepadComboRecordingForWebView(string target)
+    {
+        if (FindWebViewChannel(target) is { } channel) _inputHub.CancelRecordGamepadCombo(channel, notify: true);
+    }
+
+    private void PublishGamepadAction(string action, string target, long gameBarRouteId)
+    {
+        if (target == "gamebar")
+        {
+            PublishGameBarAction(action, gameBarRouteId);
+            return;
+        }
+        if (_inputHub.ActiveGamepadTarget != target)
+        {
+            BridgeLog.Write("game bar: gamepadAction dropped reason=TargetChanged");
+            return;
+        }
+        var data = new { action, target };
+        if (target == "console")
+        {
+            var message = JsonSerializer.Serialize(new { type = "event", eventName = "gamepadAction", data }, JsonOptions);
+            FindWebViewChannel(target)?.PostJson(message, () => _inputHub.ActiveGamepadTarget == "console");
+            return;
+        }
+
+        BroadcastEvent("gamepadAction", data);
+    }
+
+    private readonly object _gameBarNavigationGate = new();
+    private GameBarUiChannel? _gameBarNavigationChannel;
+    private long _gameBarRouteId;
+    private long _gameBarActionSequence;
+
+    internal bool SetGameBarWidgetState(GameBarUiChannel channel, long sequence,
+        bool visible, bool active, bool overlayOpen, bool requestNavigation)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            if (!channel.IsOpen || !channel.Navigation.Update(sequence, ++_gameBarRouteId, active && requestNavigation))
+                return false;
+
+            _gameBarNavigationChannel = channel;
+            channel.IsVisible = visible;
+            channel.NavigationActive = active;
+            _inputHub.SetGameBarNavigationState(overlayOpen, active ? channel.Navigation.RouteId : 0);
+            RefreshGameBarNavigation(channel);
+        }
+        if (!active) _inputHub.CancelRecordGamepadCombo(channel);
+        return true;
+    }
+
+    internal void DeclineGameBarNavigation(GameBarUiChannel channel, long sequence)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            if (ReferenceEquals(channel, _gameBarNavigationChannel) && channel.Navigation.Decline(sequence))
+                RefreshGameBarNavigation(channel);
+        }
+    }
+
+    // Observation of the widget (for focus and global chords) is independent of
+    // whether the current AppService channel has agreed to deliver actions.
+    private void RefreshGameBarNavigation(GameBarUiChannel channel)
+    {
+        var session = channel.Navigation;
+        var decision = session.Decide(_inputHub.ConnectedControllerCount > 0,
+            _inputHub.GetGamepadTarget(out long routeId) == "gamebar" && routeId == session.RouteId);
+        if (decision == session.LastDecision) return;
+
+        bool granted = decision == GameBarNavigationReason.Granted;
+        var message = JsonSerializer.Serialize(new
+        {
+            __allydeck = "navigationState", sequence = session.WidgetSequence, granted
+        }, JsonOptions);
+        try
+        {
+            channel.PostJson(message);
+            session.ApplyDecision(decision);
+            BridgeLog.Write($"game bar: source={(granted ? "Central" : "Local")} handshakeGranted={granted} reason={decision}");
+        }
+        catch (InvalidOperationException)
+        {
+            session.ApplyDecision(null);
+            BridgeLog.Write("game bar: source=Local handshakeGranted=False reason=ChannelClosed");
+        }
+    }
+
+    private void PublishGameBarAction(string action, long sampledRouteId)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            var channel = _gameBarNavigationChannel;
+            if (!CanDeliverGameBarAction(channel, sampledRouteId) || channel is null) return;
+
+            long grantVersion = channel.Navigation.GrantVersion;
+            try
+            {
+                channel.PostNavigationAction(JsonSerializer.Serialize(new
+                {
+                    __allydeck = "gamepadAction",
+                    sequence = channel.Navigation.WidgetSequence,
+                    actionSequence = ++_gameBarActionSequence,
+                    action
+                }, JsonOptions), () =>
+                {
+                    lock (_gameBarNavigationGate) return CanDeliverGameBarAction(channel, sampledRouteId, grantVersion);
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                BridgeLog.Write("game bar: gamepadAction dropped reason=ChannelClosed");
+            }
+        }
+    }
+
+    private bool CanDeliverGameBarAction(GameBarUiChannel? channel, long sampledRouteId, long? grantVersion = null)
+    {
+        var reason = channel is null ? GameBarNavigationReason.NoChannel :
+            !channel.IsOpen ? GameBarNavigationReason.ChannelClosed :
+            !ReferenceEquals(channel, _gameBarNavigationChannel) ? GameBarNavigationReason.ScopeChanged :
+            channel.Navigation.CheckDelivery(sampledRouteId, _inputHub.GetGamepadTarget(out long routeId) == "gamebar" &&
+                routeId == sampledRouteId, grantVersion);
+        if (reason == GameBarNavigationReason.Granted) return true;
+        BridgeLog.Write($"game bar: gamepadAction dropped reason={reason}");
+        return false;
+    }
 
     /// <summary>只给指定通道推一份最新快照（小组件重新连上 / 重新可见时用）。</summary>
     public void PushSnapshotTo(IUiChannel channel)
@@ -1116,8 +1272,8 @@ public sealed class WebUiBridge : IDisposable
                 "deleteCustomExtension" => DeleteCustomExtension(payload),
                 "saveSettings" => SaveSettings(payload),
                 "setPowerAndFanControl" => await SetPowerAndFanControlAsync(payload),
-                "beginRecordGamepadCombo" => BeginRecordGamepadCombo(),
-                "cancelRecordGamepadCombo" => CancelRecordGamepadCombo(),
+                "beginRecordGamepadCombo" => BeginRecordGamepadCombo(sender, payload),
+                "cancelRecordGamepadCombo" => CancelRecordGamepadCombo(sender, payload),
                 "beginRecordBackButton" => InvokeBeginRecordBackButton(),
                 "cancelRecordBackButton" => InvokeCancelRecordBackButton(),
                 "beginLearnQamKey" => BeginLearnQamKey(),
@@ -1127,8 +1283,8 @@ public sealed class WebUiBridge : IDisposable
                 "toggleLiveFg" => await TriggerFgToggleFromUiAsync(),
                 "hideQam" => InvokeUiAction(() => RequestHideQam?.Invoke()),
                 "toggleQam" => InvokeUiAction(() => RequestToggleQam?.Invoke()),
-                "showConsole" => ShowConsoleAndNavigate(payload),
-                "armouryCrate" => await ArmouryCrateAsync(payload),
+                "showConsole" => await ShowConsoleAndNavigateAsync(sender, payload),
+                "armouryCrate" => await ArmouryCrateAsync(sender, payload),
                 "toggleFullscreen" => InvokeUiAction(() => RequestToggleFullscreen?.Invoke()),
                 "minimizeToTray" => InvokeUiAction(() => RequestMinimizeToTray?.Invoke()),
                 "runAutoInjectNow" => await RunBackgroundAutoInjectAsync(),
@@ -1150,7 +1306,7 @@ public sealed class WebUiBridge : IDisposable
                 "setFanMode" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SetFanMode(payload) : PowerManagedExternallyResult(),
                 "saveFanCurves" => AllyDeckFeatureScope.PowerAndFanControlEnabled ? SaveFanCurves(payload) : PowerManagedExternallyResult(),
                 "openSettingsJson" => OpenSettingsJson(),
-                "reloadSettingsJson" => ReloadSettingsJson(),
+                "reloadSettingsJson" => await ReloadSettingsJsonAsync(),
                 "setOverlayHud" => await SetOverlayHudAsync(payload),
                 "ensureRtssReady" => await EnsureRtssReadyAsync(),
                 "setRtssFpsLimit" => await SetRtssFpsLimitAsync(payload),
@@ -1204,17 +1360,17 @@ public sealed class WebUiBridge : IDisposable
                 "downloadAndApplyAppUpdate" => await DownloadAndApplyAppUpdateAsync(payload),
                 "pluginHostApi" => await DispatchPluginHostApiAsync(payload),
                 "msGetDisplays" => await Task.Run(() => _multiScreen.GetDisplays()),
-                "msGetWindows" => await Task.Run(() => _multiScreen.GetWindows(MsReadBool(payload, "includeIcons", true))),
+                "msGetWindows" => await Task.Run(() => MsGetWindows(sender, requestId, payload)),
                 "msGetForeground" => await Task.Run(() => _multiScreen.GetForeground()),
-                "msMoveWindow" => await MsMoveWindowAsync(payload),
+                "msMoveWindow" => await MsMoveWindowAsync(sender, payload),
                 "msFlashWindow" => await MsFlashWindowAsync(payload),
                 "msGetRules" => await Task.Run(() => _multiScreen.GetRules()),
                 "msSaveRule" => await MsSaveRuleAsync(payload),
                 "msDeleteRule" => await MsDeleteRuleAsync(payload),
                 "msSetTopologyExtend" => await Task.Run(() => _multiScreen.SetTopologyExtend()),
-                "runLosslessProbe" => await RunLosslessProbeAsync(payload),
-                "lsGetStatus" => await Task.Run(() => _lossless.GetStatus()),
-                "lsToggle" => await LsToggleAsync(payload),
+                "runLosslessProbe" => await RunLosslessProbeAsync(sender, payload),
+                "lsGetStatus" => await Task.Run(() => LosslessSummarySafe(MsReadBool(payload, "refresh", false))),
+                "lsToggle" => await LsToggleAsync(sender, payload),
                 _ => throw new InvalidOperationException($"未知命令: {method}")
             };
 
@@ -1363,29 +1519,27 @@ public sealed class WebUiBridge : IDisposable
 
     private async Task<object> ExpandPagefileAsync()
     {
-        const string script =
-            "$path = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management'; " +
-            "$pf = \"$env:SystemDrive\\pagefile.sys 24576 40960\"; " +
-            "Set-ItemProperty -Path $path -Name PagingFiles -Value ([string[]]@($pf))";
-        string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
-
-        var psi = new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}",
-            UseShellExecute = true,
-            Verb = "runas",
-            WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
-        };
-
         try
         {
-            using var process = System.Diagnostics.Process.Start(psi)
-                ?? throw new InvalidOperationException("无法启动管理员 PowerShell 进程。");
-            await process.WaitForExitAsync().ConfigureAwait(false);
-            if (process.ExitCode != 0)
+            if (Win32Interop.IsCurrentProcessElevated())
             {
-                throw new InvalidOperationException($"写入系统分页文件注册表失败（退出码 {process.ExitCode}）。");
+                PagefileRegistry.Configure();
+            }
+            else
+            {
+                string exePath = Environment.ProcessPath
+                    ?? throw new InvalidOperationException("无法定位当前 AllyDeck 程序");
+                ForegroundGuard.RequireAllowed("WebUiBridge.ExpandPagefileAsync");
+                using var process = Process.Start(new ProcessStartInfo(exePath)
+                {
+                    Arguments = PagefileRegistry.Command,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                }) ?? throw new InvalidOperationException("无法启动管理员分页文件配置进程");
+
+                await process.WaitForExitAsync().ConfigureAwait(false);
+                if (process.ExitCode != 0)
+                    throw new InvalidOperationException($"写入系统分页文件注册表失败（退出码 {process.ExitCode}）。");
             }
 
             return new
@@ -1499,10 +1653,12 @@ public sealed class WebUiBridge : IDisposable
 
         if (!string.IsNullOrWhiteSpace(game.LaunchUri))
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.LaunchGame");
             Process.Start(new ProcessStartInfo { FileName = game.LaunchUri, UseShellExecute = true });
         }
         else if (!string.IsNullOrWhiteSpace(game.MainExecutablePath) && File.Exists(game.MainExecutablePath))
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.LaunchGame");
             Process.Start(new ProcessStartInfo
             {
                 FileName = game.MainExecutablePath,
@@ -1522,6 +1678,7 @@ public sealed class WebUiBridge : IDisposable
         var path = payload.GetProperty("path").GetString();
         if (!string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.OpenFolder");
             Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = $"\"{path}\"", UseShellExecute = true });
         }
         return new { opened = true };
@@ -1540,6 +1697,7 @@ public sealed class WebUiBridge : IDisposable
                 {
                     Description = "选择游戏安装根目录"
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.AddCustomGameByBrowseAsync.ShowDialog");
                 if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK)
                 {
                     selectedPath = dialog.SelectedPath;
@@ -1552,6 +1710,7 @@ public sealed class WebUiBridge : IDisposable
                     Title = "选择游戏主程序 (.exe)",
                     Filter = "可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*"
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.AddCustomGameByBrowseAsync.ShowDialog");
                 if (dlg.ShowDialog() == true)
                 {
                     selectedPath = dlg.FileName;
@@ -1645,6 +1804,7 @@ public sealed class WebUiBridge : IDisposable
                 Title = $"导入 {slot} 离线包或二进制文件",
                 Filter = "组件压缩包或二进制 (*.7z;*.zip;*.dll;*.asi)|*.7z;*.zip;*.dll;*.asi|所有文件 (*.*)|*.*"
             };
+            ForegroundGuard.RequireAllowed("WebUiBridge.ImportComponentFileAsync.ShowDialog");
             if (dlg.ShowDialog() == true)
             {
                 file = dlg.FileName;
@@ -1671,6 +1831,7 @@ public sealed class WebUiBridge : IDisposable
                 Title = "导入附加扩展文件 (如 FSR 4 DLL / dlssg-to-fsr3 / 自定义 ASI)",
                 Filter = "DLL / ASI / INI (*.dll;*.asi;*.ini)|*.dll;*.asi;*.ini|所有文件 (*.*)|*.*"
             };
+            ForegroundGuard.RequireAllowed("WebUiBridge.ImportCustomExtensionAsync.ShowDialog");
             if (dlg.ShowDialog() == true)
             {
                 file = dlg.FileName;
@@ -1717,6 +1878,7 @@ public sealed class WebUiBridge : IDisposable
         var updated = JsonSerializer.Deserialize<AppSettings>(payload.GetRawText(), JsonOptions)
                       ?? throw new ArgumentException("无效的设置格式");
 
+        GamepadChordArbiter.ValidateChanges(_settings, updated);
         bool backHotkeyToggledOn = updated.EnableBackButtonHotkeys && !_settings.EnableBackButtonHotkeys;
         bool startupChanged = updated.LaunchAtWindowsStartup != _settings.LaunchAtWindowsStartup ||
                               updated.RunAsAdministrator != _settings.RunAsAdministrator;
@@ -1793,6 +1955,7 @@ public sealed class WebUiBridge : IDisposable
 
         try
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.RelaunchAsAdmin");
             Process.Start(new ProcessStartInfo
             {
                 FileName = exePath,
@@ -1819,20 +1982,36 @@ public sealed class WebUiBridge : IDisposable
     private static object OpenPawnIoDownloadPage()
     {
         const string url = "https://pawnio.eu/";
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenPawnIoDownloadPage");
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         return new { ok = true, url };
     }
 
-    private object BeginRecordGamepadCombo()
+    private object BeginRecordGamepadCombo(IUiChannel sender, JsonElement payload)
     {
-        _inputHub.BeginRecordGamepadCombo();
-        return new { recording = true };
+        string? id = MsReadString(payload, "recordingId");
+        if (!Guid.TryParse(id, out _) || !sender.IsOpen || sender.Kind != _inputHub.ActiveGamepadTarget ||
+            (sender is GameBarUiChannel widget && !widget.NavigationActive))
+            throw new InvalidOperationException("当前页面不可录制手柄组合键");
+
+        bool started = _inputHub.BeginRecordGamepadCombo(sender, id!, buttons =>
+        {
+            var message = JsonSerializer.Serialize(new
+            {
+                type = "event",
+                eventName = "gamepadComboRecorded",
+                data = new { recordingId = id, buttons }
+            }, JsonOptions);
+            _channels.Reply(sender, message);
+        });
+        if (!started) throw new InvalidOperationException("另一页面正在录制手柄组合键");
+        return new { ok = true };
     }
 
-    private object CancelRecordGamepadCombo()
+    private object CancelRecordGamepadCombo(IUiChannel sender, JsonElement payload)
     {
-        _inputHub.CancelRecordGamepadCombo();
-        return new { recording = false };
+        _inputHub.CancelRecordGamepadCombo(sender, MsReadString(payload, "recordingId"));
+        return new { ok = true };
     }
 
     private object InvokeBeginRecordBackButton()
@@ -1981,7 +2160,7 @@ public sealed class WebUiBridge : IDisposable
         return new { ok = true };
     }
 
-    private object ShowConsoleAndNavigate(JsonElement payload)
+    private async Task<object> ShowConsoleAndNavigateAsync(IUiChannel sender, JsonElement payload)
     {
         string? targetTab = payload.ValueKind == JsonValueKind.Object &&
                             payload.TryGetProperty("tab", out var tp) &&
@@ -1994,18 +2173,18 @@ public sealed class WebUiBridge : IDisposable
             ? sp.GetString()
             : null;
 
-        _dispatcher.BeginInvoke(() =>
+        var showConsole = RequestShowConsole;
+        if (!sender.IsOpen || showConsole is null || !await showConsole(sender as GameBarUiChannel))
+            throw new InvalidOperationException("无法打开主控台，请先收起 Game Bar 后再试。");
+
+        if (!string.IsNullOrWhiteSpace(targetTab))
         {
-            RequestShowConsole?.Invoke();
-            if (!string.IsNullOrWhiteSpace(targetTab))
+            BroadcastEvent("navigateConsoleTab", new
             {
-                BroadcastEvent("navigateConsoleTab", new
-                {
-                    tab = targetTab,
-                    subtab = targetSubTab
-                });
-            }
-        });
+                tab = targetTab,
+                subtab = targetSubTab
+            });
+        }
         return new { ok = true };
     }
 
@@ -2809,6 +2988,7 @@ public sealed class WebUiBridge : IDisposable
     {
         FlushPendingSettingsSave();
         _settingsStore.Save(_settings);
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenSettingsJson");
         Process.Start(new ProcessStartInfo
         {
             FileName = "notepad.exe",
@@ -2818,11 +2998,23 @@ public sealed class WebUiBridge : IDisposable
         return new { ok = true, path = _settingsStore.SettingsFilePath, message = "已打开 settings.json，修改保存后点击「重载」即可立即生效" };
     }
 
-    private object ReloadSettingsJson()
+    private async Task<object> ReloadSettingsJsonAsync()
+    {
+        return await _powerControlQueue.RunAsync(async () =>
+        {
+            var reloaded = _settingsStore.Load();
+            GamepadChordArbiter.ValidateChanges(_settings, reloaded);
+            if (!await SyncPowerControlAsync(reloaded.EnablePowerAndFanControl))
+                throw new InvalidOperationException("硬件服务未确认重载后的功耗与风扇归属");
+            return ApplyReloadedSettings(reloaded);
+        });
+    }
+
+    private object ApplyReloadedSettings(AppSettings reloaded)
     {
         string prevEffectiveLanguage = EffectiveLanguage;
-        _settings = _settingsStore.Load();
-        ApplyPowerAndFanControlSwitch(_settings.EnablePowerAndFanControl, syncHardwareService: true);
+        _settings = reloaded;
+        ApplyPowerAndFanControlSwitch(_settings.EnablePowerAndFanControl);
         Win32Interop.IsProcessFrozenPredicate = _toolbox.IsPidFrozen;
         _settings.UiTheme = UiThemeCatalog.Normalize(_settings.UiTheme);
         _settings.UiLayout = string.Equals(_settings.UiLayout, "cockpit", StringComparison.OrdinalIgnoreCase) ? "cockpit" : "bento";
@@ -2834,7 +3026,7 @@ public sealed class WebUiBridge : IDisposable
             LanguageChanged?.Invoke(nextEffectiveLanguage);
         }
         var sys = _systemControl.GetState(includeHardwareRefresh: true);
-        if (sys.HardwareService.ServiceRunning)
+        if (AllyDeckFeatureScope.PowerAndFanControlEnabled && sys.HardwareService.ServiceRunning)
         {
             var stageTarget = TdpLockPolicy.ResolveEffectiveTarget(_settings, _runningGame, sys.IsAcOnline);
             try
@@ -3076,6 +3268,7 @@ public sealed class WebUiBridge : IDisposable
                     }
                 }
             }
+            ForegroundGuard.RequireAllowed("WebUiBridge.PickCustomActionFileAsync.ShowDialog");
             bool? ok = owner != null ? dlg.ShowDialog(owner) : dlg.ShowDialog();
             return ok == true ? dlg.FileName : null;
         });
@@ -3133,6 +3326,7 @@ public sealed class WebUiBridge : IDisposable
             }
         }
 
+        ForegroundGuard.RequireAllowed("WebUiBridge.LaunchCustomActionAsync");
         Process.Start(psi);
         return new { ok = true, message = $"已启动「{label}」" };
     }
@@ -3180,6 +3374,7 @@ public sealed class WebUiBridge : IDisposable
 
         try
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.InstallHardwareServiceAsync");
             using var proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("无法拉起管理员安装进程。");
             await proc.WaitForExitAsync().ConfigureAwait(false);
@@ -3250,6 +3445,7 @@ public sealed class WebUiBridge : IDisposable
         };
         try
         {
+            ForegroundGuard.RequireAllowed("WebUiBridge.ToggleGpdServiceAsync");
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法请求管理员权限。");
             await proc.WaitForExitAsync().ConfigureAwait(false);
             if (proc.ExitCode != 0) throw new InvalidOperationException($"切换 GPDToolService 失败 (退出码 {proc.ExitCode})");
@@ -4013,6 +4209,7 @@ public sealed class WebUiBridge : IDisposable
                     CheckFileExists = true,
                     Multiselect = false
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.InstallPluginZipAsync.ShowDialog");
                 return dlg.ShowDialog() == true ? dlg.FileName : null;
             });
         }
@@ -4048,6 +4245,7 @@ public sealed class WebUiBridge : IDisposable
                     Title = "选择未打包的 HaloDeck 插件目录（需包含 plugin.json）",
                     Multiselect = false
                 };
+                ForegroundGuard.RequireAllowed("WebUiBridge.InstallPluginFolderAsync.ShowDialog");
                 return dlg.ShowDialog() == true ? dlg.FolderName : null;
             });
         }
@@ -4077,6 +4275,7 @@ public sealed class WebUiBridge : IDisposable
         {
             throw new DirectoryNotFoundException($"插件目录不存在：{plugin.RootDirectory}");
         }
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenPluginDirectory");
         Process.Start(new ProcessStartInfo
         {
             FileName = plugin.RootDirectory,
@@ -4101,7 +4300,7 @@ public sealed class WebUiBridge : IDisposable
     private string? _armouryCrateAppId;
     private bool _armouryCrateProbed;
 
-    private async Task<object> ArmouryCrateAsync(JsonElement payload)
+    private async Task<object> ArmouryCrateAsync(IUiChannel sender, JsonElement payload)
     {
         if (!_armouryCrateProbed)
         {
@@ -4134,6 +4333,8 @@ public sealed class WebUiBridge : IDisposable
         string action = (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("action", out var ap) ? ap.GetString() : null) ?? "probe";
         if (action == "launch" && _armouryCrateAppId != null)
         {
+            if (!await CanRunForegroundActionAsync(sender, "WebUiBridge.ArmouryCrateAsync.Launch"))
+                throw new InvalidOperationException("请先收起 Game Bar，再打开 Armoury Crate SE");
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
@@ -4144,86 +4345,95 @@ public sealed class WebUiBridge : IDisposable
         return new { available = _armouryCrateAppId != null, launched = action == "launch" && _armouryCrateAppId != null };
     }
 
-    private object LosslessSummarySafe()
+    private LosslessStatus LosslessSummarySafe(bool refresh = false)
     {
-        try
-        {
-            var s = _lossless.GetStatus();
-            return new
-            {
-                installed = s.Installed,
-                running = s.Running,
-                scaling = s.Scaling,
-                hotkeyText = s.HotkeyText,
-                profileSummary = s.ProfileSummary,
-                multiDisplayMode = s.MultiDisplayMode
-            };
-        }
+        try { return _lossless.GetStatus(refresh); }
         catch
         {
-            return new { installed = false, running = false, scaling = false, hotkeyText = "Ctrl+Alt+S", profileSummary = "", multiDisplayMode = false };
+            BridgeLog.Write("lossless status: failed=true");
+            return new(false, false, null, "", "", false, "DetectionFailed");
         }
     }
 
-    private async Task<object> LsToggleAsync(JsonElement payload)
+    private void PublishLosslessStatus() => BroadcastEvent("losslessStatusChanged", LosslessSummarySafe());
+
+    private static async Task<bool> CanRunForegroundActionAsync(IUiChannel sender, string callSite)
+    {
+        if (sender is GameBarUiChannel widget && (!widget.IsOpen ||
+            !await ForegroundGuard.WaitForGameBarDismissalAsync(widget.NavigationActive)))
+            return false;
+        return ForegroundGuard.TryAllow(callSite);
+    }
+
+    private async Task<LosslessToggleResult> LsToggleAsync(IUiChannel sender, JsonElement payload)
     {
         long? hwnd = null;
-        string? rawHwnd = MsReadString(payload, "hwnd");
-        if (!string.IsNullOrWhiteSpace(rawHwnd) && HwndText.TryParse(rawHwnd, out long parsed) && parsed != 0)
-        {
-            hwnd = parsed;
-        }
-        bool ensureStart = MsReadBool(payload, "ensureStart", false);
-        var res = await _lossless.ToggleAsync(hwnd, ensureStart, _multiScreen);
-        return new
-        {
-            ok = res.Ok,
-            action = res.Action,
-            errorCode = res.ErrorCode,
-            message = res.Message,
-            status = new
-            {
-                installed = res.Status.Installed,
-                running = res.Status.Running,
-                scaling = res.Status.Scaling,
-                hotkeyText = res.Status.HotkeyText,
-                profileSummary = res.Status.ProfileSummary,
-                multiDisplayMode = res.Status.MultiDisplayMode
-            }
-        };
-    }
+        if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("hwnd", out _))
+            hwnd = MsReadHwnd(payload);
+        if (!await CanRunForegroundActionAsync(sender, "WebUiBridge.LsToggleAsync"))
+            return new(false, "none", "FocusFailed", "请先收起 Game Bar，再切换 Lossless 缩放", LosslessSummarySafe());
 
-    private async Task<object> RunLosslessProbeAsync(JsonElement payload)
-    {
-        bool openIssue = MsReadBool(payload, "openIssue", true);
-        var result = await Task.Run(LosslessProbe.Run);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(14));
         try
         {
-            System.Windows.Clipboard.SetText(result.Report);
+            var result = await Task.Run(() => _lossless.ToggleAsync(hwnd, MsReadBool(payload, "ensureStart", false),
+                _multiScreen, _dispatcher, timeout.Token));
+            PublishLosslessStatus();
+            return result;
         }
-        catch { }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            return new(false, "none", "ScalingTimeout", "等待 Lossless 缩放确认超时", LosslessSummarySafe());
+        }
+    }
 
-        bool opened = false;
-        if (openIssue && PluginRegistryClient.IsAllowedHttpsUrl(result.IssueUrl))
+    private sealed record ProbeStep(bool Attempted, bool Ok, string? ErrorCode = null);
+
+    private async Task<object> RunLosslessProbeAsync(IUiChannel sender, JsonElement payload)
+    {
+        bool openIssue = MsReadBool(payload, "openIssue", true);
+        string report = await Task.Run(() => LosslessProbe.Collect(_lossless));
+
+        string? savedPath = null;
+        ProbeStep file;
+        try
+        {
+            savedPath = await Task.Run(() => LosslessProbe.Save(report));
+            file = new(true, true);
+        }
+        catch { file = new(true, false, "ReportWriteFailed"); }
+
+        ProbeStep clipboard;
+        try
+        {
+            await _dispatcher.InvokeAsync(() => System.Windows.Clipboard.SetText(report));
+            clipboard = new(true, true);
+        }
+        catch { clipboard = new(true, false, "ClipboardWriteFailed"); }
+
+        ProbeStep browser = new(false, false);
+        if (openIssue)
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                if (await CanRunForegroundActionAsync(sender, "WebUiBridge.RunLosslessProbeAsync.OpenBrowser"))
                 {
-                    FileName = result.IssueUrl,
-                    UseShellExecute = true
-                });
-                opened = true;
+                    using var process = Process.Start(new ProcessStartInfo(LosslessProbe.IssueUrl) { UseShellExecute = true });
+                    browser = new(true, true);
+                }
+                else browser = new(true, false, "ForegroundBlocked");
             }
-            catch { }
+            catch { browser = new(true, false, "BrowserOpenFailed"); }
         }
+
         return new
         {
-            ok = true,
-            report = result.Report,
-            savedPath = result.SavedPath,
-            issueUrl = result.IssueUrl,
-            openedIssue = opened
+            ok = clipboard.Ok && file.Ok && (!browser.Attempted || browser.Ok),
+            report = report.Length <= 3500 ? report : null,
+            savedPath,
+            clipboard,
+            file,
+            browser
         };
     }
 
@@ -4234,6 +4444,7 @@ public sealed class WebUiBridge : IDisposable
         {
             throw new ArgumentException("仅允许在默认浏览器中打开安全的 https:// 链接");
         }
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenExternalUrl");
         Process.Start(new ProcessStartInfo
         {
             FileName = url,
@@ -4586,6 +4797,7 @@ public sealed class WebUiBridge : IDisposable
     private static object OpenDirectorySafe(string directoryPath)
     {
         Directory.CreateDirectory(directoryPath);
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenDirectorySafe");
         Process.Start(new ProcessStartInfo
         {
             FileName = "explorer.exe",
@@ -4607,7 +4819,14 @@ public sealed class WebUiBridge : IDisposable
         bool enabled = payload.GetProperty("enabled").GetBoolean();
         bool consent = payload.TryGetProperty("consentAccepted", out var cp) && cp.GetBoolean();
 
-        var updated = _pluginStore.SetEnabled(pluginId, enabled, consent);
+        Guid? revision = null;
+        if (enabled && consent)
+        {
+            if (!payload.TryGetProperty("installRevision", out var rp) || !rp.TryGetGuid(out Guid parsed))
+                throw new ArgumentException("请重新打开插件权限确认");
+            revision = parsed;
+        }
+        var updated = _pluginStore.SetEnabled(pluginId, enabled, consent, revision);
         if (!enabled)
         {
             _pluginHost.StopPlugin(updated.Id);
@@ -4633,6 +4852,7 @@ public sealed class WebUiBridge : IDisposable
     private object OpenPluginsFolder()
     {
         Directory.CreateDirectory(_pluginStore.PluginsRoot);
+        ForegroundGuard.RequireAllowed("WebUiBridge.OpenPluginsFolder");
         Process.Start(new ProcessStartInfo
         {
             FileName = _pluginStore.PluginsRoot,
@@ -4855,7 +5075,7 @@ public sealed class WebUiBridge : IDisposable
                             beforeOverwrite: id => _pluginHost.StopPlugin(id)).ConfigureAwait(false);
                         _pluginHost.StopPlugin(installed.Id);
                         updatedCount++;
-                        if (!installed.ConsentAccepted)
+                        if (!installed.ConsentAccepted || (installed.HasBackend && !installed.BackendConsentAccepted))
                         {
                             escalatedIds.Add(installed.Id);
                         }
@@ -5012,6 +5232,7 @@ public sealed class WebUiBridge : IDisposable
             case "openDataFolder":
                 RequirePerm(plugin, "shell:openFolder");
                 string dataDir = _pluginStore.EnsurePluginDataDirectory(plugin.Id);
+                ForegroundGuard.RequireAllowed("WebUiBridge.PluginHostApi.OpenDataFolder");
                 Process.Start(new ProcessStartInfo { FileName = dataDir, UseShellExecute = true });
                 return new { ok = true };
 
@@ -5023,6 +5244,7 @@ public sealed class WebUiBridge : IDisposable
                 {
                     throw new ArgumentException("仅允许打开安全的 https:// 外部链接");
                 }
+                ForegroundGuard.RequireAllowed("WebUiBridge.PluginHostApi.OpenUrl");
                 Process.Start(new ProcessStartInfo { FileName = targetUrl, UseShellExecute = true });
                 return new { ok = true, url = targetUrl };
             }
@@ -5176,29 +5398,54 @@ public sealed class WebUiBridge : IDisposable
 
     private async Task<object> SetPowerAndFanControlAsync(JsonElement payload)
     {
-        bool enabled = payload.ValueKind == JsonValueKind.Object &&
-                       payload.TryGetProperty("enabled", out var ep) &&
-                       ep.ValueKind == JsonValueKind.True;
-        _settings.EnablePowerAndFanControl = enabled;
-        _settingsStore.Save(_settings);
-        // 打开时先同步硬件服务再放开客户端写入，避免第一次 set_tdp 被服务拒绝
-        if (enabled && !IsVerifyOrCaptureCliRun)
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("enabled", out var ep) ||
+            ep.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new ArgumentException("缺少有效的电源归属设置");
+        bool enabled = ep.GetBoolean();
+
+        return await _powerControlQueue.RunAsync<object>(async () =>
         {
-            await Task.Run(() =>
+            var sync = await SyncPowerControlAsync(enabled);
+            if (!sync)
+                return new { ok = false, enabled = AllyDeckFeatureScope.PowerAndFanControlEnabled,
+                    message = "硬件服务未确认切换功耗与风扇归属" };
+
+            bool previous = _settings.EnablePowerAndFanControl;
+            _settings.EnablePowerAndFanControl = enabled;
+            try { _settingsStore.Save(_settings); }
+            catch
             {
-                try { _systemControl.HardwareClient.SetPowerControl(true); } catch { }
-            }).ConfigureAwait(false);
-        }
-        ApplyPowerAndFanControlSwitch(enabled, syncHardwareService: !enabled);
-        BroadcastStateSnapshot();
-        return new
-        {
-            ok = true,
-            enabled,
-            message = enabled
+                _settings.EnablePowerAndFanControl = previous;
+                await SyncPowerControlAsync(previous);
+                throw;
+            }
+            ApplyPowerAndFanControlSwitch(enabled);
+            BroadcastStateSnapshot();
+            return new { ok = true, enabled, message = enabled
                 ? "已由 AllyDeck 管理功耗与风扇"
-                : "功耗与风扇已交还 Armoury Crate"
-        };
+                : "功耗与风扇已交还 Armoury Crate" };
+        });
+    }
+
+    private async Task<bool> SyncPowerControlAsync(bool enabled)
+    {
+        if (IsVerifyOrCaptureCliRun) return true;
+        return await Task.Run(() =>
+        {
+            var (ok, _, _) = _systemControl.HardwareClient.SetPowerControl(enabled);
+            if (ok) return true;
+            // 未运行硬件服务时，仍可管理客户端的 Windows 电源设置。
+            var (_, running) = PawnIoHardwareDaemon.ProbeWindowsServiceState(PawnIoHardwareDaemon.WindowsServiceName);
+            return !running;
+        });
+    }
+
+    internal void SetPowerControlForGuiVerification(bool enabled)
+    {
+        if (!IsVerifyOrCaptureCliRun) throw new InvalidOperationException("仅可用于 GUI 自检");
+        _settings.EnablePowerAndFanControl = enabled;
+        ApplyPowerAndFanControlSwitch(enabled);
+        BroadcastStateSnapshot();
     }
 
     /// <summary>
@@ -5207,7 +5454,7 @@ public sealed class WebUiBridge : IDisposable
     /// 不回滚已经写入的数值，交还给 Armoury Crate。
     /// 关→开：清掉初始同步与插拔电状态，下一轮轮询按 HaloDeck 原逻辑重新套用设置里的 TDP / 风扇。
     /// </summary>
-    private void ApplyPowerAndFanControlSwitch(bool enabled, bool syncHardwareService)
+    private void ApplyPowerAndFanControlSwitch(bool enabled)
     {
         bool changed = AllyDeckFeatureScope.SetPowerAndFanControl(enabled);
         if (changed && enabled)
@@ -5217,14 +5464,6 @@ public sealed class WebUiBridge : IDisposable
             _pendingAcOnline = null;
             _pendingAcConfirmCount = 0;
             _lastFanCurvePushUtc = DateTime.MinValue;
-        }
-
-        if (syncHardwareService && !IsVerifyOrCaptureCliRun)
-        {
-            _ = Task.Run(() =>
-            {
-                try { _systemControl.HardwareClient.SetPowerControl(enabled); } catch { }
-            });
         }
     }
 
@@ -5238,9 +5477,11 @@ public sealed class WebUiBridge : IDisposable
 
     private void ReplyToSender(IUiChannel sender, string id, bool ok, object? result, string? error)
     {
-        var payload = JsonSerializer.Serialize(new { type = "response", id, ok, result, error }, JsonOptions);
-        _channels.Reply(sender, payload);
+        _channels.Reply(sender, SerializeResponse(id, ok, result, error));
     }
+
+    private static string SerializeResponse(string? id, bool ok, object? result, string? error)
+        => JsonSerializer.Serialize(new { type = "response", id, ok, result, error }, JsonOptions);
 
     // ───────────── 多屏（契约：docs/plans/multiscreen-rpc.md） ─────────────
 
@@ -5294,14 +5535,113 @@ public sealed class WebUiBridge : IDisposable
         return mode;
     }
 
-    private async Task<object> MsMoveWindowAsync(JsonElement payload)
+    private sealed record WindowListSnapshot(string Id, long CreatedAt, MsWindowsResult Result);
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<IUiChannel, WindowListSnapshot> _windowLists = new();
+    private readonly object _windowListsGate = new();
+
+    private MsWindowsResult MsGetWindows(IUiChannel sender, string? requestId, JsonElement payload)
+    {
+        bool includeIcons = MsReadBool(payload, "includeIcons", true);
+        if (sender is not GameBarUiChannel) return _multiScreen.GetWindows(includeIcons);
+
+        string? snapshotId = MsReadString(payload, "snapshotId");
+        int offset = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("offset", out var op) &&
+            op.ValueKind == JsonValueKind.Number && op.TryGetInt32(out int parsed) ? parsed : 0;
+        WindowListSnapshot snapshot;
+        if (snapshotId is null)
+        {
+            snapshot = new(Guid.NewGuid().ToString("N"), Environment.TickCount64, _multiScreen.GetWindows(false));
+            lock (_windowListsGate)
+            {
+                _windowLists.Remove(sender);
+                _windowLists.Add(sender, snapshot);
+            }
+        }
+        else
+        {
+            if (!_windowLists.TryGetValue(sender, out var previous) || previous.Id != snapshotId ||
+                Environment.TickCount64 - previous.CreatedAt > 60_000 || offset <= 0 || offset >= previous.Result.Windows.Count)
+                return new() { Ok = false, ErrorCode = "WindowListExpired", Message = "窗口列表分页已失效，请刷新" };
+            snapshot = previous;
+        }
+
+        // NextOffset 用最长可能的整数预留，按实际 JSON 字符数计算整条 RPC 回复。
+        var header = new MsWindowsResult
+        {
+            SelfElevated = snapshot.Result.SelfElevated,
+            SnapshotId = snapshot.Id,
+            NextOffset = int.MaxValue
+        };
+        int envelopeLength = SerializeResponse(requestId, true, header, null).Length;
+        return GameBarWindowPage.Build(snapshot.Result.Windows, offset, header, envelopeLength,
+            window => JsonSerializer.Serialize(window, JsonOptions).Length,
+            includeIcons ? _multiScreen.AddWindowIcon : null);
+    }
+
+    private async Task<object> MsMoveWindowAsync(IUiChannel sender, JsonElement payload)
     {
         long hwnd = MsReadHwnd(payload);
         string displayId = MsReadString(payload, "displayId") ?? throw new ArgumentException("缺少 displayId");
         var mode = MsReadMode(payload, "mode");
         bool remember = MsReadBool(payload, "remember", false);
         string? titleContains = MsReadString(payload, "titleContains");
-        return await Task.Run(() => _multiScreen.MoveWindow(hwnd, displayId, mode, remember, titleContains));
+        bool scale = MsReadBool(payload, "scaleAfterMove", false);
+        var identity = LosslessScalingService.WindowIdentity.Capture((nint)hwnd);
+        MsMoveResult MoveError(string code, string message) => new()
+        {
+            ErrorCode = code, Message = message, Hwnd = HwndText.Format(hwnd), DisplayId = displayId
+        };
+
+        uint? expectedPid = null;
+        if (payload.TryGetProperty("processId", out var pp))
+        {
+            if (pp.ValueKind != JsonValueKind.Number || !pp.TryGetUInt32(out uint pid))
+                return MoveError(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
+            expectedPid = pid;
+        }
+        if (identity is null)
+            return MoveError(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
+        if ((scale || _multiScreen.PlacementNeedsActivation(hwnd, mode)) &&
+            !await CanRunForegroundActionAsync(sender, "WebUiBridge.MsMoveWindowAsync"))
+            return MoveError("ForegroundBlocked", "请先收起 Game Bar，再执行需要激活窗口的移屏操作");
+
+        using var moveTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        MsMoveResult move;
+        try
+        {
+            move = await Task.Run(() => _multiScreen.MoveWindow(hwnd, displayId, mode, remember, titleContains,
+                () => !moveTimeout.IsCancellationRequested && LosslessScalingService.WindowIdentity.Capture((nint)hwnd) == identity,
+                expectedPid),
+                moveTimeout.Token).WaitAsync(moveTimeout.Token);
+        }
+        catch (OperationCanceledException) when (moveTimeout.IsCancellationRequested)
+        {
+            return MoveError(MsErrorCodes.MoveTimeout, "等待移屏结果超时，请刷新窗口列表确认当前位置");
+        }
+
+        if (!move.Ok) return move;
+        if (LosslessScalingService.WindowIdentity.Capture((nint)hwnd) != identity)
+            return MoveError(MsErrorCodes.WindowGone, "移屏后目标窗口已关闭或已被替换");
+        if (!await Task.Run(() => _multiScreen.IsWindowOnDisplay(hwnd, move.DisplayId ?? displayId)))
+            return MoveError("TargetDisplayChanged", "无法确认窗口仍在所选屏幕");
+
+        LosslessToggleResult? lossless = null;
+        if (scale)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(14));
+            try
+            {
+                lossless = await Task.Run(() => _lossless.ToggleAsync(hwnd, true, _multiScreen, _dispatcher,
+                    timeout.Token, identity, move.DisplayId ?? displayId));
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                lossless = new(false, "none", "ScalingTimeout", "等待 Lossless 缩放确认超时", LosslessSummarySafe());
+            }
+            PublishLosslessStatus();
+        }
+
+        return new { move.Ok, move.Hwnd, move.DisplayId, move.Mode, move.Bounds, move.Rule, lossless };
     }
 
     private async Task<object> MsFlashWindowAsync(JsonElement payload)

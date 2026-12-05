@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using HaloDeck.Core.Process;
+using HaloDeck.Core.Services;
 
 namespace HaloDeck.App.Native;
 
@@ -29,6 +30,7 @@ internal static class Win32Interop
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_O = 0x4F;
     public const nuint SyntheticChordBreakExtraInfo = 0x48444B42; // "HDKB"
+    public const nuint GameBarDismissalExtraInfo = 0x48444742; // "HDGB"
 
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
@@ -147,14 +149,14 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     public static extern nint SendMessage(nint hWnd, int Msg, nint wParam, nint lParam);
 
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(nint hWnd);
+    [DllImport("user32.dll", EntryPoint = "SetForegroundWindow")]
+    private static extern bool SetForegroundWindowNative(nint hWnd);
 
     [DllImport("user32.dll")]
-    public static extern void SwitchToThisWindow(nint hWnd, [MarshalAs(UnmanagedType.Bool)] bool fAltTab);
+    private static extern void SwitchToThisWindow(nint hWnd, [MarshalAs(UnmanagedType.Bool)] bool fAltTab);
 
     [DllImport("user32.dll")]
-    public static extern bool BringWindowToTop(nint hWnd);
+    private static extern bool BringWindowToTop(nint hWnd);
 
     [DllImport("user32.dll")]
     public static extern bool ReleaseCapture();
@@ -187,7 +189,7 @@ internal static class Win32Interop
     public static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
-    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -213,7 +215,7 @@ internal static class Win32Interop
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool ShowWindowAsync(nint hWnd, int nCmdShow);
+    private static extern bool ShowWindowAsync(nint hWnd, int nCmdShow);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -447,7 +449,13 @@ internal static class Win32Interop
         _ = SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
     }
 
-    public static bool ForceForegroundOverlay(nint hwnd) => ForceForegroundWindow(hwnd, makeTopmost: true);
+    public static bool ForceForegroundOverlay(nint hwnd, string callSite) => ForceForegroundWindow(hwnd, makeTopmost: true, callSite);
+
+    public static bool RequestForeground(nint hwnd, string callSite, bool xboxShellOnly = false)
+        => ForegroundGuard.TryAllow(callSite, xboxShellOnly) && SetForegroundWindowNative(hwnd);
+
+    public static bool RestoreWindowAsync(nint hwnd, string callSite)
+        => ForegroundGuard.TryAllow(callSite) && ShowWindowAsync(hwnd, SW_RESTORE);
 
     public static Func<int, bool>? IsProcessFrozenPredicate { get; set; }
 
@@ -491,21 +499,65 @@ internal static class Win32Interop
         return bestVisible != 0 ? bestVisible : bestAny;
     }
 
-    public static bool ForceForegroundWindow(nint hwnd, bool makeTopmost)
+    private static bool ForceForegroundWindow(nint hwnd, bool makeTopmost, string callSite)
     {
         if (hwnd == 0 || !IsWindow(hwnd) || IsWindowFrozenOrHung(hwnd)) return false;
+        if (!ForegroundGuard.TryAllow(callSite)) return false;
 
-        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
-        if ((ex & WS_EX_NOACTIVATE) != 0)
-        {
-            SetWindowLong(hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
-        }
-
+        ClearNoActivateStyle(hwnd);
         if (makeTopmost)
         {
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         }
 
+        RaiseUsingForegroundThread(hwnd, callSite, xboxShellOnly: false);
+
+        // If summoned via XInput polling while an elevated/fullscreen game holds ForegroundLockTimeout,
+        // emit inert VK 0xFF tap to unlock foreground permission cleanly without Alt/Menu side effects.
+        if (GetForegroundWindow() != 0 && !IsWindowOrChildForeground(hwnd) &&
+            ForegroundGuard.TryAllow(callSite + ".SyntheticInput"))
+        {
+            SendSyntheticChordBreak();
+            if (ForegroundGuard.TryAllow(callSite + ".BringWindowToTop")) BringWindowToTop(hwnd);
+            RequestForeground(hwnd, callSite + ".SetForegroundWindow");
+            if (!IsWindowOrChildForeground(hwnd) && ForegroundGuard.TryAllow(callSite + ".SwitchToThisWindow"))
+            {
+                SwitchToThisWindow(hwnd, true);
+            }
+        }
+
+        if (makeTopmost && ForegroundGuard.TryAllow(callSite + ".Topmost"))
+        {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+
+        return IsWindowOrChildForeground(hwnd);
+    }
+
+    public static bool TryActivateWindow(nint hwnd, string callSite, bool xboxShellOnly = false)
+    {
+        if (hwnd == 0 || !IsWindow(hwnd) || IsWindowFrozenOrHung(hwnd)) return false;
+        if (IsWindowOrChildForeground(hwnd)) return true;
+        if (!ForegroundGuard.TryAllow(callSite, xboxShellOnly)) return false;
+        ClearNoActivateStyle(hwnd);
+        RequestForeground(hwnd, callSite + ".SetForegroundWindow", xboxShellOnly);
+        if (IsWindowOrChildForeground(hwnd)) return true;
+
+        RaiseUsingForegroundThread(hwnd, callSite, xboxShellOnly);
+        return IsWindowOrChildForeground(hwnd);
+    }
+
+    private static void ClearNoActivateStyle(nint hwnd)
+    {
+        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+        if ((ex & WS_EX_NOACTIVATE) != 0)
+        {
+            SetWindowLong(hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+        }
+    }
+
+    private static void RaiseUsingForegroundThread(nint hwnd, string callSite, bool xboxShellOnly)
+    {
         var fg = GetForegroundWindow();
         uint currentTid = GetCurrentThreadId();
         uint fgTid = (fg != 0 && !IsWindowFrozenOrHung(fg)) ? GetWindowThreadProcessId(fg, out _) : 0;
@@ -515,11 +567,12 @@ internal static class Win32Interop
         {
             if (fgTid != 0 && fgTid != currentTid)
             {
+                if (!ForegroundGuard.TryAllow(callSite + ".AttachThreadInput", xboxShellOnly, expectedForeground: fg)) return;
                 attached = AttachThreadInput(currentTid, fgTid, true);
             }
 
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
+            if (ForegroundGuard.TryAllow(callSite + ".BringWindowToTop", xboxShellOnly)) BringWindowToTop(hwnd);
+            if (!IsWindowOrChildForeground(hwnd)) RequestForeground(hwnd, callSite + ".SetForegroundWindow", xboxShellOnly);
         }
         finally
         {
@@ -528,26 +581,6 @@ internal static class Win32Interop
                 AttachThreadInput(currentTid, fgTid, false);
             }
         }
-
-        // If summoned via XInput polling while an elevated/fullscreen game holds ForegroundLockTimeout,
-        // emit inert VK 0xFF tap to unlock foreground permission cleanly without Alt/Menu side effects.
-        if (GetForegroundWindow() != 0 && !IsWindowOrChildForeground(hwnd))
-        {
-            SendSyntheticChordBreak();
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            if (!IsWindowOrChildForeground(hwnd))
-            {
-                SwitchToThisWindow(hwnd, true);
-            }
-        }
-
-        if (makeTopmost)
-        {
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        }
-
-        return IsWindowOrChildForeground(hwnd);
     }
 
     public static bool IsWindowOrChildForeground(nint hwnd)
@@ -556,6 +589,17 @@ internal static class Win32Interop
         var fg = GetForegroundWindow();
         if (fg == 0) return false;
         return fg == hwnd || IsChild(hwnd, fg);
+    }
+
+    public static bool IsWindowAbove(nint hwnd, nint otherHwnd)
+    {
+        if (hwnd == 0 || otherHwnd == 0 || hwnd == otherHwnd) return false;
+        nint current = GetWindow(otherHwnd, GW_HWNDPREV);
+        for (int i = 0; current != 0 && i < 64; i++, current = GetWindow(current, GW_HWNDPREV))
+        {
+            if (current == hwnd) return true;
+        }
+        return false;
     }
 
     public static bool IsWindowCloaked(nint hwnd)
@@ -641,9 +685,10 @@ internal static class Win32Interop
         }
     }
 
-    public static void RaiseTopmostNoActivate(nint hwnd, bool forceReband = false, nint allowedAboveHwnd = 0)
+    public static void RaiseTopmostNoActivate(nint hwnd, string callSite, bool forceReband = false)
     {
         if (hwnd == 0 || !IsWindow(hwnd)) return;
+        if (!ForegroundGuard.TryAllow(callSite)) return;
 
         int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
         if ((ex & WS_EX_TOPMOST) == 0)
@@ -656,7 +701,8 @@ internal static class Win32Interop
         {
             SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
         }
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        if (!forceReband || ForegroundGuard.TryAllow(callSite + ".Topmost"))
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 
     public static void ApplyNoActivateOverlayStyle(nint hwnd)
@@ -666,6 +712,7 @@ internal static class Win32Interop
         int targetEx = ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         if (ex != targetEx)
         {
+            if (!ForegroundGuard.TryAllow("Win32Interop.ApplyNoActivateOverlayStyle")) return;
             SetWindowLong(hwnd, GWL_EXSTYLE, targetEx);
         }
 
@@ -687,6 +734,7 @@ internal static class Win32Interop
         int targetEx = (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~WS_EX_NOACTIVATE;
         if (ex != targetEx)
         {
+            if (!ForegroundGuard.TryAllow("Win32Interop.ApplyFocusableTopmostOverlayStyle")) return;
             SetWindowLong(hwnd, GWL_EXSTYLE, targetEx);
         }
 
@@ -714,15 +762,16 @@ internal static class Win32Interop
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
     }
 
-    public static void RestoreWindowFocusIfValid(nint hwnd)
+    public static void RestoreWindowFocusIfValid(nint hwnd, string callSite)
     {
-        if (hwnd == 0 || !IsWindow(hwnd) || IsWindowFrozenOrHung(hwnd)) return;
+        if (hwnd == 0 || !IsWindow(hwnd) || IsWindowFrozenOrHung(hwnd) ||
+            ForegroundGuard.Classify(hwnd) == ForegroundOwner.GameBar) return;
         if (IsIconic(hwnd))
         {
             // Non-blocking restore: synchronous ShowWindow hangs our UI thread if target is suspended/unresponsive
-            ShowWindowAsync(hwnd, SW_RESTORE);
+            if (!RestoreWindowAsync(hwnd, callSite + ".Restore")) return;
         }
-        ForceForegroundWindow(hwnd, makeTopmost: false);
+        ForceForegroundWindow(hwnd, makeTopmost: false, callSite);
     }
 
     public static ForegroundProcessSnapshot? GetForegroundProcessSnapshot()
@@ -755,7 +804,7 @@ internal static class Win32Interop
         }
     }
 
-    private static string? QueryProcessPath(uint pid)
+    internal static string? QueryProcessPath(uint pid)
     {
         nint hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (hProc == 0) return null;
@@ -932,17 +981,28 @@ internal static class Win32Interop
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 
-    public static void SendWinChord(ushort vk)
+    public static void SendWinChord(ushort vk, nuint extraInfo = 0)
     {
         const ushort vkLWin = 0x5B;
         var inputs = new INPUT[]
         {
-            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vkLWin } } },
-            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vk } } },
-            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = KEYEVENTF_KEYUP } } },
-            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vkLWin, dwFlags = KEYEVENTF_KEYUP } } }
+            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vkLWin, dwExtraInfo = extraInfo } } },
+            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwExtraInfo = extraInfo } } },
+            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = extraInfo } } },
+            new() { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vkLWin, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = extraInfo } } }
         };
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    public static void RequestGameBarDismissal(bool widgetActive)
+    {
+        const ushort vkG = 0x47;
+        nint foreground = GetForegroundWindow();
+        if (!FrontendFocusArbitrator.ShouldRequestGameBarDismissal(
+            ForegroundGuard.Classify(foreground), ForegroundGuard.HasGameBarClaim, widgetActive)) return;
+        if (new[] { VK_LWIN, VK_RWIN, VK_CONTROL, (ushort)0x10, (ushort)0x12, vkG }
+            .Any(key => (GetAsyncKeyState(key) & 0x8000) != 0)) return;
+        if (foreground == GetForegroundWindow()) SendWinChord(vkG, GameBarDismissalExtraInfo);
     }
 
     public static void SendWinCtrlChord(ushort vk)
@@ -1095,6 +1155,29 @@ internal static class Win32Interop
         }
 
         return false;
+    }
+
+    internal static bool? QueryProcessElevation(uint pid)
+    {
+        nint process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process == 0) return null;
+        try
+        {
+            if (!OpenProcessToken(process, TokenQuery, out nint token)) return null;
+            try
+            {
+                return GetTokenInformation(token, TokenElevationClass, out uint elevated, sizeof(uint), out _)
+                    ? elevated != 0 : null;
+            }
+            finally
+            {
+                CloseHandle(token);
+            }
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
     }
 
     public static bool IsWindowProcessElevated(nint hwnd)

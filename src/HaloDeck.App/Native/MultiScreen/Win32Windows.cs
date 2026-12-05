@@ -21,6 +21,9 @@ internal sealed class Win32WindowOps : IWindowOps
     public bool IsWindow(long hwnd) => hwnd != 0 && MultiScreenNative.IsWindow((nint)hwnd);
     public bool IsMinimized(long hwnd) => IsIconic((nint)hwnd);
     public bool IsMaximized(long hwnd) => IsZoomed((nint)hwnd);
+    public bool IsVisible(long hwnd) => IsWindowVisible((nint)hwnd);
+    public WindowCloak GetCloak(long hwnd) => ReadWindowCloak((nint)hwnd);
+    public bool? IsOnCurrentVirtualDesktop(long hwnd) => MultiScreenNative.IsOnCurrentVirtualDesktop((nint)hwnd);
 
     // 在同步窗口操作前先探测消息泵，已挂起的游戏不会长期占用工作线程。
     public int CheckResponsive(long hwnd) =>
@@ -29,6 +32,7 @@ internal sealed class Win32WindowOps : IWindowOps
 
     public int Restore(long hwnd)
     {
+        if (!ForegroundGuard.TryAllow("Win32WindowOps.Restore")) return PlacementEngine.ErrorAccessDenied;
         ShowWindow((nint)hwnd, SW_RESTORE);
         // ShowWindow 返回此前可见性，调用方按实际状态判断是否需要再次还原。
         return 0;
@@ -36,6 +40,7 @@ internal sealed class Win32WindowOps : IWindowOps
 
     public int Maximize(long hwnd)
     {
+        if (!ForegroundGuard.TryAllow("Win32WindowOps.Maximize")) return PlacementEngine.ErrorAccessDenied;
         ShowWindow((nint)hwnd, SW_SHOWMAXIMIZED);
         return 0;
     }
@@ -179,22 +184,23 @@ internal sealed class Win32WindowEnumerator
         string title = ReadTitle(h);
         uint style = (uint)(long)GetWindowLongPtr(h, GWL_STYLE);
         uint ex = (uint)(long)GetWindowLongPtr(h, GWL_EXSTYLE);
-        bool cloaked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cl, sizeof(int)) == 0 && cl != 0;
+        var cloak = ReadWindowCloak(h);
 
         int realPid = (int)pid;
         bool uwp = string.Equals(cls, WindowFilter.UwpFrameClass, StringComparison.Ordinal);
+        bool hasLiveUwpContent = false;
         if (uwp)
         {
-            int child = FindUwpCorePid(h, (int)pid);
-            if (child > 0) realPid = child;
+            int child = FindUwpCorePid(h, (int)pid, requireLiveContent: cloak == WindowCloak.Shell);
+            if (child > 0)
+            {
+                realPid = child;
+                hasLiveUwpContent = true;
+            }
         }
 
         string? exe = ResolveExe(realPid, exeCache);
-        string procName = exe is not null ? Path.GetFileName(exe) : "";
-        if (procName.Length == 0)
-        {
-            try { procName = System.Diagnostics.Process.GetProcessById(realPid).ProcessName + ".exe"; } catch { }
-        }
+        string procName = ReadProcessName(realPid, exe);
 
         var cand = new WindowCandidate
         {
@@ -207,12 +213,85 @@ internal sealed class Win32WindowEnumerator
             Style = style,
             ExStyle = ex,
             HasOwner = GetWindow(h, GW_OWNER) != 0,
-            IsCloaked = cloaked
+            Cloak = cloak,
+            IsOnCurrentVirtualDesktop = cloak == WindowCloak.Shell ? IsOnCurrentVirtualDesktop(h) : null,
+            IsFseShell = IsFseShell(h, procName),
+            HasLiveUwpContent = hasLiveUwpContent
         };
         return new RawWindow(cand, pid, exe, uwp);
     }
 
-    private static int FindUwpCorePid(nint frame, int framePid)
+    public bool HasActiveFseShell(long foreground, IReadOnlyList<long> windows, Dictionary<int, string?> exeCache,
+        out string processName, out string className)
+    {
+        bool Check(nint h, bool isForeground, out string name)
+        {
+            name = "";
+            if (h == 0 || !IsWindowVisible(h) || IsIconic(h)) return false;
+            bool coversMonitor = CoversMonitor(h);
+            if (!coversMonitor && !isForeground) return false;
+            GetWindowThreadProcessId(h, out uint pid);
+            int realPid = (int)pid;
+            if (ReadClass(h) == WindowFilter.UwpFrameClass)
+            {
+                int child = FindUwpCorePid(h, realPid);
+                if (child > 0) realPid = child;
+            }
+            name = ReadProcessName(realPid, ResolveExe(realPid, exeCache));
+            return WindowFilter.IsFseShell(name, coversMonitor && HasFullscreenStyle(h)) &&
+                ReadWindowCloak(h) == WindowCloak.None;
+        }
+
+        className = "";
+        if (Check((nint)foreground, true, out processName))
+        {
+            className = ReadClass((nint)foreground);
+            return true;
+        }
+        foreach (long hwnd in windows)
+        {
+            if (hwnd == foreground || !Check((nint)hwnd, false, out processName)) continue;
+            className = ReadClass((nint)hwnd);
+            return true;
+        }
+        processName = "";
+        return false;
+    }
+
+    private static bool IsFseShell(nint hwnd, string processName)
+        => WindowFilter.IsFseShell(processName, false)
+           || (WindowFilter.IsFseShell(processName, true) && HasFullscreenStyle(hwnd) && CoversMonitor(hwnd));
+
+    // 普通带标题栏的 Xbox 桌面客户端最大化时仍是应用窗口。
+    private static bool HasFullscreenStyle(nint hwnd)
+        => !IsZoomed(hwnd) || ((uint)(long)GetWindowLongPtr(hwnd, GWL_STYLE) & WindowFilter.WS_CAPTION) != WindowFilter.WS_CAPTION;
+
+    private static bool CoversMonitor(nint hwnd)
+    {
+        using var dpiScope = PerMonitorDpi();
+        if (DwmGetWindowBounds(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out var rect, Marshal.SizeOf<RECT>()) != 0 &&
+            !GetWindowRect(hwnd, out rect)) return false;
+        var monitor = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>(), szDevice = "" };
+        if (!GetMonitorInfo(MonitorFromWindow(hwnd, 0), ref monitor)) return false;
+        var bounds = monitor.rcMonitor;
+        return rect.Left == bounds.Left && rect.Top == bounds.Top && rect.Right == bounds.Right && rect.Bottom == bounds.Bottom;
+    }
+
+    private static string ReadProcessName(int pid, string? exe)
+    {
+        if (exe is not null) return Path.GetFileName(exe);
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return process.ProcessName + ".exe";
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return "";
+        }
+    }
+
+    internal static int FindUwpCorePid(nint frame, int framePid, bool requireLiveContent = false)
     {
         int found = 0;
         EnumWindowsProc proc = (c, _) =>
@@ -220,11 +299,12 @@ internal sealed class Win32WindowEnumerator
             if (string.Equals(ReadClass(c), WindowFilter.CoreWindowClass, StringComparison.Ordinal))
             {
                 GetWindowThreadProcessId(c, out uint cpid);
-                if ((int)cpid != framePid && cpid != 0)
-                {
-                    found = (int)cpid;
-                    return false;
-                }
+                if ((int)cpid == framePid || cpid == 0) return true;
+                if (requireLiveContent && (!IsWindowVisible(c) ||
+                    (ReadWindowCloak(c) & ~(WindowCloak.Shell | WindowCloak.Inherited)) != WindowCloak.None))
+                    return true;
+                found = (int)cpid;
+                return false;
             }
             return true;
         };

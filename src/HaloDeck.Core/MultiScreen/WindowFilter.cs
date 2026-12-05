@@ -1,7 +1,7 @@
 namespace HaloDeck.Core.MultiScreen;
 
 /// <summary>
-/// “用户可见的顶层窗口”过滤规则（纯逻辑）：可见、非工具窗口、无 owner、未被 cloak、标题非空，
+/// “用户可见的顶层窗口”过滤规则（纯逻辑）：可见、非工具窗口、无 owner、标题非空，
 /// 排除 AllyDeck 自己、Game Bar 和 shell 窗口。
 /// </summary>
 public static class WindowFilter
@@ -55,6 +55,7 @@ public static class WindowFilter
         "TopLevelWindowForOverflowXamlIsland",
         "XamlExplorerHostIslandWindow",
         "Windows.UI.Core.CoreWindow",
+        "Ghost",
         "MultitaskingViewFrame",
         "TaskListThumbnailWnd",
         "ForegroundStaging",
@@ -63,17 +64,24 @@ public static class WindowFilter
         "AllyDeckMultiScreenHost",
     };
 
-    public static bool IsEligible(WindowCandidate c, int selfProcessId)
+    public static bool IsFseShell(string processName, bool coversMonitor)
+        => processName.Equals("XboxPcAppFT.exe", StringComparison.OrdinalIgnoreCase)
+           || (coversMonitor && (processName.Equals("XboxPcApp.exe", StringComparison.OrdinalIgnoreCase)
+                                 || processName.Equals("XboxApp.exe", StringComparison.OrdinalIgnoreCase)));
+
+    public static bool IsEligible(WindowCandidate c, int selfProcessId, bool fseActive = false)
     {
         if (c.Handle == 0) return false;
         if (!c.IsVisible) return false;
         if ((c.Style & WS_CHILD) != 0) return false;
         if ((c.ExStyle & WS_EX_TOOLWINDOW) != 0) return false;
         if (c.HasOwner) return false;
-        if (c.IsCloaked) return false;
+        if (c.Cloak != WindowCloak.None &&
+            !(fseActive && c.Cloak == WindowCloak.Shell && c.IsOnCurrentVirtualDesktop == true &&
+              c.ProcessName.Length > 0 && (!IsUwpFrame(c) || c.HasLiveUwpContent))) return false;
         if (string.IsNullOrWhiteSpace(c.Title)) return false;
         if (c.ProcessId == selfProcessId && selfProcessId != 0) return false;
-        if (ExcludedClasses.Contains(c.ClassName)) return false;
+        if (c.IsFseShell || ExcludedClasses.Contains(c.ClassName)) return false;
         if (!string.IsNullOrEmpty(c.ProcessName) && ExcludedProcesses.Contains(c.ProcessName)) return false;
         return true;
     }
