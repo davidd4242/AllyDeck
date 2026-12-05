@@ -68,6 +68,8 @@ internal static class XInputInterop
         XInputButtons.LeftShoulder | XInputButtons.RightShoulder |
         XInputButtons.A | XInputButtons.B | XInputButtons.X | XInputButtons.Y;
 
+    public const XInputButtons KnownButtonsMask = KnownNonGuideButtonsMask | XInputButtons.Guide;
+
     private static bool _useFallback13;
     private static bool _useFallbackStandard14;
     private static bool _useFallback910;
@@ -105,14 +107,10 @@ internal static class XInputInterop
                 combined.bLeftTrigger = Math.Max(combined.bLeftTrigger, state.Gamepad.bLeftTrigger);
                 combined.bRightTrigger = Math.Max(combined.bRightTrigger, state.Gamepad.bRightTrigger);
 
-                if (Math.Abs(state.Gamepad.sThumbLX) > Math.Abs(combined.sThumbLX))
-                    combined.sThumbLX = state.Gamepad.sThumbLX;
-                if (Math.Abs(state.Gamepad.sThumbLY) > Math.Abs(combined.sThumbLY))
-                    combined.sThumbLY = state.Gamepad.sThumbLY;
-                if (Math.Abs(state.Gamepad.sThumbRX) > Math.Abs(combined.sThumbRX))
-                    combined.sThumbRX = state.Gamepad.sThumbRX;
-                if (Math.Abs(state.Gamepad.sThumbRY) > Math.Abs(combined.sThumbRY))
-                    combined.sThumbRY = state.Gamepad.sThumbRY;
+                combined.sThumbLX = SelectDominantAxis(combined.sThumbLX, state.Gamepad.sThumbLX);
+                combined.sThumbLY = SelectDominantAxis(combined.sThumbLY, state.Gamepad.sThumbLY);
+                combined.sThumbRX = SelectDominantAxis(combined.sThumbRX, state.Gamepad.sThumbRX);
+                combined.sThumbRY = SelectDominantAxis(combined.sThumbRY, state.Gamepad.sThumbRY);
             }
             else
             {
@@ -121,13 +119,16 @@ internal static class XInputInterop
             }
         }
 
-        if (any && (combined.wButtons != 0 || combined.bLeftTrigger > 30 || combined.bRightTrigger > 30))
+        if (any && ((combined.wButtons & (ushort)KnownButtonsMask) != 0 || combined.bLeftTrigger > 30 || combined.bRightTrigger > 30))
         {
             Interlocked.Exchange(ref _lastButtonOrTriggerTick64, Environment.TickCount64);
         }
 
         return any;
     }
+
+    internal static short SelectDominantAxis(short current, short sample)
+        => Math.Abs((int)sample) > Math.Abs((int)current) ? sample : current;
 
     public static long MillisecondsSinceLastButtonOrTrigger()
     {
@@ -142,7 +143,7 @@ internal static class XInputInterop
         {
             return false;
         }
-        return gp.wButtons != 0 || gp.bLeftTrigger > triggerDeadzone || gp.bRightTrigger > triggerDeadzone;
+        return (gp.wButtons & (ushort)KnownButtonsMask) != 0 || gp.bLeftTrigger > triggerDeadzone || gp.bRightTrigger > triggerDeadzone;
     }
 
     public static bool HasAnyActiveInput(short stickDeadzone = 18000, byte triggerDeadzone = 30)
@@ -151,7 +152,7 @@ internal static class XInputInterop
         {
             return false;
         }
-        return gp.wButtons != 0 ||
+        return (gp.wButtons & (ushort)KnownButtonsMask) != 0 ||
                gp.bLeftTrigger > triggerDeadzone ||
                gp.bRightTrigger > triggerDeadzone ||
                Math.Abs((int)gp.sThumbLX) > stickDeadzone ||

@@ -29,12 +29,15 @@ public sealed class WebView2UiChannel : IUiChannel
 
     public event EventHandler? Closed;
 
-    public void PostJson(string json)
+    public void PostJson(string json) => PostJson(json, canDeliver: null);
+
+    internal void PostJson(string json, Func<bool>? canDeliver)
     {
         _dispatcher.InvokeAsync(() =>
         {
             try
             {
+                if (!IsOpen || canDeliver?.Invoke() == false) return;
                 _webView.CoreWebView2?.PostWebMessageAsJson(json);
             }
             catch

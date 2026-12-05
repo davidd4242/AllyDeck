@@ -180,8 +180,7 @@ public sealed class WebUiBridge : IDisposable
         _inputHub.GamepadCountChanged += count =>
             BroadcastEvent("gamepadStatus", new { connectedCount = count });
 
-        _inputHub.UiGamepadAction += action =>
-            BroadcastEvent("gamepadAction", new { action, target = _inputHub.ActiveGamepadTarget });
+        _inputHub.UiGamepadAction += PublishGamepadAction;
 
         _inputHub.BackButtonGamepadRecorded += codes =>
             BroadcastEvent("backButtonGamepadRecorded", new { codes });
@@ -1071,6 +1070,28 @@ public sealed class WebUiBridge : IDisposable
         _channels.Unregister(channel);
     }
 
+    private WebView2UiChannel? FindWebViewChannel(string target)
+        => _channels.Snapshot().OfType<WebView2UiChannel>().FirstOrDefault(channel => channel.Kind == target);
+
+    internal void CancelGamepadComboRecordingForWebView(string target)
+    {
+        if (FindWebViewChannel(target) is { } channel) _inputHub.CancelRecordGamepadCombo(channel, notify: true);
+    }
+
+    private void PublishGamepadAction(string action, string target)
+    {
+        if (_inputHub.ActiveGamepadTarget != target) return;
+        var data = new { action, target };
+        if (target == "console")
+        {
+            var message = JsonSerializer.Serialize(new { type = "event", eventName = "gamepadAction", data }, JsonOptions);
+            FindWebViewChannel(target)?.PostJson(message, () => _inputHub.ActiveGamepadTarget == "console");
+            return;
+        }
+
+        BroadcastEvent("gamepadAction", data);
+    }
+
     private readonly object _gameBarNavigationGate = new();
     private IUiChannel? _gameBarNavigationChannel;
 
@@ -1856,7 +1877,7 @@ public sealed class WebUiBridge : IDisposable
     private object BeginRecordGamepadCombo(IUiChannel sender, JsonElement payload)
     {
         string? id = MsReadString(payload, "recordingId");
-        if (!Guid.TryParse(id, out _) || !sender.IsOpen ||
+        if (!Guid.TryParse(id, out _) || !sender.IsOpen || sender.Kind != _inputHub.ActiveGamepadTarget ||
             (sender is GameBarUiChannel widget && !widget.NavigationActive))
             throw new InvalidOperationException("当前页面不可录制手柄组合键");
 

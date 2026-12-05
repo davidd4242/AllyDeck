@@ -495,39 +495,13 @@ internal static class Win32Interop
     {
         if (hwnd == 0 || !IsWindow(hwnd) || IsWindowFrozenOrHung(hwnd)) return false;
 
-        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
-        if ((ex & WS_EX_NOACTIVATE) != 0)
-        {
-            SetWindowLong(hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
-        }
-
+        ClearNoActivateStyle(hwnd);
         if (makeTopmost)
         {
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         }
 
-        var fg = GetForegroundWindow();
-        uint currentTid = GetCurrentThreadId();
-        uint fgTid = (fg != 0 && !IsWindowFrozenOrHung(fg)) ? GetWindowThreadProcessId(fg, out _) : 0;
-        bool attached = false;
-
-        try
-        {
-            if (fgTid != 0 && fgTid != currentTid)
-            {
-                attached = AttachThreadInput(currentTid, fgTid, true);
-            }
-
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-        }
-        finally
-        {
-            if (attached)
-            {
-                AttachThreadInput(currentTid, fgTid, false);
-            }
-        }
+        RaiseUsingForegroundThread(hwnd);
 
         // If summoned via XInput polling while an elevated/fullscreen game holds ForegroundLockTimeout,
         // emit inert VK 0xFF tap to unlock foreground permission cleanly without Alt/Menu side effects.
@@ -550,12 +524,71 @@ internal static class Win32Interop
         return IsWindowOrChildForeground(hwnd);
     }
 
+    public static bool TryActivateWindow(nint hwnd)
+    {
+        if (hwnd == 0 || !IsWindow(hwnd) || IsWindowFrozenOrHung(hwnd)) return false;
+
+        ClearNoActivateStyle(hwnd);
+        if (IsWindowOrChildForeground(hwnd)) return true;
+        SetForegroundWindow(hwnd);
+        if (IsWindowOrChildForeground(hwnd)) return true;
+
+        RaiseUsingForegroundThread(hwnd);
+        return IsWindowOrChildForeground(hwnd);
+    }
+
+    private static void ClearNoActivateStyle(nint hwnd)
+    {
+        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+        if ((ex & WS_EX_NOACTIVATE) != 0)
+        {
+            SetWindowLong(hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+        }
+    }
+
+    private static void RaiseUsingForegroundThread(nint hwnd)
+    {
+        var fg = GetForegroundWindow();
+        uint currentTid = GetCurrentThreadId();
+        uint fgTid = (fg != 0 && !IsWindowFrozenOrHung(fg)) ? GetWindowThreadProcessId(fg, out _) : 0;
+        bool attached = false;
+
+        try
+        {
+            if (fgTid != 0 && fgTid != currentTid)
+            {
+                attached = AttachThreadInput(currentTid, fgTid, true);
+            }
+
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attached)
+            {
+                AttachThreadInput(currentTid, fgTid, false);
+            }
+        }
+    }
+
     public static bool IsWindowOrChildForeground(nint hwnd)
     {
         if (hwnd == 0) return false;
         var fg = GetForegroundWindow();
         if (fg == 0) return false;
         return fg == hwnd || IsChild(hwnd, fg);
+    }
+
+    public static bool IsWindowAbove(nint hwnd, nint otherHwnd)
+    {
+        if (hwnd == 0 || otherHwnd == 0 || hwnd == otherHwnd) return false;
+        nint current = GetWindow(otherHwnd, GW_HWNDPREV);
+        for (int i = 0; current != 0 && i < 64; i++, current = GetWindow(current, GW_HWNDPREV))
+        {
+            if (current == hwnd) return true;
+        }
+        return false;
     }
 
     public static bool IsWindowCloaked(nint hwnd)

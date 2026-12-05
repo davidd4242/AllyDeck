@@ -102,4 +102,6 @@ internal sealed class GamepadChordArbiter
         _pending = XInputButtons.None;
         _claimed = false;
     }
+
+    internal void ClearPendingNavigation() => _pending = XInputButtons.None;
 }

@@ -8,6 +8,11 @@ internal sealed class GamepadComboRecorder
     private readonly object _gate = new();
     private Recording? _recording;
 
+    internal bool IsActive
+    {
+        get { lock (_gate) return _recording is not null; }
+    }
+
     private sealed class Recording(object owner, string id, long deadline, Action<List<string>?> complete)
     {
         public object Owner { get; } = owner;
@@ -28,15 +33,30 @@ internal sealed class GamepadComboRecorder
         }
     }
 
-    internal bool Cancel(object owner, string? id = null)
+    internal bool Cancel(object owner, string? id = null, bool notify = false)
     {
+        Recording cancelled;
         lock (_gate)
         {
             if (_recording is not { } active || !ReferenceEquals(active.Owner, owner) ||
                 (id is not null && active.Id != id)) return false;
+            cancelled = active;
             _recording = null;
-            return true;
         }
+        if (notify) cancelled.Complete([]);
+        return true;
+    }
+
+    internal void CancelActive()
+    {
+        Recording? cancelled;
+        lock (_gate)
+        {
+            cancelled = _recording;
+            _recording = null;
+        }
+        // An empty capture clears the page's recorder. Null is reserved for timeouts.
+        cancelled?.Complete([]);
     }
 
     internal (bool WasRecording, bool Ended) Observe(XInputButtons buttons, bool connected, long now)

@@ -263,6 +263,48 @@ public sealed class ReviewV029Tests
     }
 
     [Fact]
+    public void Transferring_navigation_does_not_replay_the_held_console_chord()
+    {
+        var bindings = GamepadChordArbiter.ReadBindings(new AppSettings());
+        var arbiter = new GamepadChordArbiter();
+        var combo = XInputButtons.Back | XInputButtons.LeftShoulder;
+        Assert.Equal<GamepadCommand?>(GamepadCommand.Console, arbiter.Update(combo, XInputButtons.None, bindings, uiActive: false).Command);
+
+        arbiter.ClearPendingNavigation();
+        Assert.Null(arbiter.Update(combo, combo, bindings, uiActive: true).Command);
+        Assert.Equal(XInputButtons.None, arbiter.Update(XInputButtons.None, combo, bindings, uiActive: true).Released);
+        Assert.Equal<GamepadCommand?>(GamepadCommand.Console, arbiter.Update(combo, XInputButtons.None, bindings, uiActive: true).Command);
+    }
+
+    [Fact]
+    public void Opening_console_cancels_recording_and_releases_its_owner()
+    {
+        var recorder = new GamepadComboRecorder();
+        int completions = 0;
+        Assert.True(recorder.Begin(new object(), "widget", 0, buttons =>
+        {
+            Assert.NotNull(buttons);
+            Assert.Empty(buttons);
+            completions++;
+        }));
+        Assert.True(recorder.IsActive);
+
+        recorder.CancelActive();
+        Assert.False(recorder.IsActive);
+        Assert.Equal(1, completions);
+        Assert.Equal((false, false), recorder.Observe(XInputButtons.A, true, 1));
+        Assert.True(recorder.Begin(new object(), "console", 2, _ => { }));
+    }
+
+    [Fact]
+    public void Combining_xinput_sticks_accepts_the_full_negative_axis_range()
+    {
+        Assert.Equal(short.MinValue, XInputInterop.SelectDominantAxis(short.MaxValue, short.MinValue));
+        Assert.Equal(short.MinValue, XInputInterop.SelectDominantAxis(short.MinValue, 0));
+        Assert.Equal((short)100, XInputInterop.SelectDominantAxis(100, -100));
+    }
+
+    [Fact]
     public async Task Power_control_publishes_queued_disable_after_delayed_enable_completes()
     {
         var queue = new PowerControlQueue();

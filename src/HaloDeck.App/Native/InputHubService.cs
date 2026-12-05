@@ -49,7 +49,7 @@ public sealed class InputHubService : IDisposable
     private volatile GamepadChordArbiter.Binding[] _gamepadBindings = [];
     private volatile bool _suppressNavigationUntilRelease;
     private volatile bool _gameBarNavigationActive;
-    private volatile bool _resetGamepadNavigation;
+    private int _resetGamepadNavigation;
     private readonly GamepadComboRecorder _comboRecorder = new();
     private volatile bool _recordingBackButtonGamepad;
     private volatile bool _recordBackWaitRelease;
@@ -61,7 +61,8 @@ public sealed class InputHubService : IDisposable
     private volatile bool _recordingGyroTrigger;
     private volatile bool _learningQamKey;
     private long _lastLearnCaptureTickMs;
-    private volatile string? _activeUiTarget;
+    private sealed record UiRoute(string Target, nint ForegroundHwnd);
+    private volatile UiRoute? _activeUiRoute;
     private volatile bool _gamepadMouseModeEnabled;
     private volatile GamepadInputSnapshot _latestGamepadSnapshot = GamepadInputSnapshot.Empty;
     private bool _mouseLeftHeld;
@@ -102,7 +103,7 @@ public sealed class InputHubService : IDisposable
     public event Action? CycleOsdRequested;
     public event Action? ToggleMouseModeRequested;
     public event Action<bool>? ToggleOnScreenKeyboardRequested;
-    public event Action<string>? UiGamepadAction;
+    public event Action<string, string>? UiGamepadAction;
     public event Action<int>? GamepadCountChanged;
     public event Action<List<ushort>>? BackButtonGamepadRecorded;
     public event Action<uint, uint>? QamKeyCaptured;
@@ -120,41 +121,39 @@ public sealed class InputHubService : IDisposable
             if (!value) ReleaseHeldMouseButtons();
         }
     }
-    public string? ActiveUiTarget
+    public string? ActiveUiTarget => _activeUiRoute?.Target;
+    public bool IsUiActive => _activeUiRoute is not null;
+    public bool IsGameBarNavigationActive => _gameBarNavigationActive;
+    public bool IsGamepadComboRecordingActive => _comboRecorder.IsActive;
+    internal bool IsBackButtonGamepadRecordingActive => _recordingBackButtonGamepad;
+    internal bool IsNavigationWaitingForRelease => _suppressNavigationUntilRelease || Volatile.Read(ref _resetGamepadNavigation) != 0;
+    public string? ActiveGamepadTarget
     {
-        get => _activeUiTarget;
-        set
+        get
         {
-            bool wasActive = !string.IsNullOrEmpty(_activeUiTarget);
-            bool isNowActive = !string.IsNullOrEmpty(value);
-            _activeUiTarget = value;
-            if (isNowActive)
+            var route = _activeUiRoute;
+            // Foreground can change before the WPF dispatcher handles the WinEvent.
+            if (route is { Target: "console" } && route.ForegroundHwnd != Win32Interop.GetForegroundWindow())
             {
-                ReleaseHeldMouseButtons();
-                if (!wasActive)
-                {
-                    _directionRepeatAt.Clear();
-                    if (XInputInterop.HasAnyActiveInput(StickThreshold))
-                    {
-                        _suppressNavigationUntilRelease = true;
-                    }
-                }
+                return null;
             }
-            else if (wasActive)
-            {
-                _directionRepeatAt.Clear();
-                _suppressNavigationUntilRelease = true;
-            }
+            return route?.Target ?? (_gameBarNavigationActive ? "gamebar" : null);
         }
     }
-    public bool IsUiActive => !string.IsNullOrEmpty(_activeUiTarget);
-    public string? ActiveGamepadTarget => _activeUiTarget ?? (_gameBarNavigationActive ? "gamebar" : null);
+
+    internal void SetActiveUiTarget(string? target, nint foregroundHwnd)
+    {
+        var previous = _activeUiRoute;
+        if (previous?.Target == target && (target != "console" || previous?.ForegroundHwnd == foregroundHwnd)) return;
+        if (previous?.Target != target) SuppressUntilGamepadRelease();
+        _activeUiRoute = target is null ? null : new UiRoute(target, foregroundHwnd);
+    }
 
     public void SetGameBarNavigationActive(bool active)
     {
         if (_gameBarNavigationActive == active) return;
         _gameBarNavigationActive = active;
-        _resetGamepadNavigation = true;
+        if (_activeUiRoute is null) SuppressUntilGamepadRelease();
     }
     public GamepadInputSnapshot LatestGamepadSnapshot => _latestGamepadSnapshot;
 
@@ -172,11 +171,7 @@ public sealed class InputHubService : IDisposable
         }
     }
 
-    public void SuppressUntilGamepadRelease()
-    {
-        _suppressNavigationUntilRelease = true;
-        _directionRepeatAt.Clear();
-    }
+    public void SuppressUntilGamepadRelease() => Interlocked.Exchange(ref _resetGamepadNavigation, 1);
 
     public InputHubService(AppSettings settings)
     {
@@ -313,15 +308,17 @@ public sealed class InputHubService : IDisposable
     public bool BeginRecordGamepadCombo(object owner, string id, Action<List<string>?> complete)
         => _comboRecorder.Begin(owner, id, Environment.TickCount64, complete);
 
-    public void CancelRecordGamepadCombo(object owner, string? id = null)
+    public void CancelRecordGamepadCombo(object owner, string? id = null, bool notify = false)
     {
-        if (_comboRecorder.Cancel(owner, id)) _resetGamepadNavigation = true;
+        if (_comboRecorder.Cancel(owner, id, notify)) SuppressUntilGamepadRelease();
     }
+
+    internal void CancelActiveGamepadComboRecording() => _comboRecorder.CancelActive();
 
     private bool ObserveComboRecording(XInputButtons buttons, bool connected)
     {
         var update = _comboRecorder.Observe(buttons, connected, Environment.TickCount64);
-        if (update.Ended) _resetGamepadNavigation = true;
+        if (update.Ended) SuppressUntilGamepadRelease();
         return update.WasRecording;
     }
 
@@ -1245,7 +1242,7 @@ public sealed class InputHubService : IDisposable
                         GamepadCountChanged?.Invoke(count);
                     }
 
-                    var buttons = (XInputButtons)gamepad.wButtons;
+                    var buttons = (XInputButtons)gamepad.wButtons & XInputInterop.KnownButtonsMask;
 
                     if (ObserveComboRecording(buttons, connected: true))
                     {
@@ -1292,11 +1289,10 @@ public sealed class InputHubService : IDisposable
                         continue;
                     }
 
-                    if (_resetGamepadNavigation)
+                    if (Interlocked.Exchange(ref _resetGamepadNavigation, 0) != 0)
                     {
-                        _resetGamepadNavigation = false;
                         _suppressNavigationUntilRelease = true;
-                        _chords.Reset();
+                        _chords.ClearPendingNavigation();
                         _directionRepeatAt.Clear();
                         ReleaseHeldMouseButtons();
                     }
@@ -1306,8 +1302,8 @@ public sealed class InputHubService : IDisposable
                         diagX.Record(
                             Environment.TickCount64,
                             "XInputEx",
-                            $"wButtons=0x{(ushort)buttons:X4} Guide={(buttons.HasFlag(XInputButtons.Guide) ? 1 : 0)} LT={gamepad.bLeftTrigger} RT={gamepad.bRightTrigger}",
-                            $"{(ushort)buttons:X4}",
+                            $"wButtons=0x{gamepad.wButtons:X4} Guide={(buttons.HasFlag(XInputButtons.Guide) ? 1 : 0)} LT={gamepad.bLeftTrigger} RT={gamepad.bRightTrigger}",
+                            $"{gamepad.wButtons:X4}",
                             wouldTriggerQam: buttons.HasFlag(XInputButtons.Guide) && _settings.InterceptGuideMenuButton);
                     }
 
@@ -1330,8 +1326,8 @@ public sealed class InputHubService : IDisposable
                         _guideMenuGuard.Reset();
                     }
 
-                    bool uiActive = ActiveGamepadTarget is not null;
-                    var chord = _chords.Update(buttons, _prevButtons, _gamepadBindings, uiActive);
+                    string? target = ActiveGamepadTarget;
+                    var chord = _chords.Update(buttons, _prevButtons, _gamepadBindings, target is not null);
                     if (chord.Command is not null || (buttons & XInputButtons.Guide) != 0)
                     {
                         _suppressNavigationUntilRelease = true;
@@ -1357,40 +1353,41 @@ public sealed class InputHubService : IDisposable
 
                     // 3. When HaloDeck UI is active, translate buttons + sticks to UI navigation;
                     //    otherwise if Desktop Mouse Mode is enabled, drive pointer/wheel/clicks.
-                    if (uiActive && !_suppressNavigationUntilRelease && !_recordingGyroTrigger)
+                    bool navigationReady = !IsNavigationWaitingForRelease && !_recordingGyroTrigger;
+                    if (target is not null && navigationReady)
                     {
                         var pressed = (buttons & ~_prevButtons & ~chord.Deferred) | chord.Released;
-                        DispatchButtonAction(pressed, XInputButtons.A, "A");
-                        DispatchButtonAction(pressed, XInputButtons.B, "B");
-                        DispatchButtonAction(pressed, XInputButtons.X, "X");
-                        DispatchButtonAction(pressed, XInputButtons.Y, "Y");
-                        DispatchButtonAction(pressed, XInputButtons.LeftShoulder, "LB");
-                        DispatchButtonAction(pressed, XInputButtons.RightShoulder, "RB");
-                        DispatchButtonAction(pressed, XInputButtons.Start, "START");
+                        DispatchButtonAction(pressed, XInputButtons.A, "A", target);
+                        DispatchButtonAction(pressed, XInputButtons.B, "B", target);
+                        DispatchButtonAction(pressed, XInputButtons.X, "X", target);
+                        DispatchButtonAction(pressed, XInputButtons.Y, "Y", target);
+                        DispatchButtonAction(pressed, XInputButtons.LeftShoulder, "LB", target);
+                        DispatchButtonAction(pressed, XInputButtons.RightShoulder, "RB", target);
+                        DispatchButtonAction(pressed, XInputButtons.Start, "START", target);
 
                         var now = DateTime.UtcNow;
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadUp, "UP");
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadUp, "UP", target);
                         HandleDirectionalRepeat("UP",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadUp) || gamepad.sThumbLY > StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadUp),
-                            now);
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadDown, "DOWN");
+                            now, target);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadDown, "DOWN", target);
                         HandleDirectionalRepeat("DOWN",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadDown) || gamepad.sThumbLY < -StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadDown),
-                            now);
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadLeft, "LEFT");
+                            now, target);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadLeft, "LEFT", target);
                         HandleDirectionalRepeat("LEFT",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadLeft) || gamepad.sThumbLX < -StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadLeft),
-                            now);
-                        DispatchButtonAction(chord.Released, XInputButtons.DPadRight, "RIGHT");
+                            now, target);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadRight, "RIGHT", target);
                         HandleDirectionalRepeat("RIGHT",
                             (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadRight) || gamepad.sThumbLX > StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadRight),
-                            now);
+                            now, target);
                     }
-                    else if (!uiActive && _gamepadMouseModeEnabled && !_suppressNavigationUntilRelease && !_recordingGyroTrigger)
+                    else if (target is null && _gamepadMouseModeEnabled && navigationReady)
                     {
                         ProcessDesktopMouseTick(gamepad, buttons);
                     }
@@ -1450,15 +1447,15 @@ public sealed class InputHubService : IDisposable
         return codes;
     }
 
-    private void DispatchButtonAction(XInputButtons newlyPressed, XInputButtons flag, string actionName)
+    private void DispatchButtonAction(XInputButtons newlyPressed, XInputButtons flag, string actionName, string target)
     {
         if (newlyPressed.HasFlag(flag))
         {
-            UiGamepadAction?.Invoke(actionName);
+            UiGamepadAction?.Invoke(actionName, target);
         }
     }
 
-    private void HandleDirectionalRepeat(string direction, bool isHeld, bool wasDpadHeld, DateTime now)
+    private void HandleDirectionalRepeat(string direction, bool isHeld, bool wasDpadHeld, DateTime now, string target)
     {
         if (!isHeld)
         {
@@ -1469,12 +1466,12 @@ public sealed class InputHubService : IDisposable
         if (!_directionRepeatAt.TryGetValue(direction, out var nextAt))
         {
             _directionRepeatAt[direction] = now.AddMilliseconds(InitialRepeatMs);
-            UiGamepadAction?.Invoke(direction);
+            UiGamepadAction?.Invoke(direction, target);
         }
         else if (now >= nextAt || (!wasDpadHeld && nextAt > now.AddMilliseconds(InitialRepeatMs)))
         {
             _directionRepeatAt[direction] = now.AddMilliseconds(RepeatIntervalMs);
-            UiGamepadAction?.Invoke(direction);
+            UiGamepadAction?.Invoke(direction, target);
         }
     }
 

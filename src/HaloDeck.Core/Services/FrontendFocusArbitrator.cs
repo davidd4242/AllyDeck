@@ -7,6 +7,7 @@ namespace HaloDeck.Core.Services;
 public static class FrontendFocusArbitrator
 {
     public const double SummonFocusGraceMs = 450.0;
+    public const int ConsoleFocusRetryWindowMs = 1000;
     public const long RecentGamepadCloseWindowMs = 350;
     public const int MaxCloseReleaseWaitMs = 2500;
     public const int PostReleaseDrainMs = 160;
@@ -31,7 +32,8 @@ public static class FrontendFocusArbitrator
         bool mainActiveOrForeground,
         bool desktopHasNoForeground,
         bool qamFocusBlockedByElevation = false,
-        bool tabTipVisible = false)
+        bool tabTipVisible = false,
+        bool consoleAboveXboxShellAfterSummon = false)
     {
         if (tabTipVisible)
         {
@@ -43,13 +45,29 @@ public static class FrontendFocusArbitrator
             return "qam";
         }
 
-        if (mainVisible && (mainActiveOrForeground || desktopHasNoForeground))
+        if (mainVisible && (mainActiveOrForeground || desktopHasNoForeground || consoleAboveXboxShellAfterSummon))
         {
             return "console";
         }
 
         return null;
     }
+
+    public static bool CanRaiseConsoleOverXboxShell(
+        bool xboxShellForeground,
+        bool withinSummonWindow,
+        bool sameShellAsCurrentFallback)
+        => xboxShellForeground && (withinSummonWindow || sameShellAsCurrentFallback);
+
+    public static bool ShouldRetryConsoleForeground(
+        bool withinSummonWindow,
+        bool mainFocused,
+        bool tabTipVisible,
+        bool xboxShellOrGameBarForeground,
+        bool originalForegroundUnchanged,
+        bool consolePreviouslyTookFocus)
+        => withinSummonWindow && !mainFocused && !tabTipVisible &&
+           (xboxShellOrGameBarForeground || (originalForegroundUnchanged && !consolePreviouslyTookFocus));
 
     public static bool ShouldReassertQamForeground(
         bool qamInteractiveVisible,

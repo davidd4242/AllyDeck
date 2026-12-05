@@ -47,6 +47,7 @@ public partial class MainWindow : Window
             Win32Interop.EnableRoundedCorners(hwnd);
             ApplyBackdrop(_bridge.CurrentWindowBackdrop, UiThemeCatalog.IsLight(_bridge.Settings.UiTheme));
             await EnsureInitializedOffscreenForVerifyAsync();
+            if (IsVisible && Win32Interop.IsWindowOrChildForeground(hwnd)) ConsoleWebView.Focus();
         };
     }
 

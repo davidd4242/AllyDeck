@@ -8,6 +8,7 @@ using System.Windows.Threading;
 using HaloDeck.App.Bridge;
 using HaloDeck.App.Bridge.GameBar;
 using HaloDeck.App.Native;
+using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.Core.Components;
 using HaloDeck.Core.Config;
 using HaloDeck.Core.Discovery;
@@ -50,6 +51,12 @@ public partial class App : System.Windows.Application
     private nint _lastExternalForegroundHwnd;
     private int _consoleCloseVersion;
     private bool _isConsoleClosingShieldActive;
+    private long _consoleFocusRetryUntil;
+    private nint _consoleSummonForeground;
+    private nint _consoleFallbackForeground;
+    private bool _consoleSummonHadFocus;
+    private bool _consoleRaisedTopmost;
+    private bool _loggedUiTarget;
     private bool _mainWasParkedOffscreen;
     private double _savedMainLeft;
     private double _savedMainTop;
@@ -621,6 +628,7 @@ public partial class App : System.Windows.Application
             UpdateUiActiveFlag();
             ScheduleOverlayTopmostBurst(forceReband: true);
         };
+        _mainWindow.StateChanged += (_, _) => UpdateUiActiveFlag();
         _qamWindow.Activated += (_, _) => UpdateUiActiveFlag();
         _qamWindow.Deactivated += (_, _) =>
         {
@@ -634,9 +642,11 @@ public partial class App : System.Windows.Application
         };
     }
 
-    private void CaptureExternalForegroundWindow()
+    private bool IsConsoleInteractive => _mainWindow is { IsVisible: true, WindowState: not WindowState.Minimized } &&
+                                         !_isConsoleClosingShieldActive;
+
+    private void CaptureExternalForegroundWindow(nint fg)
     {
-        var fg = Win32Interop.GetForegroundWindow();
         if (fg == 0 || !Win32Interop.IsWindow(fg)) return;
 
         Win32Interop.GetWindowThreadProcessId(fg, out uint fgPid);
@@ -659,8 +669,9 @@ public partial class App : System.Windows.Application
 
     private void ToggleMainConsole()
     {
-        if (_mainWindow is { IsVisible: true } && !_isConsoleClosingShieldActive &&
-            (_mainWindow.IsActive || Win32Interop.IsWindowOrChildForeground(new WindowInteropHelper(_mainWindow).Handle)))
+        if (IsConsoleInteractive && _mainWindow is { } window &&
+            (_inputHub?.ActiveGamepadTarget == "console" ||
+             Win32Interop.IsWindowOrChildForeground(new WindowInteropHelper(window).Handle)))
         {
             HideMainConsoleAndRestoreGame();
             return;
@@ -672,13 +683,18 @@ public partial class App : System.Windows.Application
     {
         if (_mainWindow is null) return;
         ++_consoleCloseVersion;
+        EndConsoleSummon();
         _isConsoleClosingShieldActive = false;
         RestoreMainBoundsIfParked();
         _mainWindow.Opacity = 1.0;
         _mainWindow.IsHitTestVisible = true;
+        bool comboRecordingWasActive = _inputHub?.IsGamepadComboRecordingActive == true;
         _inputHub?.SuppressUntilGamepadRelease();
+        _inputHub?.CancelActiveGamepadComboRecording();
+        BridgeLog.Write($"Console summon comboRecordingWasActive={comboRecordingWasActive}");
 
-        CaptureExternalForegroundWindow();
+        nint originalForeground = Win32Interop.GetForegroundWindow();
+        CaptureExternalForegroundWindow(originalForeground);
         if ((_lastExternalForegroundHwnd == 0 || !Win32Interop.IsWindow(_lastExternalForegroundHwnd)) &&
             _qamWindow is { PreviousForegroundHwnd: not 0 } &&
             Win32Interop.IsWindow(_qamWindow.PreviousForegroundHwnd))
@@ -687,7 +703,6 @@ public partial class App : System.Windows.Application
         }
 
         _qamWindow?.HideWithoutRestoringGame(restoreController: false);
-        _bridge?.MuteActiveGameControllerInput(_lastExternalForegroundHwnd);
 
         if (!_mainWindow.IsVisible)
         {
@@ -697,11 +712,147 @@ public partial class App : System.Windows.Application
         {
             _mainWindow.WindowState = WindowState.Normal;
         }
-        _mainWindow.Activate();
-        var mainHwnd = new WindowInteropHelper(_mainWindow).Handle;
-        Win32Interop.ForceForegroundWindow(mainHwnd, makeTopmost: false);
-        _mainWindow.ConsoleWebView.Focus();
-        UpdateUiActiveFlag();
+        _consoleSummonForeground = originalForeground;
+        _consoleFocusRetryUntil = Environment.TickCount64 + FrontendFocusArbitrator.ConsoleFocusRetryWindowMs;
+        ActivateMainConsole(_mainWindow, retry: false);
+        UpdateUiActiveFlag(logEvenIfUnchanged: true);
+    }
+
+    private void ActivateMainConsole(MainWindow window, bool retry)
+    {
+        window.Activate();
+        nint hwnd = new WindowInteropHelper(window).Handle;
+        bool foregroundAcquired = Win32Interop.TryActivateWindow(hwnd);
+        bool webViewFocused = foregroundAcquired && window.ConsoleWebView.Focus();
+        var foregroundKind = GetConsoleForegroundKind(Win32Interop.GetForegroundWindow());
+        BridgeLog.Write($"Console activation retry={retry} foregroundAcquired={foregroundAcquired} webViewFocused={webViewFocused} " +
+            $"xboxShellForeground={foregroundKind == ConsoleForegroundKind.XboxShell} gameBarForeground={foregroundKind == ConsoleForegroundKind.GameBar}");
+    }
+
+    private void RetryConsoleForeground()
+    {
+        if (_consoleFocusRetryUntil == 0 || !IsConsoleInteractive || _qamWindow is { IsInteractiveVisible: true }) return;
+
+        var window = _mainWindow!;
+        nint fg = Win32Interop.GetForegroundWindow();
+        nint hwnd = new WindowInteropHelper(window).Handle;
+        if (FrontendFocusArbitrator.ShouldRetryConsoleForeground(
+                Environment.TickCount64 < _consoleFocusRetryUntil,
+                fg == hwnd || Win32Interop.IsChild(hwnd, fg),
+                HandheldToolboxService.ShouldCloseFromHookSnapshotFast(),
+                GetConsoleForegroundKind(fg) != ConsoleForegroundKind.Other,
+                fg == _consoleSummonForeground,
+                _consoleSummonHadFocus))
+        {
+            ActivateMainConsole(window, retry: true);
+            UpdateUiActiveFlag();
+        }
+    }
+
+    private enum ConsoleForegroundKind { Other, XboxShell, GameBar }
+
+    private static ConsoleForegroundKind GetConsoleForegroundKind(nint hwnd)
+    {
+        if (hwnd == 0) return ConsoleForegroundKind.Other;
+        Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid == 0 || pid > int.MaxValue || pid == (uint)Environment.ProcessId) return ConsoleForegroundKind.Other;
+
+        string? processName = TryGetProcessName((int)pid);
+        if (string.Equals(processName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+        {
+            processName = TryGetProcessName(Win32WindowEnumerator.FindUwpCorePid(hwnd, (int)pid));
+        }
+
+        return processName?.ToUpperInvariant() switch
+        {
+            "XBOXAPP" or "XBOXPCAPP" or "XBOXPCAPPFT" => ConsoleForegroundKind.XboxShell,
+            "GAMEBAR" or "GAMEBARFTSERVER" or "XBOXGAMEBARWIDGETS" or "ALLYDECK.GAMEBARWIDGET" => ConsoleForegroundKind.GameBar,
+            _ => ConsoleForegroundKind.Other
+        };
+    }
+
+    private static string? TryGetProcessName(int pid)
+    {
+        if (pid <= 0) return null;
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.ProcessName;
+        }
+        catch (InvalidOperationException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return null; }
+    }
+
+    private void RaiseConsoleForShell()
+    {
+        if (_mainWindow is not { Topmost: false } window) return;
+        _consoleRaisedTopmost = true;
+        window.Topmost = true;
+    }
+
+    private void LowerConsoleAfterShell()
+    {
+        if (!_consoleRaisedTopmost || _mainWindow is null) return;
+        _consoleRaisedTopmost = false;
+        _mainWindow.Topmost = false;
+    }
+
+    private void EndConsoleSummon()
+    {
+        _consoleFocusRetryUntil = 0;
+        _consoleSummonForeground = 0;
+        _consoleFallbackForeground = 0;
+        _consoleSummonHadFocus = false;
+        LowerConsoleAfterShell();
+    }
+
+    private bool UpdateConsoleShellFallback(nint fg, nint mainHwnd, bool mainFocused, bool qamInteractive, bool tabTipVisible)
+    {
+        if (_consoleFocusRetryUntil == 0) return false;
+        bool withinSummonWindow = Environment.TickCount64 < _consoleFocusRetryUntil;
+        if (mainHwnd == 0 || qamInteractive)
+        {
+            EndConsoleSummon();
+            return false;
+        }
+        if (mainFocused)
+        {
+            _consoleSummonHadFocus = true;
+            _consoleFallbackForeground = 0;
+            LowerConsoleAfterShell();
+            if (!withinSummonWindow) EndConsoleSummon();
+            return false;
+        }
+        if (fg == 0) return false;
+        if (tabTipVisible)
+        {
+            Win32Interop.GetWindowThreadProcessId(fg, out uint pid);
+            if (fg != _consoleFallbackForeground && IsTouchKeyboardForegroundWindow(fg, pid)) return false;
+        }
+
+        var kind = GetConsoleForegroundKind(fg);
+        if (FrontendFocusArbitrator.CanRaiseConsoleOverXboxShell(
+                kind == ConsoleForegroundKind.XboxShell, withinSummonWindow, fg == _consoleFallbackForeground))
+        {
+            // Keep navigation only while the explicitly opened console is still in front of this shell window.
+            if (withinSummonWindow) RaiseConsoleForShell();
+            if (Win32Interop.IsWindowVisible(mainHwnd) && !Win32Interop.IsWindowCloaked(mainHwnd) &&
+                Win32Interop.IsWindowAbove(mainHwnd, fg))
+            {
+                _consoleFallbackForeground = fg;
+                return true;
+            }
+        }
+
+        _consoleFallbackForeground = 0;
+        LowerConsoleAfterShell();
+        if (!withinSummonWindow || (kind == ConsoleForegroundKind.Other &&
+            (fg != _consoleSummonForeground || _consoleSummonHadFocus)))
+        {
+            EndConsoleSummon();
+        }
+        return false;
     }
 
     private void HideMainConsoleAndRestoreGame()
@@ -716,7 +867,9 @@ public partial class App : System.Windows.Application
         if (_mainWindow is null || !_mainWindow.IsVisible || _isConsoleClosingShieldActive) return;
 
         int ver = ++_consoleCloseVersion;
+        EndConsoleSummon();
         _inputHub?.SuppressUntilGamepadRelease();
+        _bridge?.CancelGamepadComboRecordingForWebView("console");
         var holdCheck = isButtonHeldOverride ?? (() =>
             XInputInterop.HasAnyActiveButtonOrTrigger() ||
             (Win32Interop.GetAsyncKeyState(0x1B /* VK_ESCAPE */) & 0x8000) != 0);
@@ -769,6 +922,9 @@ public partial class App : System.Windows.Application
             if (ver != _consoleCloseVersion) return;
         }
 
+        nint closingHwnd = new WindowInteropHelper(_mainWindow).Handle;
+        bool shouldRestoreForeground = Win32Interop.IsWindowOrChildForeground(closingHwnd) ||
+                                       Win32Interop.GetForegroundWindow() == 0;
         _isConsoleClosingShieldActive = false;
         _mainWindow.Opacity = 1.0;
         _mainWindow.IsHitTestVisible = true;
@@ -776,7 +932,7 @@ public partial class App : System.Windows.Application
         RestoreMainBoundsIfParked();
         _bridge?.RestoreMutedGameControllerInput();
 
-        if (_lastExternalForegroundHwnd != 0 && Win32Interop.IsWindow(_lastExternalForegroundHwnd))
+        if (shouldRestoreForeground && _lastExternalForegroundHwnd != 0 && Win32Interop.IsWindow(_lastExternalForegroundHwnd))
         {
             Win32Interop.RestoreWindowFocusIfValid(_lastExternalForegroundHwnd);
         }
@@ -947,7 +1103,7 @@ public partial class App : System.Windows.Application
 
     private void OnTopmostGuardTick(object? sender, EventArgs e)
     {
-        bool interactiveUiOpen = (_mainWindow is { IsVisible: true } && !_isConsoleClosingShieldActive) ||
+        bool interactiveUiOpen = IsConsoleInteractive ||
                                  (_qamWindow is { IsInteractiveVisible: true }) ||
                                  (_inputHub?.IsUiActive == true);
         if (!interactiveUiOpen)
@@ -961,6 +1117,7 @@ public partial class App : System.Windows.Application
             EnforceOverlayZOrder(forceReband: false);
         }
         UpdateUiActiveFlag();
+        RetryConsoleForeground();
     }
 
     private void OnSystemWinEvent(
@@ -981,7 +1138,7 @@ public partial class App : System.Windows.Application
         });
     }
 
-    private void UpdateUiActiveFlag()
+    private void UpdateUiActiveFlag(bool logEvenIfUnchanged = false)
     {
         if (_inputHub is null) return;
         nint fg = Win32Interop.GetForegroundWindow();
@@ -1001,12 +1158,12 @@ public partial class App : System.Windows.Application
             }
         }
 
-        bool mainVisible = _mainWindow is { IsVisible: true } && !_isConsoleClosingShieldActive;
+        bool mainVisible = IsConsoleInteractive;
         nint mainHwnd = mainVisible ? new WindowInteropHelper(_mainWindow!).Handle : 0;
-        bool mainFocused = mainVisible &&
-                           (_mainWindow!.IsActive || Win32Interop.IsWindowOrChildForeground(mainHwnd));
+        bool mainFocused = mainHwnd != 0 && fg != 0 && (fg == mainHwnd || Win32Interop.IsChild(mainHwnd, fg));
 
         bool tabTipVisible = HandheldToolboxService.ShouldCloseFromHookSnapshotFast();
+        bool consoleShellFallback = UpdateConsoleShellFallback(fg, mainHwnd, mainFocused, qamInteractive, tabTipVisible);
 
         string? nextTarget = FrontendFocusArbitrator.ResolveActiveUiTarget(
             qamInteractive,
@@ -1015,15 +1172,40 @@ public partial class App : System.Windows.Application
             mainFocused,
             desktopHasNoForeground,
             qamFocusBlockedByElevation,
-            tabTipVisible: tabTipVisible);
+            tabTipVisible: tabTipVisible,
+            consoleAboveXboxShellAfterSummon: consoleShellFallback);
 
-        _inputHub.ActiveUiTarget = nextTarget;
-
-        if (nextTarget is not null || (tabTipVisible && (qamInteractive || mainVisible)))
+        string? previousTarget = _inputHub.ActiveUiTarget;
+        bool comboRecordingActive = _inputHub.IsGamepadComboRecordingActive;
+        _inputHub.SetActiveUiTarget(nextTarget, fg);
+        if (previousTarget != nextTarget && previousTarget is not null)
         {
-            nint targetGameHwnd = qamInteractive && _qamWindow is { PreviousForegroundHwnd: not 0 }
+            _bridge?.CancelGamepadComboRecordingForWebView(previousTarget);
+        }
+        if (!_loggedUiTarget || previousTarget != nextTarget || logEvenIfUnchanged)
+        {
+            _loggedUiTarget = true;
+            BridgeLog.Write($"ActiveUiTarget {previousTarget ?? "none"} -> {nextTarget ?? "none"} " +
+                $"qamInteractive={qamInteractive} qamFocused={qamFocused} qamFocusBlockedByElevation={qamFocusBlockedByElevation} " +
+                $"mainVisible={mainVisible} mainFocused={mainFocused} desktopHasNoForeground={desktopHasNoForeground} " +
+                $"tabTipVisible={tabTipVisible} comboRecordingActive={comboRecordingActive} " +
+                $"backButtonRecordingActive={_inputHub.IsBackButtonGamepadRecordingActive} gyroRecordingActive={_inputHub.IsRecordingGyroTrigger} " +
+                $"gameBarNavigationActive={_inputHub.IsGameBarNavigationActive} consoleShellFallback={consoleShellFallback} " +
+                $"consoleClosingShield={_isConsoleClosingShieldActive} waitingForRelease={_inputHub.IsNavigationWaitingForRelease} " +
+                $"controllers={_inputHub.ConnectedControllerCount}");
+        }
+
+        if (nextTarget == "qam" || (tabTipVisible && qamInteractive))
+        {
+            nint targetGameHwnd = _qamWindow is { PreviousForegroundHwnd: not 0 }
                 ? _qamWindow.PreviousForegroundHwnd
                 : _lastExternalForegroundHwnd;
+            _bridge?.MuteActiveGameControllerInput(targetGameHwnd);
+        }
+        else if (nextTarget == "console" && mainFocused && Win32Interop.IsWindowOrChildForeground(mainHwnd))
+        {
+            nint targetGameHwnd = GetConsoleForegroundKind(_lastExternalForegroundHwnd) == ConsoleForegroundKind.Other
+                ? _lastExternalForegroundHwnd : 0;
             _bridge?.MuteActiveGameControllerInput(targetGameHwnd);
         }
         else if (_qamWindow is not { IsClosingShieldActive: true } && !_isConsoleClosingShieldActive)

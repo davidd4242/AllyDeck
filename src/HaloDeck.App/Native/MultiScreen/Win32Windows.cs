@@ -212,7 +212,7 @@ internal sealed class Win32WindowEnumerator
         return new RawWindow(cand, pid, exe, uwp);
     }
 
-    private static int FindUwpCorePid(nint frame, int framePid)
+    internal static int FindUwpCorePid(nint frame, int framePid)
     {
         int found = 0;
         EnumWindowsProc proc = (c, _) =>
