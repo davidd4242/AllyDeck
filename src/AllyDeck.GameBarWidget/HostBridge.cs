@@ -44,9 +44,11 @@ namespace AllyDeck.GameBarWidget
         /// <summary>连接状态变化：true = 已连接，false = 已断开 / 正在启动。可能在后台线程触发。</summary>
         public static event EventHandler<bool> ConnectionChanged;
 
-        public static bool IsConnected
+        public static bool IsConnected => CurrentConnection != null;
+
+        public static AppServiceConnection CurrentConnection
         {
-            get { lock (Gate) { return _connection != null; } }
+            get { lock (Gate) { return _connection; } }
         }
 
         private static TaskCompletionSource<AppServiceConnection> NewTcs()
@@ -74,7 +76,7 @@ namespace AllyDeck.GameBarWidget
             var deferral = taskInstance.GetDeferral();
             taskInstance.Canceled += (sender, reason) => Disconnect(connection, "task canceled: " + reason);
             connection.ServiceClosed += (sender, e) => Disconnect(connection, "service closed: " + e.Status);
-            connection.RequestReceived += OnRequestReceived;
+            connection.RequestReceived += (_, args) => OnRequestReceived(connection, args);
 
             TaskCompletionSource<AppServiceConnection> tcs;
             BackgroundTaskDeferral oldDeferral;
@@ -134,7 +136,7 @@ namespace AllyDeck.GameBarWidget
                 if (!string.IsNullOrEmpty(json))
                 {
                     var handler = HostMessage;
-                    if (handler != null) handler(null, json);
+                    if (handler != null) handler(sender, json);
                 }
                 await args.Request.SendResponseAsync(new ValueSet { { JsonKey, "{\"ok\":true}" } });
             }
@@ -170,18 +172,18 @@ namespace AllyDeck.GameBarWidget
         }
 
         /// <summary>发控制消息（例如小组件可见性），未连接时直接忽略，不会拉起 HaloDeck。</summary>
-        public static async void SendControlIfConnected(string json)
+        public static async void SendControlIfConnected(AppServiceConnection connection, string json)
         {
-            AppServiceConnection connection;
-            lock (Gate) { connection = _connection; }
-            if (connection == null) return;
+            if (connection == null || !ReferenceEquals(connection, CurrentConnection)) return;
             try
             {
-                await connection.SendMessageAsync(new ValueSet { { JsonKey, json } });
+                AppServiceResponse response = await connection.SendMessageAsync(new ValueSet { { JsonKey, json } });
+                if (response.Status != AppServiceResponseStatus.Success)
+                    WidgetLog.Write("gamepad: control status=" + response.Status);
             }
-            catch (Exception ex)
+            catch
             {
-                WidgetLog.Write("control message failed: " + ex.Message);
+                WidgetLog.Write("gamepad: controlFailed=True");
             }
         }
 

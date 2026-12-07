@@ -110,17 +110,19 @@ public partial class QamWindow : Window
         Win32Interop.ApplyFocusableTopmostOverlayStyle(hwnd);
         if (forceReband || Win32Interop.HasVisibleWindowAbove(hwnd, allowedAboveHwnd: hudHwnd))
         {
-            Win32Interop.RaiseTopmostNoActivate(hwnd, forceReband, allowedAboveHwnd: hudHwnd);
+            Win32Interop.RaiseTopmostNoActivate(hwnd, "QamWindow.EnsureTopmostAboveGame.ZOrder", forceReband);
         }
 
+        nint foreground = Win32Interop.GetForegroundWindow();
         if (FrontendFocusArbitrator.ShouldReassertQamForeground(
                 IsInteractiveVisible,
                 (DateTime.UtcNow - _shownAtUtc).TotalMilliseconds,
-                Win32Interop.GetForegroundWindow(),
-                Win32Interop.IsWindowOrChildForeground(hwnd)))
+                foreground,
+                Win32Interop.IsWindowOrChildForeground(hwnd),
+                gameBarOpen: ForegroundGuard.IsGameBarOpen(foreground)))
         {
-            Win32Interop.ForceForegroundOverlay(hwnd);
-            QamWebView.Focus();
+            if (Win32Interop.ForceForegroundOverlay(hwnd, "QamWindow.EnsureTopmostAboveGame.Reassert") &&
+                ForegroundGuard.TryAllow("QamWindow.EnsureTopmostAboveGame.Focus")) QamWebView.Focus();
         }
     }
 
@@ -137,6 +139,7 @@ public partial class QamWindow : Window
 
     public async Task ShowOverlayAsync()
     {
+        if (!ForegroundGuard.TryAllow("QamWindow.ShowOverlayAsync.Show")) return;
         int ver = ++_transitionVersion;
         _isClosingShieldActive = false;
         Opacity = 1.0;
@@ -148,7 +151,7 @@ public partial class QamWindow : Window
             : 0;
         var selfQam = new WindowInteropHelper(this).Handle;
 
-        if (fg != 0 && fg != selfMain && fg != selfQam)
+        if (fg != 0 && fg != selfMain && fg != selfQam && ForegroundGuard.Classify(fg) != ForegroundOwner.GameBar)
         {
             Win32Interop.GetWindowThreadProcessId(fg, out uint fgPid);
             if (fgPid != (uint)Environment.ProcessId)
@@ -162,21 +165,34 @@ public partial class QamWindow : Window
         _bridge.MuteActiveGameControllerInput(_previousForegroundHwnd);
 
         PositionOnRightEdge();
+        if (!ForegroundGuard.TryAllow("QamWindow.ShowOverlayAsync.TopmostAndShow"))
+        {
+            _bridge.RestoreMutedGameControllerInput();
+            return;
+        }
         Topmost = true;
         Show();
-        Activate();
+        if (ForegroundGuard.TryAllow("QamWindow.ShowOverlayAsync.Activate")) Activate();
 
         var qamHwnd = new WindowInteropHelper(this).Handle;
         Win32Interop.ApplyFocusableTopmostOverlayStyle(qamHwnd);
-        Win32Interop.ForceForegroundOverlay(qamHwnd);
+        Win32Interop.ForceForegroundOverlay(qamHwnd, "QamWindow.ShowOverlayAsync.ForceForeground");
 
         await (_webViewInitTask ??= InitializeWebViewCoreAsync());
         if (!IsVisible || ver != _transitionVersion) return;
 
-        _shownAtUtc = DateTime.UtcNow;
-        Activate();
-        Win32Interop.ForceForegroundOverlay(qamHwnd);
-        QamWebView.Focus();
+        nint foreground = Win32Interop.GetForegroundWindow();
+        bool qamIsForeground = Win32Interop.IsWindowOrChildForeground(qamHwnd);
+        bool gameBarOpen = ForegroundGuard.IsGameBarOpen(foreground);
+        if ((qamIsForeground && !gameBarOpen) ||
+            FrontendFocusArbitrator.ShouldReassertQamForeground(IsInteractiveVisible,
+                (DateTime.UtcNow - _shownAtUtc).TotalMilliseconds, foreground, qamIsForeground, gameBarOpen))
+        {
+            if (ForegroundGuard.TryAllow("QamWindow.ShowOverlayAsync.WebViewReady.Activate")) Activate();
+            Win32Interop.ForceForegroundOverlay(qamHwnd, "QamWindow.ShowOverlayAsync.WebViewReady.ForceForeground");
+            if (Win32Interop.IsWindowOrChildForeground(qamHwnd) &&
+                ForegroundGuard.TryAllow("QamWindow.ShowOverlayAsync.WebViewReady.Focus")) QamWebView.Focus();
+        }
         ClosingShieldChanged?.Invoke();
     }
 
@@ -272,7 +288,7 @@ public partial class QamWindow : Window
 
         if (_previousForegroundHwnd != 0 && Win32Interop.IsWindow(_previousForegroundHwnd))
         {
-            Win32Interop.RestoreWindowFocusIfValid(_previousForegroundHwnd);
+            Win32Interop.RestoreWindowFocusIfValid(_previousForegroundHwnd, "QamWindow.HideAndRestoreGameFocusAsync");
         }
         ClosingShieldChanged?.Invoke();
     }
@@ -299,12 +315,12 @@ public partial class QamWindow : Window
             int pxH = (int)Math.Round(screenHeight * ct.TransformToDevice.M22);
             Win32Interop.SetWindowPos(
                 hwnd,
-                Win32Interop.HWND_TOPMOST,
+                0,
                 pxX,
                 0,
                 pxW,
                 pxH,
-                Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_NOOWNERZORDER);
+                Win32Interop.SWP_NOZORDER | Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_NOOWNERZORDER);
         }
     }
 }

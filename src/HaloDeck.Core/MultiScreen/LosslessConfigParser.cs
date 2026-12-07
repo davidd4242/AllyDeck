@@ -1,3 +1,4 @@
+using System.Xml;
 using System.Xml.Linq;
 
 namespace HaloDeck.Core.MultiScreen;
@@ -11,70 +12,76 @@ public sealed record LosslessHotkey(
     ushort VirtualKey,
     string DisplayText)
 {
-    public static LosslessHotkey Default { get; } = new(true, true, false, false, 0x53, "Ctrl+Alt+S");
 }
 
-/// <summary>从 %LOCALAPPDATA%\Lossless Scaling\Settings.xml 只读解析出的摘要。</summary>
+/// <summary>从 Lossless Scaling Settings.xml 只读解析出的摘要。</summary>
 public sealed record LosslessSettingsInfo(
     LosslessHotkey Hotkey,
     string ProfileSummary,
     bool MultiDisplayMode,
     bool StartAsAdmin);
 
-/// <summary>Lossless Scaling Settings.xml 与窗口状态的纯逻辑解析（可单元测试，不依赖 Win32）。</summary>
+public enum LosslessConfigError { None, Missing, Unreadable, UnsupportedHotkey }
+
+public sealed record LosslessConfigResult(LosslessSettingsInfo? Settings, LosslessConfigError Error);
+
 public static class LosslessConfigParser
 {
-    public static LosslessSettingsInfo DefaultSettings { get; } = new(
-        LosslessHotkey.Default,
-        "",
-        false,
-        false);
-
-    public static LosslessSettingsInfo ParseSettingsXml(string? xml)
+    public static LosslessConfigResult ParseSettingsXml(string? xml)
     {
-        if (string.IsNullOrWhiteSpace(xml)) return DefaultSettings;
+        if (string.IsNullOrWhiteSpace(xml)) return new(null, LosslessConfigError.Unreadable);
         try
         {
-            var doc = XDocument.Parse(xml);
-            var root = doc.Root;
-            if (root is null) return DefaultSettings;
+            using var content = new StringReader(xml);
+            using var reader = XmlReader.Create(content, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+            var root = XDocument.Load(reader).Root;
+            if (root is null || root.Name != "Settings")
+                return new(null, LosslessConfigError.Unreadable);
 
-            string? key = root.Element("Hotkey")?.Value;
-            string? mods = root.Element("HotkeyModifierKeys")?.Value;
-            bool admin = ParseBool(root.Element("StartAsAdmin")?.Value);
+            var hotkey = ReadHotkey(root);
+            if (hotkey is null) return new(null, LosslessConfigError.UnsupportedHotkey);
 
-            var hotkey = ParseHotkey(key, mods);
             var profile = root.Element("GameProfiles")?.Element("Profile");
-            bool multiDisplay = ParseBool(profile?.Element("MultiDisplayMode")?.Value);
-            string summary = BuildProfileSummary(profile);
-
-            return new LosslessSettingsInfo(hotkey, summary, multiDisplay, admin);
+            return new(new LosslessSettingsInfo(hotkey, BuildProfileSummary(profile),
+                ParseBool(profile?.Element("MultiDisplayMode")?.Value),
+                ParseBool(root.Element("StartAsAdmin")?.Value)), LosslessConfigError.None);
         }
-        catch
+        catch (XmlException)
         {
-            return DefaultSettings;
+            return new(null, LosslessConfigError.Unreadable);
         }
     }
 
-    public static LosslessHotkey ParseHotkey(string? keyRaw, string? modifiersRaw)
+    public static LosslessHotkey? ReadHotkey(XElement root)
     {
-        string key = (keyRaw ?? "").Trim();
-        if (!TryParseVirtualKey(key, out ushort vk, out string keyLabel))
-        {
-            return LosslessHotkey.Default;
-        }
+        if (root.Name != "Settings") return null;
+        var keys = root.Elements("Hotkey").Take(2).ToArray();
+        var modifiers = root.Elements("HotkeyModifierKeys").Take(2).ToArray();
+        return keys.Length == 1 && modifiers.Length == 1 && !keys[0].HasElements && !modifiers[0].HasElements
+            ? ParseHotkey(keys[0].Value, modifiers[0].Value)
+            : null;
+    }
+
+    public static LosslessHotkey? ParseHotkey(string? keyRaw, string? modifiersRaw)
+    {
+        if (!TryParseVirtualKey(keyRaw ?? "", out ushort vk, out string keyLabel)) return null;
 
         bool ctrl = false, alt = false, shift = false, win = false;
         string mods = (modifiersRaw ?? "").Trim();
-        if (!string.IsNullOrEmpty(mods))
+        var tokens = mods.Split([' ', ',', '+', '|', ';'], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return null;
+        if (!mods.Equals("None", StringComparison.OrdinalIgnoreCase))
         {
-            foreach (string rawToken in mods.Split([' ', ',', '+', '|', ';'], StringSplitOptions.RemoveEmptyEntries))
+            foreach (string rawToken in tokens)
             {
-                string t = rawToken.Trim().ToLowerInvariant();
-                if (t is "control" or "ctrl") ctrl = true;
-                else if (t is "alt" or "menu") alt = true;
-                else if (t is "shift") shift = true;
-                else if (t is "win" or "windows" or "lwin" or "rwin") win = true;
+                switch (rawToken.ToLowerInvariant())
+                {
+                    case "control" or "ctrl": ctrl = true; break;
+                    case "alt" or "menu": alt = true; break;
+                    case "shift": shift = true; break;
+                    case "win" or "windows" or "lwin" or "rwin": win = true; break;
+                    default: return null;
+                }
             }
         }
 
@@ -134,23 +141,14 @@ public static class LosslessConfigParser
         return vk != 0;
     }
 
-    /// <summary>
-    /// 判断 Lossless Scaling 进程的顶层窗口是否为正在缩放的叠加层窗口（而非主设置界面）。
-    /// </summary>
-    public static bool IsScalingOverlayWindow(string? className, string? title, bool isVisible, int width, int height)
+    // null 表示窗口可能是未识别的缩放层。
+    public static bool? ClassifyScalingWindow(string? className, bool hasTitle, bool isVisible, int width, int height)
     {
-        if (!isVisible) return false;
-        if (width < 200 || height < 200) return false;
-        string cls = (className ?? "").Trim();
-        string t = (title ?? "").Trim();
-
-        if (cls.Equals("LosslessScaling", StringComparison.OrdinalIgnoreCase)) return true;
-        if (t.Equals("Lossless Scaling", StringComparison.OrdinalIgnoreCase)) return false;
-        if (cls.Contains("WinUIDesktopWin32WindowClass", StringComparison.OrdinalIgnoreCase)) return false;
-        if (cls.Contains("HwndWrapper", StringComparison.OrdinalIgnoreCase) && t.Contains("Lossless", StringComparison.OrdinalIgnoreCase)) return false;
-        if (cls.Contains("Tooltip", StringComparison.OrdinalIgnoreCase) || cls.Contains("Popup", StringComparison.OrdinalIgnoreCase)) return false;
-
-        return string.IsNullOrEmpty(t);
+        if (!isVisible || width < 200 || height < 200) return false;
+        string cls = className ?? "";
+        if (!hasTitle && cls.Equals("LosslessScaling", StringComparison.OrdinalIgnoreCase)) return true;
+        if (hasTitle || cls.Equals("WinUIDesktopWin32WindowClass", StringComparison.OrdinalIgnoreCase)) return false;
+        return null;
     }
 
     private static string BuildProfileSummary(XElement? profile)

@@ -20,8 +20,7 @@ public class MultiScreenWindowFilterTests
         IsVisible = true,
         Style = WindowFilter.WS_CAPTION,
         ExStyle = 0,
-        HasOwner = false,
-        IsCloaked = false
+        HasOwner = false
     };
 
     [Fact]
@@ -33,7 +32,7 @@ public class MultiScreenWindowFilterTests
         Assert.False(WindowFilter.IsEligible(Good() with { IsVisible = false }, SelfPid));
         Assert.False(WindowFilter.IsEligible(Good() with { ExStyle = WindowFilter.WS_EX_TOOLWINDOW }, SelfPid));
         Assert.False(WindowFilter.IsEligible(Good() with { HasOwner = true }, SelfPid));
-        Assert.False(WindowFilter.IsEligible(Good() with { IsCloaked = true }, SelfPid));
+        Assert.False(WindowFilter.IsEligible(Good() with { Cloak = WindowCloak.App }, SelfPid));
         Assert.False(WindowFilter.IsEligible(Good() with { Title = "   " }, SelfPid));
         Assert.False(WindowFilter.IsEligible(Good() with { Style = WindowFilter.WS_CHILD }, SelfPid));
         Assert.False(WindowFilter.IsEligible(Good() with { Handle = 0 }, SelfPid));
@@ -61,6 +60,92 @@ public class MultiScreenWindowFilterTests
         Assert.Equal("Discord.EXE", WindowFilter.NormalizeProcessName(" Discord.EXE "));
         Assert.Equal("x.exe", WindowFilter.NormalizeProcessName(@"C:\a\x.exe"));
         Assert.Equal("", WindowFilter.NormalizeProcessName(null));
+    }
+
+    [Theory]
+    [InlineData("XboxPcAppFT.exe", false, true)]
+    [InlineData("xboxpcappft.EXE", true, true)]
+    [InlineData("XboxPcApp.exe", true, true)]
+    [InlineData("XboxApp.exe", true, true)]
+    [InlineData("XboxPcApp.exe", false, false)]
+    [InlineData("XboxApp.exe", false, false)]
+    [InlineData("chrome.exe", true, false)]
+    public void Fse_shell_is_skipped_without_excluding_the_windowed_xbox_client(string process, bool full, bool shell)
+    {
+        var window = Good() with
+        {
+            ProcessName = process,
+            IsFseShell = WindowFilter.GetFseShellSource(process, 0, full) != FseSessionSource.None
+        };
+        Assert.Equal(shell, window.IsFseShell);
+        Assert.Equal(!shell, WindowFilter.IsEligible(window, SelfPid, fseActive: true));
+    }
+
+    [Theory]
+    [InlineData("XboxPcAppFT.exe", WindowFilter.WS_CAPTION | WindowFilter.WS_MINIMIZE, false, FseSessionSource.Ft)]
+    [InlineData("XboxPcApp.exe", 0u, true, FseSessionSource.FullscreenShell)]
+    [InlineData("XboxApp.exe", 0u, true, FseSessionSource.FullscreenShell)]
+    [InlineData("XboxPcApp.exe", WindowFilter.WS_CAPTION | WindowFilter.WS_MAXIMIZE, true, FseSessionSource.None)]
+    [InlineData("XboxPcApp.exe", WindowFilter.WS_CAPTION, true, FseSessionSource.None)]
+    [InlineData("XboxPcAppFT.exe", WindowFilter.WS_CHILD, false, FseSessionSource.None)]
+    public void Fse_source_uses_top_level_shell_identity_and_style_even_when_hidden(
+        string process, uint style, bool coversMonitor, FseSessionSource expected)
+    {
+        var foreground = Good();
+        var shell = Good() with
+        {
+            Handle = 0x5678,
+            ProcessName = process,
+            Style = style,
+            IsVisible = false,
+            Cloak = WindowCloak.Shell | WindowCloak.Inherited
+        };
+        Assert.NotEqual(foreground.Handle, shell.Handle);
+        Assert.Equal(expected, WindowFilter.GetFseShellSource(shell.ProcessName, shell.Style, coversMonitor));
+    }
+
+    [Theory]
+    [InlineData(WindowCloak.None, false, null, WindowExclusionReason.None)]
+    [InlineData(WindowCloak.Shell, false, true, WindowExclusionReason.Cloak)]
+    [InlineData(WindowCloak.Shell, true, true, WindowExclusionReason.None)]
+    [InlineData(WindowCloak.Shell, true, false, WindowExclusionReason.OtherDesktop)]
+    [InlineData(WindowCloak.Shell, true, null, WindowExclusionReason.None)]
+    [InlineData(WindowCloak.App, true, true, WindowExclusionReason.Cloak)]
+    [InlineData(WindowCloak.Inherited, true, true, WindowExclusionReason.Cloak)]
+    [InlineData(WindowCloak.Shell | WindowCloak.App, true, true, WindowExclusionReason.Cloak)]
+    [InlineData(WindowCloak.Shell | WindowCloak.Inherited, true, true, WindowExclusionReason.None)]
+    [InlineData(WindowCloak.Shell | WindowCloak.Inherited, true, null, WindowExclusionReason.None)]
+    [InlineData(WindowCloak.Shell | WindowCloak.Inherited, true, false, WindowExclusionReason.OtherDesktop)]
+    [InlineData(WindowCloak.Unknown, true, true, WindowExclusionReason.Cloak)]
+    public void Fse_shell_cloak_is_eligible_unless_the_window_is_on_another_desktop(
+        WindowCloak cloak, bool fse, bool? current, WindowExclusionReason expected)
+    {
+        var window = Good() with { Cloak = cloak, IsOnCurrentVirtualDesktop = current, Style = WindowFilter.WS_MINIMIZE };
+        Assert.Equal(expected == WindowExclusionReason.None, WindowFilter.IsEligible(window, SelfPid, fse));
+        Assert.Equal(expected, WindowFilter.GetExclusionReason(window, SelfPid, fse));
+    }
+
+    [Fact]
+    public void Fse_filter_excludes_ghost_windows_and_empty_uwp_frames()
+    {
+        var window = Good() with { Cloak = WindowCloak.Shell | WindowCloak.Inherited };
+        Assert.False(WindowFilter.IsEligible(window with { ClassName = "Ghost" }, SelfPid, fseActive: true));
+        var frame = window with { ClassName = WindowFilter.UwpFrameClass };
+        Assert.False(WindowFilter.IsEligible(frame, SelfPid, fseActive: true));
+        Assert.True(WindowFilter.IsEligible(frame with { HasLiveUwpContent = true }, SelfPid, fseActive: true));
+    }
+
+    [Fact]
+    public void Fse_shell_foreground_falls_back_to_a_real_window_without_recording_shell_history()
+    {
+        var shell = Good() with { Handle = 1, ProcessName = "XboxPcAppFT.exe", IsFseShell = true };
+        var app = Good() with { Handle = 2, Cloak = WindowCloak.Shell, IsOnCurrentVirtualDesktop = true };
+        var history = new ForegroundHistory();
+        bool Eligible(long handle) => WindowFilter.IsEligible(handle == shell.Handle ? shell : app, SelfPid, fseActive: true);
+        history.Observe(shell.Handle, Eligible(shell.Handle));
+        var selected = ForegroundResolver.Pick(shell.Handle, Eligible, history.Last, new[] { (app.Handle, false) });
+        Assert.Equal((app.Handle, ForegroundResolver.SourceZOrder), selected!.Value);
+        Assert.Equal(0L, history.Last);
     }
 
     [Fact]
@@ -306,9 +391,12 @@ internal sealed class FakeWindowOps : IWindowOps
     public bool Exists = true;
     public bool Minimized;
     public bool Maximized;
+    public bool Visible = true;
     public bool Elevated;
     public bool SelfElevated;
     public bool Exclusive;
+    public WindowCloak Cloak;
+    public bool? OnCurrentDesktop = true;
     public RectI Rect = new(0, 0, 800, 600);
     public int Dpi = 96;
     public uint Style = 0x00CF0000; // WS_OVERLAPPEDWINDOW
@@ -326,6 +414,9 @@ internal sealed class FakeWindowOps : IWindowOps
     public bool IsWindow(long hwnd) => Exists;
     public bool IsMinimized(long hwnd) => Minimized;
     public bool IsMaximized(long hwnd) => Maximized;
+    public bool IsVisible(long hwnd) => Visible;
+    public WindowCloak GetCloak(long hwnd) => Cloak;
+    public bool? IsOnCurrentVirtualDesktop(long hwnd) => OnCurrentDesktop;
     public int Restore(long hwnd)
     {
         Calls.Add("Restore");
@@ -334,6 +425,7 @@ internal sealed class FakeWindowOps : IWindowOps
         Minimized = false;
         return 0;
     }
+    public void ShowWithoutActivation(long hwnd) { Calls.Add("ShowWithoutActivation"); Visible = true; }
     public int Maximize(long hwnd) { Calls.Add("Maximize"); Maximized = true; AfterMaximize?.Invoke(); return 0; }
     public RectI GetRect(long hwnd) => Rect;
     public long GetMonitor(long hwnd) => Monitor;
@@ -410,6 +502,95 @@ public class MultiScreenPlacementEngineTests
         var r = new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep);
         Assert.Equal(MsErrorCodes.Unknown, r.ErrorCode);
         Assert.Contains("87", r.Message);
+    }
+
+    [Theory]
+    [InlineData(PlacementMode.Keep)]
+    [InlineData(PlacementMode.Maximize)]
+    [InlineData(PlacementMode.Borderless)]
+    public void Shell_cloaked_move_succeeds_only_when_window_is_revealed(PlacementMode mode)
+    {
+        var blocked = new FakeWindowOps { Cloak = WindowCloak.Shell };
+        var result = new PlacementEngine(blocked).Move(1, Target, mode);
+        Assert.Equal(MsErrorCodes.WindowCloaked, result.ErrorCode);
+        Assert.Contains(blocked.Calls, call => call.StartsWith("SetRect:"));
+
+        var revealed = new FakeWindowOps { Cloak = WindowCloak.Shell };
+        revealed.AfterSetRect = rect =>
+        {
+            revealed.Cloak = WindowCloak.None;
+            return rect;
+        };
+        Assert.True(new PlacementEngine(revealed).Move(1, Target, mode).Ok);
+    }
+
+    [Theory]
+    [InlineData(WindowCloak.Shell, false, MsErrorCodes.WindowOnOtherDesktop)]
+    [InlineData(WindowCloak.Shell, null, MsErrorCodes.WindowCloaked)]
+    [InlineData(WindowCloak.App, true, MsErrorCodes.WindowCloaked)]
+    public void Move_rejects_other_virtual_desktops_and_unverified_cloak(WindowCloak cloak, bool? current, string code)
+    {
+        var ops = new FakeWindowOps { Cloak = cloak, OnCurrentDesktop = current };
+        Assert.Equal(code, new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep).ErrorCode);
+        Assert.Empty(ops.Calls);
+    }
+
+    [Theory]
+    [InlineData(PlacementMode.Keep)]
+    [InlineData(PlacementMode.Maximize)]
+    [InlineData(PlacementMode.Borderless)]
+    public void Fse_move_shows_the_window_and_accepts_shell_cloak_after_placement(PlacementMode mode)
+    {
+        var ops = new FakeWindowOps
+        {
+            Cloak = WindowCloak.Shell | WindowCloak.Inherited,
+            OnCurrentDesktop = null,
+            Visible = false
+        };
+        var result = new PlacementEngine(ops).Move(1, Target, mode, allowShellCloak: true);
+
+        Assert.True(result.Ok);
+        Assert.Equal(ops.Rect, result.Bounds);
+        Assert.Equal(WindowCloak.Shell | WindowCloak.Inherited, ops.Cloak);
+        Assert.True(ops.Visible);
+        Assert.Equal("ShowWithoutActivation", ops.Calls[0]);
+        Assert.Contains(ops.Calls, call => call.StartsWith("SetRect:"));
+    }
+
+    [Theory]
+    [InlineData(WindowCloak.Shell | WindowCloak.Inherited, false, MsErrorCodes.WindowOnOtherDesktop)]
+    [InlineData(WindowCloak.Shell | WindowCloak.App, null, MsErrorCodes.WindowCloaked)]
+    public void Fse_move_rejects_other_desktops_and_app_cloak(WindowCloak cloak, bool? current, string code)
+    {
+        var ops = new FakeWindowOps { Cloak = cloak, OnCurrentDesktop = current };
+        var result = new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep, allowShellCloak: true);
+        Assert.Equal(code, result.ErrorCode);
+        Assert.Empty(ops.Calls);
+    }
+
+    [Fact]
+    public void Fse_rule_move_rechecks_the_virtual_desktop_after_placement()
+    {
+        var ops = new FakeWindowOps { Cloak = WindowCloak.Shell | WindowCloak.Inherited, OnCurrentDesktop = null };
+        ops.AfterSetRect = rect =>
+        {
+            ops.OnCurrentDesktop = false;
+            return rect;
+        };
+        var result = new PlacementEngine(ops).MoveWhen(1, PlacementMode.Keep, () => Target, () => true, allowShellCloak: true);
+
+        Assert.Equal(MsErrorCodes.WindowOnOtherDesktop, result?.ErrorCode);
+    }
+
+    [Fact]
+    public void Fse_move_still_requires_the_target_monitor_and_restores_a_minimized_window_first()
+    {
+        var ops = new FakeWindowOps { Cloak = WindowCloak.Shell, Minimized = true, Monitor = 3 };
+        var result = new PlacementEngine(ops).Move(1, Target, PlacementMode.Keep, allowShellCloak: true);
+
+        Assert.Equal("Restore", ops.Calls[0]);
+        Assert.Contains(ops.Calls, call => call.StartsWith("SetRect:"));
+        Assert.Equal(MsErrorCodes.Unknown, result.ErrorCode);
     }
 
     [Fact]
@@ -561,9 +742,9 @@ public class MultiScreenPlacementEngineTests
             Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
             Assert.False(engine.IsBorderless(1));
             Assert.True(engine.Move(2, Target, PlacementMode.Keep).Ok);
-            Assert.Equal(MsErrorCodes.Unknown, (await stalled.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
+            Assert.Equal(MsErrorCodes.MoveTimeout, (await stalled.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
             // 原生调用还没返回，同一个 HWND 不能再开一个工作线程写窗口。
-            Assert.Equal(MsErrorCodes.Unknown, engine.Move(1, Target, PlacementMode.Keep).ErrorCode);
+            Assert.Equal(MsErrorCodes.MoveTimeout, engine.Move(1, Target, PlacementMode.Keep).ErrorCode);
         }
         finally
         {

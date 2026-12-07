@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using HaloDeck.Core.MultiScreen;
 
 namespace HaloDeck.App.Native.MultiScreen;
 
@@ -293,10 +294,48 @@ internal static class MultiScreenNative
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool ShowWindow(nint hwnd, int nCmdShow);
 
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
     public const int DWMWA_CLOAKED = 14;
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    public static extern int DwmGetWindowBounds(nint hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+    public static WindowCloak ReadWindowCloak(nint hwnd)
+        => DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int flags, sizeof(int)) == 0
+            ? (WindowCloak)(uint)flags : WindowCloak.Unknown;
+
+    [ComImport, Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IVirtualDesktopManager
+    {
+        [PreserveSig]
+        int IsWindowOnCurrentVirtualDesktop(nint hwnd, [MarshalAs(UnmanagedType.Bool)] out bool onCurrentDesktop);
+    }
+
+    private static readonly Guid VirtualDesktopManagerClsid = new("AA509086-5CA9-4C25-8F95-589D3C07B48A");
+
+    public static bool? IsOnCurrentVirtualDesktop(nint hwnd)
+    {
+        object? instance = null;
+        try
+        {
+            var type = Type.GetTypeFromCLSID(VirtualDesktopManagerClsid);
+            if (type is null) return null;
+            instance = Activator.CreateInstance(type);
+            return instance is IVirtualDesktopManager manager &&
+                manager.IsWindowOnCurrentVirtualDesktop(hwnd, out bool current) == 0 ? current : null;
+        }
+        catch (Exception ex) when (ex is COMException or TypeLoadException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (instance is not null && Marshal.IsComObject(instance)) Marshal.ReleaseComObject(instance);
+        }
+    }
 
     [DllImport("shell32.dll")]
     public static extern int SHQueryUserNotificationState(out int pquns);

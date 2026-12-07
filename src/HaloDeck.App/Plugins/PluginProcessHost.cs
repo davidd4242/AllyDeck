@@ -27,8 +27,11 @@ public sealed class PluginProcessHost : IDisposable
 
     public event Action<string, string, JsonElement>? PluginBackendEvent;
 
-    public PluginProcessHost()
+    private readonly PluginStoreService? _store;
+
+    public PluginProcessHost(PluginStoreService? store = null)
     {
+        _store = store;
         _jobHandle = CreateKillOnCloseJob();
     }
 
@@ -133,7 +136,14 @@ public sealed class PluginProcessHost : IDisposable
     }
 
     private WorkerSession GetOrStartWorker(InstalledPluginInfo plugin)
+        => _store is null ? GetOrStartAuthorizedWorker(plugin) :
+            _store.WithCurrentPlugin(plugin.Id, GetOrStartAuthorizedWorker);
+
+    private WorkerSession GetOrStartAuthorizedWorker(InstalledPluginInfo plugin)
     {
+        if (!plugin.Enabled || !plugin.IsValid || !plugin.HasBackend ||
+            !plugin.Manifest.HasPermission("backend") || !plugin.BackendConsentAccepted)
+            throw new InvalidOperationException("启动插件后端前需要用户确认当前版本的执行权限");
         while (true)
         {
             if (_workers.TryGetValue(plugin.Id, out var existing) && existing.IsAlive)

@@ -27,7 +27,9 @@ public sealed class LosslessConfigParserTests
             </Settings>
             """;
 
-        var info = LosslessConfigParser.ParseSettingsXml(xml);
+        var result = LosslessConfigParser.ParseSettingsXml(xml);
+        Assert.Equal(LosslessConfigError.None, result.Error);
+        var info = Assert.IsType<LosslessSettingsInfo>(result.Settings);
 
         Assert.True(info.Hotkey.Ctrl);
         Assert.True(info.Hotkey.Alt);
@@ -60,7 +62,9 @@ public sealed class LosslessConfigParserTests
             </Settings>
             """;
 
-        var info = LosslessConfigParser.ParseSettingsXml(xml);
+        var result = LosslessConfigParser.ParseSettingsXml(xml);
+        Assert.Equal(LosslessConfigError.None, result.Error);
+        var info = Assert.IsType<LosslessSettingsInfo>(result.Settings);
 
         Assert.True(info.Hotkey.Ctrl);
         Assert.True(info.Hotkey.Shift);
@@ -72,25 +76,42 @@ public sealed class LosslessConfigParserTests
         Assert.False(info.MultiDisplayMode);
     }
 
-    [Fact]
-    public void Invalid_or_empty_xml_falls_back_to_default_hotkey()
+    [Theory]
+    [InlineData("<broken", LosslessConfigError.Unreadable)]
+    [InlineData("", LosslessConfigError.Unreadable)]
+    [InlineData("<Settings><Hotkey>S</Hotkey></Settings>", LosslessConfigError.UnsupportedHotkey)]
+    [InlineData("<Settings><Hotkey>S</Hotkey><HotkeyModifierKeys>Control Mystery</HotkeyModifierKeys></Settings>",
+        LosslessConfigError.UnsupportedHotkey)]
+    [InlineData("<Settings><Hotkey>Unknown</Hotkey><HotkeyModifierKeys>Alt Control</HotkeyModifierKeys></Settings>",
+        LosslessConfigError.UnsupportedHotkey)]
+    [InlineData("<Settings><Hotkey>S</Hotkey><Hotkey>S</Hotkey><HotkeyModifierKeys>Alt</HotkeyModifierKeys></Settings>",
+        LosslessConfigError.UnsupportedHotkey)]
+    [InlineData("<!DOCTYPE Settings [<!ENTITY x 'S'>]><Settings><Hotkey>&x;</Hotkey></Settings>",
+        LosslessConfigError.Unreadable)]
+    public void Invalid_config_has_no_injectable_hotkey(string xml, LosslessConfigError error)
     {
-        var info = LosslessConfigParser.ParseSettingsXml("<broken");
+        var result = LosslessConfigParser.ParseSettingsXml(xml);
+        Assert.Equal(error, result.Error);
+        Assert.Null(result.Settings);
+    }
 
-        Assert.Equal("Ctrl+Alt+S", info.Hotkey.DisplayText);
-        Assert.Equal((ushort)0x53, info.Hotkey.VirtualKey);
-        Assert.Equal("", info.ProfileSummary);
+    [Fact]
+    public void Requires_explicit_none_for_a_modifierless_hotkey()
+    {
+        Assert.Null(LosslessConfigParser.ParseHotkey("F9", ""));
+        Assert.Equal("F9", LosslessConfigParser.ParseHotkey("F9", "None")?.DisplayText);
     }
 
     [Theory]
-    [InlineData("LosslessScaling", "", true, 1920, 1080, true)]
-    [InlineData("WinUIDesktopWin32WindowClass", "Lossless Scaling", true, 814, 640, false)]
-    [InlineData("SomeOverlayClass", "", true, 1920, 1080, true)]
-    [InlineData("LosslessScaling", "", false, 1920, 1080, false)]
-    [InlineData("SomeOverlayClass", "", true, 50, 50, false)]
-    public void Distinguishes_scaling_overlay_from_main_window(
-        string className, string title, bool visible, int width, int height, bool expected)
+    [InlineData("LosslessScaling", false, true, 1920, 1080, true)]
+    [InlineData("LosslessScaling", true, true, 1920, 1080, false)]
+    [InlineData("WinUIDesktopWin32WindowClass", true, true, 814, 640, false)]
+    [InlineData("SomeOverlayClass", false, true, 1920, 1080, null)]
+    [InlineData("LosslessScaling", false, false, 1920, 1080, false)]
+    [InlineData("SomeOverlayClass", false, true, 50, 50, false)]
+    public void Unrecognized_titleless_windows_are_not_confirmed_as_scaling(
+        string className, bool hasTitle, bool visible, int width, int height, bool? expected)
     {
-        Assert.Equal(expected, LosslessConfigParser.IsScalingOverlayWindow(className, title, visible, width, height));
+        Assert.Equal(expected, LosslessConfigParser.ClassifyScalingWindow(className, hasTitle, visible, width, height));
     }
 }

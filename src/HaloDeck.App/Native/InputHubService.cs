@@ -45,15 +45,13 @@ public sealed class InputHubService : IDisposable
     private nint _hotkeyWindowHwnd;
     private HwndSource? _hwndSource;
     private XInputButtons _prevButtons;
-    private bool _consoleComboArmed = true;
-    private bool _qamComboArmed = true;
-    private bool _insertComboArmed = true;
-    private bool _osdComboArmed = true;
-    private bool _mouseComboArmed = true;
+    private readonly GamepadChordArbiter _chords = new();
+    private volatile GamepadChordArbiter.Binding[] _gamepadBindings = [];
     private volatile bool _suppressNavigationUntilRelease;
-    private bool _recordingGamepadCombo;
-    private bool _recordGamepadWaitRelease;
-    private XInputButtons _recordedMask;
+    private sealed record GameBarRoute(bool OverlayOpen, long RouteId);
+    private volatile GameBarRoute _gameBarRoute = new(false, 0);
+    private int _resetGamepadNavigation;
+    private readonly GamepadComboRecorder _comboRecorder = new();
     private volatile bool _recordingBackButtonGamepad;
     private volatile bool _recordBackWaitRelease;
     private readonly HashSet<ushort> _recordedBackButtonCodes = new();
@@ -64,7 +62,8 @@ public sealed class InputHubService : IDisposable
     private volatile bool _recordingGyroTrigger;
     private volatile bool _learningQamKey;
     private long _lastLearnCaptureTickMs;
-    private volatile string? _activeUiTarget;
+    private sealed record UiRoute(string Target, nint ForegroundHwnd);
+    private volatile UiRoute? _activeUiRoute;
     private volatile bool _gamepadMouseModeEnabled;
     private volatile GamepadInputSnapshot _latestGamepadSnapshot = GamepadInputSnapshot.Empty;
     private bool _mouseLeftHeld;
@@ -105,9 +104,8 @@ public sealed class InputHubService : IDisposable
     public event Action? CycleOsdRequested;
     public event Action? ToggleMouseModeRequested;
     public event Action<bool>? ToggleOnScreenKeyboardRequested;
-    public event Action<string>? UiGamepadAction;
+    public event Action<string, string, long>? UiGamepadAction;
     public event Action<int>? GamepadCountChanged;
-    public event Action<List<string>>? GamepadComboRecorded;
     public event Action<List<ushort>>? BackButtonGamepadRecorded;
     public event Action<uint, uint>? QamKeyCaptured;
 
@@ -124,34 +122,41 @@ public sealed class InputHubService : IDisposable
             if (!value) ReleaseHeldMouseButtons();
         }
     }
-    public string? ActiveUiTarget
+    public string? ActiveUiTarget => _activeUiRoute?.Target;
+    public bool IsUiActive => _activeUiRoute is not null;
+    public bool IsGameBarNavigationActive => _gameBarRoute.RouteId != 0;
+    public bool IsGameBarOverlayOpen => _gameBarRoute.OverlayOpen;
+    public bool IsGamepadComboRecordingActive => _comboRecorder.IsActive;
+    internal bool IsBackButtonGamepadRecordingActive => _recordingBackButtonGamepad;
+    internal bool IsNavigationWaitingForRelease => _suppressNavigationUntilRelease || Volatile.Read(ref _resetGamepadNavigation) != 0;
+    public string? ActiveGamepadTarget => GetGamepadTarget(out _);
+
+    internal string? GetGamepadTarget(out long gameBarRouteId)
     {
-        get => _activeUiTarget;
-        set
-        {
-            bool wasActive = !string.IsNullOrEmpty(_activeUiTarget);
-            bool isNowActive = !string.IsNullOrEmpty(value);
-            _activeUiTarget = value;
-            if (isNowActive)
-            {
-                ReleaseHeldMouseButtons();
-                if (!wasActive)
-                {
-                    _directionRepeatAt.Clear();
-                    if (XInputInterop.HasAnyActiveInput(StickThreshold))
-                    {
-                        _suppressNavigationUntilRelease = true;
-                    }
-                }
-            }
-            else if (wasActive)
-            {
-                _directionRepeatAt.Clear();
-                _suppressNavigationUntilRelease = true;
-            }
-        }
+        var widget = _gameBarRoute;
+        gameBarRouteId = widget.RouteId;
+        var route = _activeUiRoute;
+        // Game Bar can take foreground before WPF handles the WinEvent.
+        if (!widget.OverlayOpen && route is not null && route.ForegroundHwnd != Win32Interop.GetForegroundWindow())
+            route = null;
+        return FrontendFocusArbitrator.ResolveActiveGamepadTarget(route?.Target, widget.OverlayOpen, gameBarRouteId != 0);
     }
-    public bool IsUiActive => !string.IsNullOrEmpty(_activeUiTarget);
+
+    internal void SetActiveUiTarget(string? target, nint foregroundHwnd)
+    {
+        var previous = _activeUiRoute;
+        if (previous?.Target == target && (target is null || previous?.ForegroundHwnd == foregroundHwnd)) return;
+        if (previous?.Target != target) SuppressUntilGamepadRelease();
+        _activeUiRoute = target is null ? null : new UiRoute(target, foregroundHwnd);
+    }
+
+    internal void SetGameBarNavigationState(bool overlayOpen, long routeId)
+    {
+        var current = _gameBarRoute;
+        if (current.OverlayOpen == overlayOpen && current.RouteId == routeId) return;
+        SuppressUntilGamepadRelease();
+        _gameBarRoute = new GameBarRoute(overlayOpen, routeId);
+    }
     public GamepadInputSnapshot LatestGamepadSnapshot => _latestGamepadSnapshot;
 
     public bool IsRecordingGyroTrigger
@@ -168,15 +173,12 @@ public sealed class InputHubService : IDisposable
         }
     }
 
-    public void SuppressUntilGamepadRelease()
-    {
-        _suppressNavigationUntilRelease = true;
-        _directionRepeatAt.Clear();
-    }
+    public void SuppressUntilGamepadRelease() => Interlocked.Exchange(ref _resetGamepadNavigation, 1);
 
     public InputHubService(AppSettings settings)
     {
         _settings = settings;
+        _gamepadBindings = GamepadChordArbiter.ReadBindings(settings);
         _gamepadMouseModeEnabled = settings.GamepadMouseModeEnabled;
         _vendorHidListener.RawReportReceived += OnVendorHidRawReport;
         _vendorHidListener.MenuButtonPressed += OnVendorHidMenuButtonPressed;
@@ -227,6 +229,7 @@ public sealed class InputHubService : IDisposable
     public void UpdateSettings(AppSettings settings)
     {
         _settings = settings;
+        _gamepadBindings = GamepadChordArbiter.ReadBindings(settings);
         GamepadMouseModeEnabled = settings.GamepadMouseModeEnabled;
         if (_uiDispatcher is not null && !_uiDispatcher.CheckAccess())
         {
@@ -304,18 +307,21 @@ public sealed class InputHubService : IDisposable
         _ = Task.Run(() => PollLoopAsync(_cts.Token), _cts.Token);
     }
 
-    public void BeginRecordGamepadCombo()
+    public bool BeginRecordGamepadCombo(object owner, string id, Action<List<string>?> complete)
+        => _comboRecorder.Begin(owner, id, Environment.TickCount64, complete);
+
+    public void CancelRecordGamepadCombo(object owner, string? id = null, bool notify = false)
     {
-        _recordedMask = XInputButtons.None;
-        _recordGamepadWaitRelease = true;
-        _recordingGamepadCombo = true;
+        if (_comboRecorder.Cancel(owner, id, notify)) SuppressUntilGamepadRelease();
     }
 
-    public void CancelRecordGamepadCombo()
+    internal void CancelActiveGamepadComboRecording() => _comboRecorder.CancelActive();
+
+    private bool ObserveComboRecording(XInputButtons buttons, bool connected)
     {
-        _recordingGamepadCombo = false;
-        _recordGamepadWaitRelease = false;
-        _recordedMask = XInputButtons.None;
+        var update = _comboRecorder.Observe(buttons, connected, Environment.TickCount64);
+        if (update.Ended) SuppressUntilGamepadRelease();
+        return update.WasRecording;
     }
 
     public void BeginRecordBackButtonGamepad()
@@ -728,6 +734,9 @@ public sealed class InputHubService : IDisposable
             Interlocked.Increment(ref _keyboardHookHitCount);
 
             bool isInjected = (kb.flags & Win32Interop.LLKHF_INJECTED) != 0;
+            if (isInjected && kb.dwExtraInfo == Win32Interop.GameBarDismissalExtraInfo)
+                return Win32Interop.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+
             int msgHook = wParam.ToInt32();
             bool isKeyDownHook = msgHook is Win32Interop.WM_KEYDOWN or Win32Interop.WM_SYSKEYDOWN;
             bool isKeyUpHook = msgHook is Win32Interop.WM_KEYUP or Win32Interop.WM_SYSKEYUP;
@@ -1238,7 +1247,14 @@ public sealed class InputHubService : IDisposable
                         GamepadCountChanged?.Invoke(count);
                     }
 
-                    var buttons = (XInputButtons)gamepad.wButtons;
+                    var buttons = (XInputButtons)gamepad.wButtons & XInputInterop.KnownButtonsMask;
+
+                    if (ObserveComboRecording(buttons, connected: true))
+                    {
+                        _prevButtons = buttons;
+                        await Task.Delay(12, ct).ConfigureAwait(false);
+                        continue;
+                    }
 
                     if (_recordingBackButtonGamepad)
                     {
@@ -1278,35 +1294,12 @@ public sealed class InputHubService : IDisposable
                         continue;
                     }
 
-                    if (_recordingGamepadCombo)
+                    if (Interlocked.Exchange(ref _resetGamepadNavigation, 0) != 0)
                     {
-                        if (_recordGamepadWaitRelease)
-                        {
-                            if (buttons == XInputButtons.None)
-                            {
-                                _recordGamepadWaitRelease = false;
-                            }
-                            _prevButtons = buttons;
-                            await Task.Delay(12, ct).ConfigureAwait(false);
-                            continue;
-                        }
-                        if (buttons != XInputButtons.None)
-                        {
-                            _recordedMask |= buttons;
-                        }
-                        else if (_recordedMask != XInputButtons.None)
-                        {
-                            var captured = XInputInterop.ToButtonNames(_recordedMask);
-                            _recordingGamepadCombo = false;
-                            _recordedMask = XInputButtons.None;
-                            _suppressNavigationUntilRelease = true;
-                            _directionRepeatAt.Clear();
-                            GamepadComboRecorded?.Invoke(captured);
-                        }
-
-                        _prevButtons = buttons;
-                        await Task.Delay(12, ct).ConfigureAwait(false);
-                        continue;
+                        _suppressNavigationUntilRelease = true;
+                        _chords.ClearPendingNavigation();
+                        _directionRepeatAt.Clear();
+                        ReleaseHeldMouseButtons();
                     }
 
                     if (_activeDiagSession is { } diagX && buttons != _prevButtons)
@@ -1314,8 +1307,8 @@ public sealed class InputHubService : IDisposable
                         diagX.Record(
                             Environment.TickCount64,
                             "XInputEx",
-                            $"wButtons=0x{(ushort)buttons:X4} Guide={(buttons.HasFlag(XInputButtons.Guide) ? 1 : 0)} LT={gamepad.bLeftTrigger} RT={gamepad.bRightTrigger}",
-                            $"{(ushort)buttons:X4}",
+                            $"wButtons=0x{gamepad.wButtons:X4} Guide={(buttons.HasFlag(XInputButtons.Guide) ? 1 : 0)} LT={gamepad.bLeftTrigger} RT={gamepad.bRightTrigger}",
+                            $"{gamepad.wButtons:X4}",
                             wouldTriggerQam: buttons.HasFlag(XInputButtons.Guide) && _settings.InterceptGuideMenuButton);
                     }
 
@@ -1338,102 +1331,19 @@ public sealed class InputHubService : IDisposable
                         _guideMenuGuard.Reset();
                     }
 
-                    // 0.5 Check global Main Console (Frontend) toggle combo (require >=2 buttons so single gameplay buttons like Start are never hijacked)
-                    var consoleMask = XInputInterop.CombineMask(_settings.ConsoleGamepadCombo?.Buttons ?? []);
-                    if (IsValidGlobalComboMask(consoleMask))
+                    string? target = GetGamepadTarget(out long gameBarRouteId);
+                    var chord = _chords.Update(buttons, _prevButtons, _gamepadBindings, target is not null);
+                    if (chord.Command is not null || (buttons & XInputButtons.Guide) != 0)
                     {
-                        if ((buttons & consoleMask) == consoleMask)
+                        _suppressNavigationUntilRelease = true;
+                        _directionRepeatAt.Clear();
+                        switch (chord.Command)
                         {
-                            if (_consoleComboArmed)
-                            {
-                                _consoleComboArmed = false;
-                                _suppressNavigationUntilRelease = true;
-                                _directionRepeatAt.Clear();
-                                ToggleConsoleRequested?.Invoke();
-                            }
-                        }
-                        else if ((buttons & consoleMask) == XInputButtons.None)
-                        {
-                            _consoleComboArmed = true;
-                        }
-                    }
-
-                    // 1. Check global QAM toggle combo (works inside any game!)
-                    var qamMask = XInputInterop.CombineMask(_settings.QamGamepadCombo.Buttons);
-                    if (IsValidGlobalComboMask(qamMask))
-                    {
-                        if ((buttons & qamMask) == qamMask)
-                        {
-                            if (_qamComboArmed)
-                            {
-                                _qamComboArmed = false;
-                                _suppressNavigationUntilRelease = true;
-                                _directionRepeatAt.Clear();
-                                ToggleQamRequested?.Invoke();
-                            }
-                        }
-                        else if ((buttons & qamMask) == XInputButtons.None)
-                        {
-                            _qamComboArmed = true;
-                        }
-                    }
-
-                    // 2. Check global OptiScaler Insert combo (works inside any game, blocked when HaloDeck UI owns focus)
-                    var insertMask = XInputInterop.CombineMask(_settings.InsertGamepadCombo.Buttons);
-                    if (IsValidGlobalComboMask(insertMask))
-                    {
-                        if ((buttons & insertMask) == insertMask)
-                        {
-                            if (!IsUiActive && _insertComboArmed)
-                            {
-                                _insertComboArmed = false;
-                                _suppressNavigationUntilRelease = true;
-                                _directionRepeatAt.Clear();
-                                SendInsertToGameRequested?.Invoke();
-                            }
-                        }
-                        else if ((buttons & insertMask) == XInputButtons.None)
-                        {
-                            _insertComboArmed = true;
-                        }
-                    }
-
-                    // 2.5 Check global OSD cycle combo & Gamepad Mouse Mode combo
-                    var osdMask = XInputInterop.CombineMask(_settings.OsdGamepadCombo.Buttons);
-                    if (IsValidGlobalComboMask(osdMask))
-                    {
-                        if ((buttons & osdMask) == osdMask)
-                        {
-                            if (_osdComboArmed)
-                            {
-                                _osdComboArmed = false;
-                                _suppressNavigationUntilRelease = true;
-                                _directionRepeatAt.Clear();
-                                CycleOsdRequested?.Invoke();
-                            }
-                        }
-                        else if ((buttons & osdMask) == XInputButtons.None)
-                        {
-                            _osdComboArmed = true;
-                        }
-                    }
-
-                    var mouseMask = XInputInterop.CombineMask(_settings.MouseModeGamepadCombo.Buttons);
-                    if (IsValidGlobalComboMask(mouseMask))
-                    {
-                        if ((buttons & mouseMask) == mouseMask)
-                        {
-                            if (!IsUiActive && _mouseComboArmed)
-                            {
-                                _mouseComboArmed = false;
-                                _suppressNavigationUntilRelease = true;
-                                _directionRepeatAt.Clear();
-                                ToggleMouseModeRequested?.Invoke();
-                            }
-                        }
-                        else if ((buttons & mouseMask) == XInputButtons.None)
-                        {
-                            _mouseComboArmed = true;
+                            case GamepadCommand.Console: ToggleConsoleRequested?.Invoke(); break;
+                            case GamepadCommand.Qam: ToggleQamRequested?.Invoke(); break;
+                            case GamepadCommand.Insert: SendInsertToGameRequested?.Invoke(); break;
+                            case GamepadCommand.Osd: CycleOsdRequested?.Invoke(); break;
+                            case GamepadCommand.Mouse: ToggleMouseModeRequested?.Invoke(); break;
                         }
                     }
 
@@ -1448,44 +1358,56 @@ public sealed class InputHubService : IDisposable
 
                     // 3. When HaloDeck UI is active, translate buttons + sticks to UI navigation;
                     //    otherwise if Desktop Mouse Mode is enabled, drive pointer/wheel/clicks.
-                    if (IsUiActive && !_suppressNavigationUntilRelease && !_recordingGyroTrigger)
+                    bool navigationReady = !IsNavigationWaitingForRelease && !_recordingGyroTrigger;
+                    if (target is not null && navigationReady)
                     {
-                        var pressed = buttons & ~_prevButtons;
-                        DispatchButtonAction(pressed, XInputButtons.A, "A");
-                        DispatchButtonAction(pressed, XInputButtons.B, "B");
-                        DispatchButtonAction(pressed, XInputButtons.X, "X");
-                        DispatchButtonAction(pressed, XInputButtons.Y, "Y");
-                        DispatchButtonAction(pressed, XInputButtons.LeftShoulder, "LB");
-                        DispatchButtonAction(pressed, XInputButtons.RightShoulder, "RB");
-                        DispatchButtonAction(pressed, XInputButtons.Start, "START");
+                        var pressed = (buttons & ~_prevButtons & ~chord.Deferred) | chord.Released;
+                        DispatchButtonAction(pressed, XInputButtons.A, "A", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.B, "B", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.X, "X", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.Y, "Y", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.LeftShoulder, "LB", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.RightShoulder, "RB", target, gameBarRouteId);
+                        DispatchButtonAction(pressed, XInputButtons.Start, "START", target, gameBarRouteId);
 
                         var now = DateTime.UtcNow;
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadUp, "UP", target, gameBarRouteId);
                         HandleDirectionalRepeat("UP",
-                            buttons.HasFlag(XInputButtons.DPadUp) || gamepad.sThumbLY > StickThreshold,
+                            (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadUp) || gamepad.sThumbLY > StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadUp),
-                            now);
+                            now, target, gameBarRouteId);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadDown, "DOWN", target, gameBarRouteId);
                         HandleDirectionalRepeat("DOWN",
-                            buttons.HasFlag(XInputButtons.DPadDown) || gamepad.sThumbLY < -StickThreshold,
+                            (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadDown) || gamepad.sThumbLY < -StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadDown),
-                            now);
+                            now, target, gameBarRouteId);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadLeft, "LEFT", target, gameBarRouteId);
                         HandleDirectionalRepeat("LEFT",
-                            buttons.HasFlag(XInputButtons.DPadLeft) || gamepad.sThumbLX < -StickThreshold,
+                            (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadLeft) || gamepad.sThumbLX < -StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadLeft),
-                            now);
+                            now, target, gameBarRouteId);
+                        DispatchButtonAction(chord.Released, XInputButtons.DPadRight, "RIGHT", target, gameBarRouteId);
                         HandleDirectionalRepeat("RIGHT",
-                            buttons.HasFlag(XInputButtons.DPadRight) || gamepad.sThumbLX > StickThreshold,
+                            (buttons & ~chord.Deferred).HasFlag(XInputButtons.DPadRight) || gamepad.sThumbLX > StickThreshold,
                             _prevButtons.HasFlag(XInputButtons.DPadRight),
-                            now);
+                            now, target, gameBarRouteId);
                     }
-                    else if (!IsUiActive && _gamepadMouseModeEnabled && !_suppressNavigationUntilRelease && !_recordingGyroTrigger)
+                    else if (target is null && !IsGameBarOverlayOpen && _gamepadMouseModeEnabled && navigationReady)
                     {
                         ProcessDesktopMouseTick(gamepad, buttons);
                     }
 
                     _prevButtons = buttons;
                 }
-                else if (ConnectedControllerCount != 0)
+                else
                 {
+                    ObserveComboRecording(XInputButtons.None, connected: false);
+                    _chords.Reset();
+                    if (ConnectedControllerCount == 0)
+                    {
+                        await Task.Delay(12, ct).ConfigureAwait(false);
+                        continue;
+                    }
                     _latestGamepadSnapshot = GamepadInputSnapshot.Empty;
                     ConnectedControllerCount = 0;
                     _prevButtons = XInputButtons.None;
@@ -1507,9 +1429,6 @@ public sealed class InputHubService : IDisposable
             }
         }
     }
-
-    internal static bool IsValidGlobalComboMask(XInputButtons mask)
-        => mask != XInputButtons.None && System.Numerics.BitOperations.PopCount((uint)mask) >= 2;
 
     private static List<ushort> ExtractV2GamepadCodes(XInputGamepad gp, XInputButtons buttons)
     {
@@ -1533,15 +1452,15 @@ public sealed class InputHubService : IDisposable
         return codes;
     }
 
-    private void DispatchButtonAction(XInputButtons newlyPressed, XInputButtons flag, string actionName)
+    private void DispatchButtonAction(XInputButtons newlyPressed, XInputButtons flag, string actionName, string target, long gameBarRouteId)
     {
         if (newlyPressed.HasFlag(flag))
         {
-            UiGamepadAction?.Invoke(actionName);
+            UiGamepadAction?.Invoke(actionName, target, gameBarRouteId);
         }
     }
 
-    private void HandleDirectionalRepeat(string direction, bool isHeld, bool wasDpadHeld, DateTime now)
+    private void HandleDirectionalRepeat(string direction, bool isHeld, bool wasDpadHeld, DateTime now, string target, long gameBarRouteId)
     {
         if (!isHeld)
         {
@@ -1552,12 +1471,12 @@ public sealed class InputHubService : IDisposable
         if (!_directionRepeatAt.TryGetValue(direction, out var nextAt))
         {
             _directionRepeatAt[direction] = now.AddMilliseconds(InitialRepeatMs);
-            UiGamepadAction?.Invoke(direction);
+            UiGamepadAction?.Invoke(direction, target, gameBarRouteId);
         }
         else if (now >= nextAt || (!wasDpadHeld && nextAt > now.AddMilliseconds(InitialRepeatMs)))
         {
             _directionRepeatAt[direction] = now.AddMilliseconds(RepeatIntervalMs);
-            UiGamepadAction?.Invoke(direction);
+            UiGamepadAction?.Invoke(direction, target, gameBarRouteId);
         }
     }
 
@@ -1613,13 +1532,20 @@ public sealed class InputHubService : IDisposable
         }
 
         bool wantLeft = buttons.HasFlag(XInputButtons.A);
+        bool wantRight = buttons.HasFlag(XInputButtons.B);
+        if (((wantLeft && !_mouseLeftHeld) || (wantRight && !_mouseRightHeld)) &&
+            !ForegroundGuard.TryAllow("InputHubService.ProcessDesktopMouseTick.Click"))
+        {
+            ReleaseHeldMouseButtons();
+            SuppressUntilGamepadRelease();
+            return;
+        }
         if (wantLeft != _mouseLeftHeld)
         {
             _mouseLeftHeld = wantLeft;
             Win32Interop.SendMouseButton(isLeft: true, isDown: wantLeft);
         }
 
-        bool wantRight = buttons.HasFlag(XInputButtons.B);
         if (wantRight != _mouseRightHeld)
         {
             _mouseRightHeld = wantRight;
