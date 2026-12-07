@@ -33,6 +33,8 @@ public sealed class GameBarBridgeHost : IDisposable
     private readonly object _gate = new();
     private AppServiceConnection? _connection;
     private GameBarUiChannel? _channel;
+    private long? _widgetSurfaceMissingSince;
+    private bool _widgetVisibilityStale;
     private int _connectionSeq;
     private bool _disposed;
 
@@ -54,7 +56,28 @@ public sealed class GameBarBridgeHost : IDisposable
     /// <summary>小组件已连接且处于可见状态（用于决定是否推送实时遥测）。</summary>
     public bool IsWidgetVisible
     {
-        get { lock (_gate) { return _channel is { IsOpen: true, IsVisible: true }; } }
+        get { lock (_gate) { return !_widgetVisibilityStale && _channel is { IsOpen: true, IsVisible: true }; } }
+    }
+
+    internal (bool Visible, bool Stale) ObserveWidgetVisibility(bool surfacePresent)
+    {
+        lock (_gate)
+        {
+            if (_channel is not { IsOpen: true, IsVisible: true } channel) return default;
+            if (surfacePresent) _widgetSurfaceMissingSince = null;
+            if (surfacePresent || _widgetVisibilityStale) return (true, _widgetVisibilityStale);
+
+            long now = Environment.TickCount64;
+            _widgetSurfaceMissingSince ??= now;
+            if (!FrontendFocusArbitrator.ShouldMarkGameBarWidgetVisibilityStale(
+                    channel.IsVisible, surfacePresent, now - _widgetSurfaceMissingSince.Value)) return (true, false);
+
+            _widgetVisibilityStale = true;
+            _bridge.ExpireGameBarWidgetVisibility(channel);
+            BridgeLog.Write($"game bar: widget visibility stale channel={channel.Id}");
+        }
+        WidgetFocusChanged?.Invoke();
+        return (true, true);
     }
 
     public string? LastError { get; private set; }
@@ -128,6 +151,8 @@ public sealed class GameBarBridgeHost : IDisposable
             {
                 _connection = connection;
                 _channel = channel;
+                _widgetSurfaceMissingSince = null;
+                _widgetVisibilityStale = false;
             }
 
             _bridge.AttachChannel(channel);
@@ -216,9 +241,11 @@ public sealed class GameBarBridgeHost : IDisposable
                     lock (_gate)
                     {
                         if (!ReferenceEquals(_channel, channel)) break;
-                        wasVisible = channel.IsVisible;
+                        wasVisible = channel.IsVisible && !_widgetVisibilityStale;
                         if (!_bridge.SetGameBarWidgetState(channel, ReadSequence(root), visible, active, overlayOpen, requested))
                             break;
+                        if (!visible || !wasVisible) _widgetSurfaceMissingSince = null;
+                        _widgetVisibilityStale = false;
                     }
                     BridgeLog.Write($"game bar: widgetVisibility visible={visible} active={active} " +
                         $"displayMode={displayMode} activationMode={activationMode} handshakeRequested={requested}");

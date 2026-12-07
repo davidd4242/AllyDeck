@@ -60,6 +60,8 @@ internal static class Win32Interop
     public const int WS_EX_LAYERED = 0x00080000;
     public const int WS_EX_NOACTIVATE = 0x08000000;
 
+    public const uint MONITOR_DEFAULTTONULL = 0;
+
     public const int WM_MOUSEACTIVATE = 0x0021;
     public const int MA_NOACTIVATE = 3;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
@@ -206,6 +208,9 @@ internal static class Win32Interop
     public static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
 
     [DllImport("user32.dll")]
+    public static extern nint MonitorFromRect([In] ref RECT lprc, uint dwFlags);
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsIconic(nint hWnd);
 
@@ -224,6 +229,10 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, nint lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EnumDesktopWindows(nint hDesktop, EnumWindowsProc lpEnumFunc, nint lParam);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -998,8 +1007,9 @@ internal static class Win32Interop
     {
         const ushort vkG = 0x47;
         nint foreground = GetForegroundWindow();
+        var owner = ForegroundGuard.Classify(foreground);
         if (!FrontendFocusArbitrator.ShouldRequestGameBarDismissal(
-            ForegroundGuard.Classify(foreground), ForegroundGuard.HasGameBarClaim, widgetActive)) return;
+            owner, ForegroundGuard.GetClaims(owner, refreshSurface: true), widgetActive)) return;
         if (new[] { VK_LWIN, VK_RWIN, VK_CONTROL, (ushort)0x10, (ushort)0x12, vkG }
             .Any(key => (GetAsyncKeyState(key) & 0x8000) != 0)) return;
         if (foreground == GetForegroundWindow()) SendWinChord(vkG, GameBarDismissalExtraInfo);

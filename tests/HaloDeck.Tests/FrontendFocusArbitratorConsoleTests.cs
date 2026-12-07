@@ -41,21 +41,23 @@ public sealed class FrontendFocusArbitratorConsoleTests
     }
 
     [Theory]
-    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, false, true)]
-    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, true, false)]
-    [InlineData(true, true, false, false, ForegroundOwner.GameBar, false, false)]
-    [InlineData(true, true, false, false, ForegroundOwner.Game, false, false)]
-    [InlineData(true, true, false, false, ForegroundOwner.Other, false, false)]
-    [InlineData(true, true, false, false, ForegroundOwner.Self, false, false)]
-    [InlineData(false, true, false, false, ForegroundOwner.XboxShell, false, false)]
-    [InlineData(true, false, false, false, ForegroundOwner.XboxShell, false, false)]
-    [InlineData(true, true, true, false, ForegroundOwner.XboxShell, false, false)]
-    [InlineData(true, true, false, true, ForegroundOwner.XboxShell, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, false, false, true)]
+    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, true, false, true)]
+    [InlineData(true, true, false, false, ForegroundOwner.XboxShell, true, true, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.GameBar, false, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.Game, false, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.Other, false, false, false)]
+    [InlineData(true, true, false, false, ForegroundOwner.Self, false, false, false)]
+    [InlineData(false, true, false, false, ForegroundOwner.XboxShell, false, false, false)]
+    [InlineData(true, false, false, false, ForegroundOwner.XboxShell, false, false, false)]
+    [InlineData(true, true, true, false, ForegroundOwner.XboxShell, false, false, false)]
+    [InlineData(true, true, false, true, ForegroundOwner.XboxShell, false, false, false)]
     public void RetryRequiresAnInteractiveConsoleRecentSummonAndXboxForeground(
         bool withinSummonWindow, bool consoleInteractive, bool mainFocused, bool tabTipVisible,
-        ForegroundOwner owner, bool widgetVisible, bool expected)
+        ForegroundOwner owner, bool widgetVisible, bool surfacePresent, bool expected)
     {
+        var claims = new GameBarForegroundClaims(false, false, false, widgetVisible, surfacePresent, false);
         Assert.Equal(expected, FrontendFocusArbitrator.ShouldRetryConsoleForeground(
-            withinSummonWindow, consoleInteractive, mainFocused, tabTipVisible, owner, widgetVisible));
+            withinSummonWindow, consoleInteractive, mainFocused, tabTipVisible, owner, claims));
     }
 }

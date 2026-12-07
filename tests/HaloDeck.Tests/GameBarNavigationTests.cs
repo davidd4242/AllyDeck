@@ -69,7 +69,8 @@ public sealed class GameBarNavigationTests
             consoleAboveXboxShellAfterSummon: true, gameBarOpen: true));
         Assert.Equal(expected, FrontendFocusArbitrator.ResolveActiveGamepadTarget("qam", gameBarOpen: true, widgetActive: widgetActive));
         Assert.Equal(expected, FrontendFocusArbitrator.ResolveActiveGamepadTarget("console", gameBarOpen: true, widgetActive: widgetActive));
-        Assert.False(FrontendFocusArbitrator.ShouldRetryConsoleForeground(true, true, false, false, ForegroundOwner.XboxShell, widgetVisible: true));
+        Assert.False(FrontendFocusArbitrator.ShouldRetryConsoleForeground(true, true, false, false, ForegroundOwner.XboxShell,
+            new GameBarForegroundClaims { WidgetVisible = true, SurfacePresent = true }));
         Assert.Equal("console", FrontendFocusArbitrator.ResolveActiveGamepadTarget("console", gameBarOpen: false, widgetActive: false));
     }
 

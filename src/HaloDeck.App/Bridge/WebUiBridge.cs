@@ -1149,6 +1149,19 @@ public sealed class WebUiBridge : IDisposable
         }
     }
 
+    internal void ExpireGameBarWidgetVisibility(GameBarUiChannel channel)
+    {
+        lock (_gameBarNavigationGate)
+        {
+            if (!ReferenceEquals(channel, _gameBarNavigationChannel)) return;
+            _gameBarNavigationChannel = null;
+            channel.NavigationActive = false;
+            channel.Navigation.ApplyDecision(null);
+            _inputHub.SetGameBarNavigationState(false, 0);
+        }
+        _inputHub.CancelRecordGamepadCombo(channel);
+    }
+
     // Observation of the widget (for focus and global chords) is independent of
     // whether the current AppService channel has agreed to deliver actions.
     private void RefreshGameBarNavigation(GameBarUiChannel channel)

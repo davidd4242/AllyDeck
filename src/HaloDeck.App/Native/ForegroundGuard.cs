@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using HaloDeck.App.Bridge;
 using HaloDeck.App.Native.MultiScreen;
 using HaloDeck.Core.MultiScreen;
@@ -8,53 +9,126 @@ namespace HaloDeck.App.Native;
 
 internal static class ForegroundGuard
 {
+    private const int SurfaceCacheMs = 250;
+    private const int DecisionLogIntervalMs = 2000;
+    private static readonly object SurfaceGate = new();
+    private static readonly object DecisionLogGate = new();
+    private static readonly Dictionary<string, long> RecentDecisions = new();
+    private static GameBarSurface? _visibleSurface;
+    private static long _surfaceCacheExpiresAt;
     private static int _waitingForGameBarDismissal;
     private static App? CurrentApp => System.Windows.Application.Current as App;
-    // Cover the AppService connection gap before the first widgetVisibility message arrives.
-    public static bool HasGameBarClaim => CurrentApp?.HasGameBarForegroundClaim == true;
+
+    private readonly record struct GameBarSurface(string ProcessName, string ClassName, long Width, long Height);
 
     public static ForegroundOwner Classify(nint hwnd)
     {
-        if (hwnd == 0) return ForegroundOwner.Other;
+        var (pid, name) = ResolveWindowProcess(hwnd);
+        return FrontendFocusArbitrator.ClassifyForeground(name, pid == Environment.ProcessId,
+            pid != 0 && pid == CurrentApp?.TrackedGameProcessId);
+    }
+
+    private static (int Pid, string? Name) ResolveWindowProcess(nint hwnd, Dictionary<int, string?>? processNames = null)
+    {
+        if (hwnd == 0) return default;
         Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid > int.MaxValue) return ForegroundOwner.Other;
-        if (pid == (uint)Environment.ProcessId) return ForegroundOwner.Self;
+        if (pid == 0 || pid > int.MaxValue) return default;
+        if (pid == (uint)Environment.ProcessId) return ((int)pid, null);
 
         int processId = (int)pid;
-        string? name = TryGetProcessName(processId);
+        string? name = TryGetProcessName(processId, processNames);
         if (WindowFilter.NormalizeProcessName(name).Equals(WindowFilter.UwpFrameHostProcess, StringComparison.OrdinalIgnoreCase))
         {
             int childPid = Win32WindowEnumerator.FindUwpCorePid(hwnd, processId);
             if (childPid > 0)
             {
                 processId = childPid;
-                name = TryGetProcessName(processId);
+                name = TryGetProcessName(processId, processNames);
             }
         }
-        return FrontendFocusArbitrator.ClassifyForeground(name, processId == Environment.ProcessId,
-            processId == CurrentApp?.TrackedGameProcessId);
+        return (processId, name);
     }
 
-    public static bool IsProtected(nint hwnd)
-        => FrontendFocusArbitrator.IsGameBarProtected(Classify(hwnd), HasGameBarClaim);
+    public static bool IsGameBarSurfacePresent()
+        => FindGameBarSurface(refresh: true) is not null;
+
+    private static GameBarSurface? FindGameBarSurface(bool refresh)
+    {
+        lock (SurfaceGate)
+        {
+            if (!refresh && Environment.TickCount64 < _surfaceCacheExpiresAt) return _visibleSurface;
+
+            var processNames = new Dictionary<int, string?>();
+            GameBarSurface? surface = null;
+            bool InspectWindow(nint hwnd, nint lParam)
+            {
+                if (!Win32Interop.IsWindowVisible(hwnd) ||
+                    !Win32Interop.GetWindowRect(hwnd, out var rect)) return true;
+
+                var (_, name) = ResolveWindowProcess(hwnd, processNames);
+                if (name is null || !FrontendFocusArbitrator.IsGameBarSurfaceProcess(name)) return true;
+
+                long width = (long)rect.Right - rect.Left;
+                long height = (long)rect.Bottom - rect.Top;
+                bool intersectsMonitor = Win32Interop.MonitorFromRect(ref rect, Win32Interop.MONITOR_DEFAULTTONULL) != 0;
+                int exStyle = Win32Interop.GetWindowLong(hwnd, Win32Interop.GWL_EXSTYLE);
+                if (!FrontendFocusArbitrator.IsVisibleGameBarSurface(width, height, intersectsMonitor,
+                        MultiScreenNative.ReadWindowCloak(hwnd),
+                        isTransparent: (exStyle & Win32Interop.WS_EX_TRANSPARENT) != 0,
+                        isLayered: (exStyle & Win32Interop.WS_EX_LAYERED) != 0,
+                        isIconic: Win32Interop.IsIconic(hwnd))) return true;
+
+                var className = new StringBuilder(256);
+                Win32Interop.GetClassNameW(hwnd, className, className.Capacity);
+                surface = new GameBarSurface(name, className.ToString(), width, height);
+                return false;
+            }
+            if (!Win32Interop.EnumDesktopWindows(0, InspectWindow, 0) && surface is null)
+                Win32Interop.EnumWindows(InspectWindow, 0);
+            _visibleSurface = surface;
+            _surfaceCacheExpiresAt = Environment.TickCount64 + SurfaceCacheMs;
+            return surface;
+        }
+    }
+
+    public static GameBarForegroundClaims GetClaims(ForegroundOwner owner, bool refreshSurface = false)
+        => GetClaims(owner, out _, refreshSurface);
+
+    private static GameBarForegroundClaims GetClaims(ForegroundOwner owner, out GameBarSurface? surface, bool refreshSurface = false)
+    {
+        surface = FindGameBarSurface(refreshSurface || owner == ForegroundOwner.GameBar);
+        bool surfacePresent = surface is not null;
+        return CurrentApp?.ReadGameBarForegroundClaims(surfacePresent) ?? new GameBarForegroundClaims { SurfacePresent = surfacePresent };
+    }
+
+    public static bool IsProtected(nint hwnd, bool refreshSurface = false)
+    {
+        var owner = Classify(hwnd);
+        return FrontendFocusArbitrator.IsGameBarProtected(owner, GetClaims(owner, refreshSurface));
+    }
 
     public static bool TryAllow(string callSite, bool xboxShellOnly = false, nint? expectedForeground = null)
     {
         nint hwnd = Win32Interop.GetForegroundWindow();
         var owner = Classify(hwnd);
-        bool allowed = FrontendFocusArbitrator.CanChangeForegroundOrZOrder(owner, HasGameBarClaim, xboxShellOnly)
+        var claims = GetClaims(owner, out var surface);
+        bool allowed = FrontendFocusArbitrator.CanChangeForegroundOrZOrder(owner, claims, xboxShellOnly)
             && (expectedForeground is null || expectedForeground == hwnd) && hwnd == Win32Interop.GetForegroundWindow();
-        LogDecision(callSite, owner, blocked: !allowed);
+        LogDecision(callSite, owner, claims, surface, blocked: !allowed);
         if (!allowed) return false;
 
-        // The audit log can do disk I/O. Recheck after it before calling a window API.
+        // Recheck after logging. A Game Bar surface can appear without changing the foreground HWND.
         nint latest = Win32Interop.GetForegroundWindow();
-        if (latest == hwnd && !HasGameBarClaim) return true;
-        LogDecision(callSite + ".Recheck", latest == hwnd ? owner : Classify(latest), blocked: true);
+        var latestOwner = latest == hwnd ? owner : Classify(latest);
+        var latestClaims = GetClaims(latestOwner, out var latestSurface, refreshSurface: true);
+        if (latest == hwnd && FrontendFocusArbitrator.CanChangeForegroundOrZOrder(latestOwner, latestClaims, xboxShellOnly) &&
+            latest == Win32Interop.GetForegroundWindow()) return true;
+        LogDecision(callSite + ".Recheck", latestOwner, latestClaims, latestSurface, blocked: true);
         return false;
     }
 
-    private static void LogDecision(string callSite, ForegroundOwner owner, bool blocked)
+    private static void LogDecision(
+        string callSite, ForegroundOwner owner, GameBarForegroundClaims claims, GameBarSurface? surface, bool blocked)
     {
         string category = owner switch
         {
@@ -64,7 +138,29 @@ internal static class ForegroundGuard
             ForegroundOwner.Self => "self",
             _ => "other"
         };
-        BridgeLog.Write($"foreground callSite={callSite} foreground={category} blocked={(blocked ? "true" : "false")}");
+        string message = $"foreground callSite={callSite} foreground={category} blocked={(blocked ? "true" : "false")}";
+        if (blocked)
+        {
+            message += $" coldStart={claims.ColdStart} connectPending={claims.ConnectPending} connecting={claims.Connecting}" +
+                       $" widgetVisible={claims.WidgetVisible} surfacePresent={claims.SurfacePresent} stale={claims.Stale}";
+            if (surface is { } window)
+            {
+                message += $" surfaceProcess={window.ProcessName} surfaceClass={window.ClassName}" +
+                           $" surfaceWidth={window.Width} surfaceHeight={window.Height}";
+            }
+        }
+
+        lock (DecisionLogGate)
+        {
+            long now = Environment.TickCount64;
+            if (RecentDecisions.TryGetValue(message, out long last) && now - last < DecisionLogIntervalMs) return;
+            foreach (var entry in RecentDecisions.ToArray())
+            {
+                if (now - entry.Value >= DecisionLogIntervalMs) RecentDecisions.Remove(entry.Key);
+            }
+            RecentDecisions[message] = now;
+            BridgeLog.Write(message);
+        }
     }
 
     public static async Task<bool> WaitForGameBarDismissalAsync(bool widgetActive)
@@ -80,8 +176,9 @@ internal static class ForegroundGuard
             while (Environment.TickCount64 < deadline && CurrentApp?.Dispatcher.HasShutdownStarted != true)
             {
                 nint foreground = Win32Interop.GetForegroundWindow();
+                var owner = Classify(foreground);
                 bool released = FrontendFocusArbitrator.HasGameBarReleasedForeground(
-                    Classify(foreground), HasGameBarClaim, foreground != 0 && foreground == Win32Interop.GetForegroundWindow());
+                    owner, GetClaims(owner), foreground != 0 && foreground == Win32Interop.GetForegroundWindow());
                 if (released && releasedOnLastPoll) return true;
                 releasedOnLastPoll = released;
                 await Task.Delay(75);
@@ -100,7 +197,16 @@ internal static class ForegroundGuard
         if (!TryAllow(callSite)) throw new InvalidOperationException("请先收起 Game Bar 后再试。");
     }
 
-    private static string? TryGetProcessName(int pid)
+    private static string? TryGetProcessName(int pid, Dictionary<int, string?>? processNames)
+    {
+        if (processNames is null) return ReadProcessName(pid);
+        if (processNames.TryGetValue(pid, out string? name)) return name;
+        name = ReadProcessName(pid);
+        processNames.Add(pid, name);
+        return name;
+    }
+
+    private static string? ReadProcessName(int pid)
     {
         try
         {

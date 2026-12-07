@@ -4,6 +4,12 @@ namespace HaloDeck.Core.Services;
 
 public enum ForegroundOwner { Other, XboxShell, GameBar, Game, Self }
 
+public readonly record struct GameBarForegroundClaims(
+    bool ColdStart, bool ConnectPending, bool Connecting, bool WidgetVisible, bool SurfacePresent, bool Stale)
+{
+    public bool HasWidgetClaim => WidgetVisible && SurfacePresent && !Stale;
+}
+
 /// <summary>
 /// Pure focus &amp; controller-target arbitration rules ensuring HaloDeck UI and a game
 /// never process controller input simultaneously.
@@ -15,30 +21,54 @@ public static class FrontendFocusArbitrator
     public const long RecentGamepadCloseWindowMs = 350;
     public const int MaxCloseReleaseWaitMs = 2500;
     public const int PostReleaseDrainMs = 160;
+    public const int GameBarConnectionClaimMs = 5000;
+    public const int GameBarWidgetStaleMs = 1000;
 
     public static ForegroundOwner ClassifyForeground(string? processName, bool isSelf, bool isTrackedGame)
     {
         if (isSelf) return ForegroundOwner.Self;
-        return WindowFilter.NormalizeProcessName(processName).ToUpperInvariant() switch
+        string name = WindowFilter.NormalizeProcessName(processName).ToUpperInvariant();
+        if (IsGameBarSurfaceProcessName(name) || name == "GAMEBARPRESENCEWRITER.EXE")
+            return ForegroundOwner.GameBar;
+        return name switch
         {
-            "GAMEBAR.EXE" or "GAMEBARFTSERVER.EXE" or "GAMEBARPRESENCEWRITER.EXE" or
-                "XBOXGAMEBARWIDGETS.EXE" or "ALLYDECK.GAMEBARWIDGET.EXE" => ForegroundOwner.GameBar,
             "XBOXAPP.EXE" or "XBOXPCAPP.EXE" or "XBOXPCAPPFT.EXE" => ForegroundOwner.XboxShell,
             _ => isTrackedGame ? ForegroundOwner.Game : ForegroundOwner.Other
         };
     }
 
-    public static bool IsGameBarProtected(ForegroundOwner owner, bool widgetVisible)
-        => widgetVisible || owner == ForegroundOwner.GameBar;
+    public static bool IsGameBarSurfaceProcess(string? processName)
+        => IsGameBarSurfaceProcessName(WindowFilter.NormalizeProcessName(processName).ToUpperInvariant());
 
-    public static bool CanChangeForegroundOrZOrder(ForegroundOwner owner, bool widgetVisible, bool xboxShellOnly = false)
-        => !IsGameBarProtected(owner, widgetVisible) && (!xboxShellOnly || owner == ForegroundOwner.XboxShell);
+    public static bool IsVisibleGameBarSurface(
+        long width, long height, bool intersectsMonitor, WindowCloak cloak,
+        bool isTransparent, bool isLayered, bool isIconic)
+        => width >= 64 && height >= 64 && intersectsMonitor && cloak == WindowCloak.None &&
+           !(isTransparent && isLayered && isIconic);
 
-    public static bool HasGameBarReleasedForeground(ForegroundOwner owner, bool widgetVisible, bool hasForeground)
-        => hasForeground && !IsGameBarProtected(owner, widgetVisible);
+    private static bool IsGameBarSurfaceProcessName(string normalizedName)
+        => normalizedName is "GAMEBAR.EXE" or "GAMEBARFTSERVER.EXE" or "XBOXGAMEBARWIDGETS.EXE" or "ALLYDECK.GAMEBARWIDGET.EXE";
 
-    public static bool ShouldRequestGameBarDismissal(ForegroundOwner owner, bool widgetVisible, bool widgetActive)
-        => owner == ForegroundOwner.GameBar || (owner == ForegroundOwner.XboxShell && widgetVisible && widgetActive);
+    public static bool IsGameBarConnectionClaimActive(long elapsedMs)
+        => elapsedMs >= 0 && elapsedMs < GameBarConnectionClaimMs;
+
+    public static bool ShouldMarkGameBarWidgetVisibilityStale(bool widgetVisible, bool surfacePresent, long missingSurfaceMs)
+        => widgetVisible && !surfacePresent && missingSurfaceMs >= GameBarWidgetStaleMs;
+
+    public static bool HasGameBarForegroundClaim(ForegroundOwner owner, GameBarForegroundClaims claims)
+        => owner == ForegroundOwner.GameBar || claims.ColdStart || claims.ConnectPending || claims.Connecting || claims.HasWidgetClaim;
+
+    public static bool IsGameBarProtected(ForegroundOwner owner, GameBarForegroundClaims claims)
+        => claims.SurfacePresent || HasGameBarForegroundClaim(owner, claims);
+
+    public static bool CanChangeForegroundOrZOrder(ForegroundOwner owner, GameBarForegroundClaims claims, bool xboxShellOnly = false)
+        => !IsGameBarProtected(owner, claims) && (!xboxShellOnly || owner == ForegroundOwner.XboxShell);
+
+    public static bool HasGameBarReleasedForeground(ForegroundOwner owner, GameBarForegroundClaims claims, bool hasForeground)
+        => hasForeground && !IsGameBarProtected(owner, claims);
+
+    public static bool ShouldRequestGameBarDismissal(ForegroundOwner owner, GameBarForegroundClaims claims, bool widgetActive)
+        => owner == ForegroundOwner.GameBar || (owner == ForegroundOwner.XboxShell && claims.HasWidgetClaim && widgetActive);
 
     public static bool ShouldEngageCloseFocusShield(
         bool isAnyButtonOrTriggerHeld,
@@ -97,9 +127,9 @@ public static class FrontendFocusArbitrator
         bool mainFocused,
         bool tabTipVisible,
         ForegroundOwner owner,
-        bool widgetVisible)
+        GameBarForegroundClaims claims)
         => withinSummonWindow && consoleInteractive && !mainFocused && !tabTipVisible &&
-           CanChangeForegroundOrZOrder(owner, widgetVisible, xboxShellOnly: true);
+           CanChangeForegroundOrZOrder(owner, claims, xboxShellOnly: true);
 
     public static bool ShouldReassertQamForeground(
         bool qamInteractiveVisible,

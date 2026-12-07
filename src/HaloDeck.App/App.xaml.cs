@@ -36,9 +36,10 @@ public partial class App : System.Windows.Application
     private WebUiBridge? _bridge;
     private GameBarActivationSignal? _gameBarSignal;
     private volatile GameBarBridgeHost? _gameBarHost;
-    private volatile bool _gameBarConnectPending;
-    private volatile bool _gameBarColdStart;
-    private int _gameBarConnectionsInProgress;
+    private readonly object _gameBarClaimGate = new();
+    private GameBarStartupClaim? _gameBarConnectPending;
+    private GameBarStartupClaim? _gameBarColdStart;
+    private readonly HashSet<GameBarStartupClaim> _gameBarConnectionsInProgress = new();
     private MainWindow? _mainWindow;
     private QamWindow? _qamWindow;
     private OverlayHudWindow? _overlayHudWindow;
@@ -66,8 +67,40 @@ public partial class App : System.Windows.Application
     private int _lastConsoleDisplayState = -1;
     private bool _sessionSwitchSubscribed;
 
-    internal bool HasGameBarForegroundClaim => _gameBarColdStart || _gameBarConnectPending ||
-        Volatile.Read(ref _gameBarConnectionsInProgress) != 0 || _gameBarHost?.IsWidgetVisible == true;
+    // The claim can expire without changing the startup or connection lifecycle.
+    private sealed class GameBarStartupClaim(string name)
+    {
+        private readonly long _startedAt = Environment.TickCount64;
+        private bool _loggedExpiry;
+
+        public bool IsActive(long now)
+        {
+            if (FrontendFocusArbitrator.IsGameBarConnectionClaimActive(now - _startedAt)) return true;
+            if (!_loggedExpiry)
+            {
+                _loggedExpiry = true;
+                BridgeLog.Write($"game bar: foreground claim expired claim={name}");
+            }
+            return false;
+        }
+    }
+
+    internal GameBarForegroundClaims ReadGameBarForegroundClaims(bool surfacePresent)
+    {
+        bool coldStart;
+        bool connectPending;
+        bool connecting = false;
+        lock (_gameBarClaimGate)
+        {
+            long now = Environment.TickCount64;
+            coldStart = _gameBarColdStart?.IsActive(now) == true;
+            connectPending = _gameBarConnectPending?.IsActive(now) == true;
+            foreach (var connection in _gameBarConnectionsInProgress) connecting |= connection.IsActive(now);
+        }
+        var (visible, stale) = _gameBarHost?.ObserveWidgetVisibility(surfacePresent) ?? default;
+        return new GameBarForegroundClaims(coldStart, connectPending, connecting, visible, surfacePresent, stale);
+    }
+
     internal int? TrackedGameProcessId => _bridge?.RunningGame is { IsCurrentlyRunning: true } game ? game.RunningPid : null;
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -98,7 +131,10 @@ public partial class App : System.Windows.Application
             : 0;
 
         bool isVerifyMode = verifyStartup || verifyComponents || verifyGui || captureDocs;
-        _gameBarColdStart = startGameBar && !isVerifyMode;
+        if (startGameBar && !isVerifyMode)
+        {
+            lock (_gameBarClaimGate) { _gameBarColdStart = new("coldStart"); }
+        }
 
         if (!isVerifyMode && relaunchWaitPid > 0 && relaunchWaitPid != Environment.ProcessId)
         {
@@ -302,14 +338,26 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        _gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
-        _gameBarHost.WidgetFocusChanged += () => _ = Dispatcher.InvokeAsync(() => UpdateUiActiveFlag());
-        if (startGameBar || _gameBarConnectPending)
+        var gameBarHost = new GameBarBridgeHost(_bridge, Dispatcher);
+        gameBarHost.WidgetFocusChanged += () => _ = Dispatcher.InvokeAsync(() => UpdateUiActiveFlag());
+        bool connectPending;
+        lock (_gameBarClaimGate)
         {
-            _ = ConnectGameBarAsync(_gameBarHost, startGameBar ? "--gamebar launch" : "signal during startup");
-            _gameBarConnectPending = false;
+            _gameBarHost = gameBarHost;
+            connectPending = _gameBarConnectPending is not null;
         }
-        _gameBarColdStart = false;
+        if (startGameBar || connectPending)
+        {
+            _ = ConnectGameBarAsync(gameBarHost, startGameBar ? "--gamebar launch" : "signal during startup");
+        }
+        lock (_gameBarClaimGate)
+        {
+            long now = Environment.TickCount64;
+            _gameBarConnectPending?.IsActive(now);
+            _gameBarColdStart?.IsActive(now);
+            _gameBarConnectPending = null;
+            _gameBarColdStart = null;
+        }
 
         ApplyOverlayHudFromSettings();
         InstallTopmostGuardianHooks();
@@ -393,23 +441,32 @@ public partial class App : System.Windows.Application
 
     private void OnGameBarActivationSignaled()
     {
-        var host = _gameBarHost;
-        if (host is null)
+        GameBarBridgeHost? host;
+        lock (_gameBarClaimGate)
         {
-            // 主实例还在初始化：记下来，初始化完成后连接；再查一次，避免和 OnStartup 里的赋值擦肩而过
-            _gameBarConnectPending = true;
             host = _gameBarHost;
-            if (host is null) return;
+            if (host is null)
+            {
+                _gameBarConnectPending ??= new("connectPending");
+                return;
+            }
         }
         _ = ConnectGameBarAsync(host, "signal from new instance");
-        _gameBarConnectPending = false;
     }
 
     private async Task ConnectGameBarAsync(GameBarBridgeHost host, string trigger)
     {
-        Interlocked.Increment(ref _gameBarConnectionsInProgress);
+        var claim = new GameBarStartupClaim("connecting");
+        lock (_gameBarClaimGate) { _gameBarConnectionsInProgress.Add(claim); }
         try { await host.ConnectAsync(trigger).ConfigureAwait(false); }
-        finally { Interlocked.Decrement(ref _gameBarConnectionsInProgress); }
+        finally
+        {
+            lock (_gameBarClaimGate)
+            {
+                claim.IsActive(Environment.TickCount64);
+                _gameBarConnectionsInProgress.Remove(claim);
+            }
+        }
     }
 
     private static async Task WaitForPreviousInstanceExitAsync(int pid)
@@ -525,7 +582,7 @@ public partial class App : System.Windows.Application
 
         _inputHub.ToggleConsoleRequested += () =>
         {
-            Dispatcher.InvokeAsync(ToggleMainConsole);
+            Dispatcher.InvokeAsync(ToggleMainConsoleAsync);
         };
 
         _inputHub.SendInsertToGameRequested += () =>
@@ -684,26 +741,27 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private void ToggleMainConsole()
+    private async Task ToggleMainConsoleAsync()
     {
         if (IsConsoleInteractive && _mainWindow is { } window &&
             (_inputHub?.ActiveGamepadTarget == "console" ||
-             Win32Interop.IsWindowOrChildForeground(new WindowInteropHelper(window).Handle)))
+             Win32Interop.IsWindowOrChildForeground(new WindowInteropHelper(window).Handle)) &&
+            !ForegroundGuard.IsGameBarSurfacePresent())
         {
             HideMainConsoleAndRestoreGame();
             return;
         }
-        ShowOrActivateMainConsole();
+        await ShowConsoleFromBridgeAsync(null);
     }
-
-    private void ShowOrActivateMainConsole() => TryShowMainConsole();
 
     private async Task<bool> ShowConsoleFromBridgeAsync(GameBarUiChannel? widget)
     {
-        if (widget is not null && ForegroundGuard.IsProtected(Win32Interop.GetForegroundWindow()))
+        if (ForegroundGuard.IsProtected(Win32Interop.GetForegroundWindow(), refreshSurface: true))
         {
             EndConsoleSummon();
-            if (!await ForegroundGuard.WaitForGameBarDismissalAsync(widget.NavigationActive)) return false;
+            bool widgetActive = widget?.NavigationActive ?? (_inputHub?.IsGameBarNavigationActive == true);
+            if (!await ForegroundGuard.WaitForGameBarDismissalAsync(widgetActive) &&
+                ForegroundGuard.IsGameBarSurfacePresent()) return false;
         }
         return TryShowMainConsole();
     }
@@ -767,13 +825,14 @@ public partial class App : System.Windows.Application
         var window = _mainWindow!;
         nint fg = Win32Interop.GetForegroundWindow();
         nint hwnd = new WindowInteropHelper(window).Handle;
+        var owner = ForegroundGuard.Classify(fg);
         if (FrontendFocusArbitrator.ShouldRetryConsoleForeground(
                 Environment.TickCount64 < _consoleFocusRetryUntil,
                 IsConsoleInteractive,
                 fg == hwnd || Win32Interop.IsChild(hwnd, fg),
                 HandheldToolboxService.ShouldCloseFromHookSnapshotFast(),
-                ForegroundGuard.Classify(fg),
-                ForegroundGuard.HasGameBarClaim))
+                owner,
+                ForegroundGuard.GetClaims(owner)))
         {
             ActivateMainConsole(window, retry: true);
             UpdateUiActiveFlag();
@@ -1100,6 +1159,9 @@ public partial class App : System.Windows.Application
                                  (_inputHub?.IsUiActive == true);
         if (!interactiveUiOpen)
         {
+            // Keep observing the widget while the desktop windows are hidden.
+            if (_gameBarHost?.IsWidgetVisible == true)
+                _ = ForegroundGuard.GetClaims(ForegroundGuard.Classify(Win32Interop.GetForegroundWindow()));
             return;
         }
 
@@ -1156,11 +1218,12 @@ public partial class App : System.Windows.Application
 
         bool tabTipVisible = HandheldToolboxService.ShouldCloseFromHookSnapshotFast();
         var owner = ForegroundGuard.Classify(fg);
-        bool gameBarProtected = FrontendFocusArbitrator.IsGameBarProtected(owner, ForegroundGuard.HasGameBarClaim);
-        bool gameBarOpen = owner == ForegroundOwner.GameBar || _inputHub.IsGameBarOverlayOpen;
+        var claims = ForegroundGuard.GetClaims(owner);
+        bool gameBarProtected = FrontendFocusArbitrator.IsGameBarProtected(owner, claims);
+        bool gameBarOpen = claims.SurfacePresent || _inputHub.IsGameBarOverlayOpen;
         if (gameBarProtected && _consoleFocusRetryUntil != 0) EndConsoleSummon();
         if (!gameBarProtected && _consoleFocusRetryUntil == 0) LowerConsoleAfterShell();
-        bool consoleShellFallback = !gameBarProtected && !gameBarOpen &&
+        bool consoleShellFallback = !gameBarProtected &&
                                     UpdateConsoleShellFallback(fg, mainHwnd, mainFocused, qamInteractive, tabTipVisible);
 
         string? nextTarget = FrontendFocusArbitrator.ResolveActiveUiTarget(
@@ -1317,7 +1380,7 @@ public partial class App : System.Windows.Application
     private void SetupTrayIcon()
     {
         var menu = new System.Windows.Forms.ContextMenuStrip();
-        _trayOpenConsoleItem = new System.Windows.Forms.ToolStripMenuItem("打开控制台", null, (_, _) => Dispatcher.Invoke(ShowOrActivateMainConsole));
+        _trayOpenConsoleItem = new System.Windows.Forms.ToolStripMenuItem("打开控制台", null, (_, _) => Dispatcher.InvokeAsync(() => ShowConsoleFromBridgeAsync(null)));
         _trayToggleQamItem = new System.Windows.Forms.ToolStripMenuItem("切换右侧快捷菜单 (QAM)", null, (_, _) => Dispatcher.InvokeAsync(async () =>
         {
             if (_qamWindow is not null) await _qamWindow.ToggleOverlayAsync();
@@ -1352,7 +1415,7 @@ public partial class App : System.Windows.Application
             Visible = true,
             ContextMenuStrip = menu
         };
-        _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowOrActivateMainConsole);
+        _trayIcon.DoubleClick += (_, _) => Dispatcher.InvokeAsync(() => ShowConsoleFromBridgeAsync(null));
         UpdateTrayLocalization(_bridge?.EffectiveLanguage ?? UiLanguageResolver.ResolveEffectiveLanguage(null));
     }
 
