@@ -53,6 +53,7 @@ public interface IWindowOps
     WindowCloak GetCloak(long hwnd);
     bool? IsOnCurrentVirtualDesktop(long hwnd);
     int Restore(long hwnd);
+    void ShowWithoutActivation(long hwnd);
     int Maximize(long hwnd);
     RectI GetRect(long hwnd);
     long GetMonitor(long hwnd);
@@ -118,25 +119,26 @@ public sealed class PlacementEngine
     }
 
     /// <summary>移动前的检查（不动窗口）。返回 null 表示可以移动。</summary>
-    public PlacementResult? Precheck(long hwnd, DisplayInfo? target)
+    public PlacementResult? Precheck(long hwnd, DisplayInfo? target, bool allowShellCloak = false)
     {
         if (hwnd == 0 || !_ops.IsWindow(hwnd)) return PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
         if (target is null) return PlacementResult.Fail(MsErrorCodes.DisplayGone, "目标屏幕未连接");
         if (_ops.IsTargetElevated(hwnd) && !_ops.IsSelfElevated)
             return PlacementResult.Fail(MsErrorCodes.ElevationRequired, "目标程序以管理员身份运行，AllyDeck 未提权，无法移动它的窗口");
         var cloak = _ops.GetCloak(hwnd);
-        var visibility = CheckCloak(hwnd, allowShellCloak: true, knownCloak: cloak);
+        var visibility = CheckCloak(hwnd, allowShellCloak, cloak, beforeMove: true);
         if (visibility is not null) return visibility;
         if (cloak == WindowCloak.None && _ops.IsExclusiveFullscreen(hwnd))
             return PlacementResult.Fail(MsErrorCodes.ExclusiveFullscreen, "目标程序处于独占全屏");
         return null;
     }
 
-    public PlacementResult Move(long hwnd, DisplayInfo? target, PlacementMode mode)
-        => MoveWhen(hwnd, mode, () => target, null)!;
+    public PlacementResult Move(long hwnd, DisplayInfo? target, PlacementMode mode, bool allowShellCloak = false)
+        => MoveWhen(hwnd, mode, () => target, null, allowShellCloak)!;
 
     // 规则的状态判断与实际移动共用同一个 HWND 的执行顺序。null 表示排队期间决定已失效。
-    public PlacementResult? MoveWhen(long hwnd, PlacementMode mode, Func<DisplayInfo?> selectTarget, Func<bool>? ruleIsCurrent)
+    public PlacementResult? MoveWhen(long hwnd, PlacementMode mode, Func<DisplayInfo?> selectTarget, Func<bool>? ruleIsCurrent,
+        bool allowShellCloak = false)
     {
         long start = Stopwatch.GetTimestamp();
         TimeSpan Remaining()
@@ -185,11 +187,11 @@ public sealed class PlacementEngine
                 CheckActive();
                 var target = selectTarget();
                 if (target is null && ruleIsCurrent is not null) return null;
-                var pre = Precheck(hwnd, target);
+                var pre = Precheck(hwnd, target, allowShellCloak);
                 if (pre is not null) return pre;
                 int error = _ops.CheckResponsive(hwnd);
-                if (error != 0) return MapError(hwnd, error);
-                var result = MoveCore(hwnd, target!, mode, slot, CheckActive);
+                if (error != 0) return MapError(hwnd, error, allowShellCloak);
+                var result = MoveCore(hwnd, target!, mode, slot, CheckActive, allowShellCloak);
                 if (slot.Destroyed) return PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
                 return result;
             }
@@ -198,7 +200,7 @@ public sealed class PlacementEngine
             {
                 return ruleIsCurrent is not null ? null : PlacementResult.Fail(MsErrorCodes.Unknown, "窗口操作被取消");
             }
-            catch (System.ComponentModel.Win32Exception ex) { return MapError(hwnd, ex.NativeErrorCode); }
+            catch (System.ComponentModel.Win32Exception ex) { return MapError(hwnd, ex.NativeErrorCode, allowShellCloak); }
             catch (Exception ex)
             {
                 return _ops.IsWindow(hwnd)
@@ -241,31 +243,38 @@ public sealed class PlacementEngine
 
     private static PlacementResult TimeoutResult() => PlacementResult.Fail(MsErrorCodes.MoveTimeout, "等待窗口响应超时");
 
-    private PlacementResult MoveCore(long hwnd, DisplayInfo display, PlacementMode mode, WindowSlot slot, Action check)
+    private PlacementResult MoveCore(long hwnd, DisplayInfo display, PlacementMode mode, WindowSlot slot, Action check,
+        bool allowShellCloak)
     {
         if (_ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd))
         {
             bool wasMinimized = _ops.IsMinimized(hwnd);
             check();
             int err = _ops.Restore(hwnd);
-            if (err != 0) return MapError(hwnd, err);
+            if (err != 0) return MapError(hwnd, err, allowShellCloak);
             // WPF_RESTORETOMAXIMIZED：第一次还原只从最小化回到最大化。
             if (wasMinimized && !_ops.IsMinimized(hwnd) && _ops.IsMaximized(hwnd))
             {
                 check();
                 err = _ops.Restore(hwnd);
-                if (err != 0) return MapError(hwnd, err);
+                if (err != 0) return MapError(hwnd, err, allowShellCloak);
             }
-            if (_ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd)) return Unmet(hwnd);
+            if (_ops.IsMinimized(hwnd) || _ops.IsMaximized(hwnd)) return Unmet(hwnd, allowShellCloak);
+        }
+        else if (allowShellCloak && WindowFilter.IsShellCloak(_ops.GetCloak(hwnd)))
+        {
+            // FSE 可以在窗口已显示的情况下继续施加 cloak。
+            check();
+            _ops.ShowWithoutActivation(hwnd);
         }
 
         var before = _ops.GetRect(hwnd);
-        if (before.Area == 0) return Unmet(hwnd);
+        if (before.Area == 0) return Unmet(hwnd, allowShellCloak);
         var saved = slot.Saved;
         int sourceDpi = saved?.Dpi ?? _ops.GetDpiForMonitor(_ops.GetMonitor(hwnd));
         var keep = PlacementMath.KeepTarget(saved?.Rect ?? before, sourceDpi, display);
         if (mode != PlacementMode.Borderless && saved is null)
-            return Position(hwnd, display, mode, keep, false, check);
+            return Position(hwnd, display, mode, keep, false, check, allowShellCloak);
 
         // 写第一项样式之前保存完整状态。失败时回到本次操作之前的样式和矩形；
         // 长期保存的原始记录用于跨屏 DPI 换算，以及回滚失败后的下一次恢复。
@@ -279,8 +288,10 @@ public sealed class PlacementEngine
         slot.Saved = original;
         slot.Borderless = false;
         int error = _ops.SetStyles(hwnd, style, exStyle, check);
-        var result = error == 0 ? Position(hwnd, display, mode, keep, true, check) : MapError(hwnd, error);
-        if (result.Ok && !HasBorderStyles(hwnd, style, exStyle)) result = Unmet(hwnd);
+        var result = error == 0
+            ? Position(hwnd, display, mode, keep, true, check, allowShellCloak)
+            : MapError(hwnd, error, allowShellCloak);
+        if (result.Ok && !HasBorderStyles(hwnd, style, exStyle)) result = Unmet(hwnd, allowShellCloak);
         if (result.Ok)
         {
             slot.Borderless = borderless;
@@ -303,15 +314,16 @@ public sealed class PlacementEngine
         return result;
     }
 
-    private PlacementResult Position(long hwnd, DisplayInfo display, PlacementMode mode, RectI keep, bool frameChanged, Action check)
+    private PlacementResult Position(long hwnd, DisplayInfo display, PlacementMode mode, RectI keep, bool frameChanged,
+        Action check, bool allowShellCloak)
     {
         check();
         int error = _ops.SetRect(hwnd, mode == PlacementMode.Borderless ? display.Bounds : keep, frameChanged);
-        if (error != 0) return MapError(hwnd, error);
-        if (mode == PlacementMode.Borderless) return Verify(hwnd, display, mode, check);
+        if (error != 0) return MapError(hwnd, error, allowShellCloak);
+        if (mode == PlacementMode.Borderless) return Verify(hwnd, display, mode, check, allowShellCloak);
         if (mode == PlacementMode.Maximize)
         {
-            if (!display.MonitorHandles.Contains(_ops.GetMonitor(hwnd))) return Unmet(hwnd);
+            if (!display.MonitorHandles.Contains(_ops.GetMonitor(hwnd))) return Unmet(hwnd, allowShellCloak);
             check();
             error = _ops.Maximize(hwnd);
         }
@@ -328,14 +340,14 @@ public sealed class PlacementEngine
                 }
             }
         }
-        if (error != 0) return MapError(hwnd, error);
-        return Verify(hwnd, display, mode, check);
+        if (error != 0) return MapError(hwnd, error, allowShellCloak);
+        return Verify(hwnd, display, mode, check, allowShellCloak);
     }
 
-    private PlacementResult Verify(long hwnd, DisplayInfo display, PlacementMode mode, Action check)
+    private PlacementResult Verify(long hwnd, DisplayInfo display, PlacementMode mode, Action check, bool allowShellCloak)
     {
         // 外壳可能在 SetWindowPos 返回后才更新 cloak；留出短暂的合成器处理时间。
-        for (int attempt = 0; attempt < 3 && _ops.GetCloak(hwnd) == WindowCloak.Shell; attempt++)
+        for (int attempt = 0; !allowShellCloak && attempt < 3 && _ops.GetCloak(hwnd) == WindowCloak.Shell; attempt++)
         {
             check();
             Thread.Sleep(50);
@@ -352,8 +364,8 @@ public sealed class PlacementEngine
             _ => !_ops.IsMaximized(hwnd) && rect == PlacementMath.CenterInWorkArea(rect.Width, rect.Height, display.WorkArea)
         };
         return matches && _ops.IsWindow(hwnd)
-            ? CheckCloak(hwnd, allowShellCloak: false) ?? PlacementResult.Success(rect)
-            : Unmet(hwnd);
+            ? CheckCloak(hwnd, allowShellCloak) ?? PlacementResult.Success(rect)
+            : Unmet(hwnd, allowShellCloak);
     }
 
     private bool HasBorderStyles(long hwnd, uint style, uint exStyle)
@@ -362,33 +374,34 @@ public sealed class PlacementEngine
         return ((actual.Style ^ style) & BorderStyleMask) == 0 && ((actual.ExStyle ^ exStyle) & BorderExStyleMask) == 0;
     }
 
-    private PlacementResult Unmet(long hwnd) => _ops.IsWindow(hwnd)
-        ? CheckCloak(hwnd, allowShellCloak: false) ?? PlacementResult.Fail(MsErrorCodes.Unknown, "窗口未达到请求的位置或状态")
+    private PlacementResult Unmet(long hwnd, bool allowShellCloak) => _ops.IsWindow(hwnd)
+        ? CheckCloak(hwnd, allowShellCloak) ?? PlacementResult.Fail(MsErrorCodes.Unknown, "窗口未达到请求的位置或状态")
         : PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
 
-    private PlacementResult? CheckCloak(long hwnd, bool allowShellCloak, WindowCloak? knownCloak = null)
+    private PlacementResult? CheckCloak(long hwnd, bool allowShellCloak, WindowCloak? knownCloak = null, bool beforeMove = false)
     {
         var cloak = knownCloak ?? _ops.GetCloak(hwnd);
-        if (cloak == WindowCloak.None && (allowShellCloak || _ops.IsVisible(hwnd))) return null;
-        if (cloak == WindowCloak.Shell)
+        if (cloak == WindowCloak.None && (beforeMove || _ops.IsVisible(hwnd))) return null;
+        if (cloak == WindowCloak.Shell || (allowShellCloak && WindowFilter.IsShellCloak(cloak)))
         {
             bool? currentDesktop = _ops.IsOnCurrentVirtualDesktop(hwnd);
             if (currentDesktop == false)
                 return PlacementResult.Fail(MsErrorCodes.WindowOnOtherDesktop, "请切换到目标窗口所在的虚拟桌面后再移屏");
-            if (allowShellCloak && currentDesktop == true) return null;
+            // 桌面模式继续允许尝试移动已确认在当前桌面的纯 Shell cloak 窗口，完成时仍需验证可见。
+            if (allowShellCloak || (beforeMove && currentDesktop == true)) return null;
         }
         return PlacementResult.Fail(MsErrorCodes.WindowCloaked,
             "窗口仍被隐藏或可见性无法确认，请先在 Xbox 全屏体验或桌面中打开该窗口再重试");
     }
 
-    private PlacementResult MapError(long hwnd, int win32Error)
+    private PlacementResult MapError(long hwnd, int win32Error, bool allowShellCloak)
     {
         if (!_ops.IsWindow(hwnd) || win32Error == ErrorInvalidWindowHandle)
             return PlacementResult.Fail(MsErrorCodes.WindowGone, "窗口已关闭");
         if (win32Error == ErrorTimeout) return TimeoutResult();
         if (win32Error == ErrorAccessDenied)
             return PlacementResult.Fail(MsErrorCodes.ElevationRequired, "访问被拒绝（目标程序权限更高），请以管理员身份运行 AllyDeck");
-        return CheckCloak(hwnd, allowShellCloak: false)
+        return CheckCloak(hwnd, allowShellCloak)
             ?? PlacementResult.Fail(MsErrorCodes.Unknown, $"Win32 错误 {win32Error}");
     }
 }

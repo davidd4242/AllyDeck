@@ -162,8 +162,12 @@ internal sealed class MultiScreenService : IDisposable
     private bool TryReadEligible(long hwnd, Dictionary<int, string?>? exeCache, out Win32WindowEnumerator.RawWindow raw)
     {
         raw = ReadExternalWindow(hwnd, exeCache)!;
-        return raw is not null && WindowFilter.IsEligible(raw.Candidate, _selfPid);
+        return raw is not null && WindowFilter.IsEligible(raw.Candidate, _selfPid,
+            WindowFilter.IsShellCloak(raw.Candidate.Cloak) && IsFseSessionActive(exeCache));
     }
+
+    private bool IsFseSessionActive(Dictionary<int, string?>? exeCache = null)
+        => _enumerator.GetFseSessionSource(exeCache: exeCache) != FseSessionSource.None;
 
     private WindowInfo BuildInfo(Win32WindowEnumerator.RawWindow raw, DisplaySnapshot snap, bool includeIcon)
     {
@@ -197,11 +201,10 @@ internal sealed class MultiScreenService : IDisposable
         var snap = CurrentDisplays();
         var cache = new Dictionary<int, string?>();
         var list = new List<WindowInfo>();
-        long fg = GetForegroundWindow();
         var handles = _enumerator.EnumerateTopLevel();
-        string shellProcess = "", shellClass = "";
-        var fse = new Lazy<bool>(() => _enumerator.HasActiveFseShell(fg, handles, cache, out shellProcess, out shellClass));
+        var fse = _enumerator.GetFseSessionSource(handles, cache);
         int visible = 0, minimized = 0, shellCloaked = 0, appCloaked = 0, inheritedCloak = 0, otherDesktop = 0, unknown = 0, failed = 0;
+        int excludedCloak = 0, excludedOtherDesktop = 0, excludedNoTitle = 0, excludedOwnerOrTool = 0;
         foreach (var h in handles)
         {
             try
@@ -210,15 +213,23 @@ internal sealed class MultiScreenService : IDisposable
                 if (raw is null) continue;
                 var c = raw.Candidate;
                 if (c.IsVisible) visible++;
-                if (c.Cloak == WindowCloak.Shell) shellCloaked++;
                 if (c.IsOnCurrentVirtualDesktop == false) otherDesktop++;
                 if (c.Cloak == WindowCloak.Unknown) unknown++;
                 else
                 {
+                    if ((c.Cloak & WindowCloak.Shell) != 0) shellCloaked++;
                     if ((c.Cloak & WindowCloak.App) != 0) appCloaked++;
                     if ((c.Cloak & WindowCloak.Inherited) != 0) inheritedCloak++;
                 }
-                if (!WindowFilter.IsEligible(c, _selfPid, c.Cloak == WindowCloak.Shell && fse.Value)) continue;
+                switch (WindowFilter.GetExclusionReason(c, _selfPid, fse != FseSessionSource.None))
+                {
+                    case WindowExclusionReason.None: break;
+                    case WindowExclusionReason.Cloak: excludedCloak++; continue;
+                    case WindowExclusionReason.OtherDesktop: excludedOtherDesktop++; continue;
+                    case WindowExclusionReason.NoTitle: excludedNoTitle++; continue;
+                    case WindowExclusionReason.OwnerOrTool: excludedOwnerOrTool++; continue;
+                    default: continue;
+                }
                 var info = BuildInfo(raw, snap, includeIcons);
                 if (info.State == "minimized") minimized++;
                 list.Add(info);
@@ -228,9 +239,17 @@ internal sealed class MultiScreenService : IDisposable
                 failed++;
             }
         }
+        string fseSource = fse switch
+        {
+            FseSessionSource.Ft => "ft",
+            FseSessionSource.FullscreenShell => "fullscreenShell",
+            _ => "none"
+        };
         _log($"multiscreen windows: total={handles.Count} visible={visible} eligible={list.Count} minimized={minimized} " +
             $"shellCloaked={shellCloaked} appCloaked={appCloaked} inheritedCloak={inheritedCloak} otherDesktop={otherDesktop} " +
-            $"unknownCloak={unknown} failed={failed} fseActive={fse.Value} shellProcess={shellProcess} shellClass={shellClass}");
+            $"unknownCloak={unknown} failed={failed} fseActive={fse != FseSessionSource.None} fseSource={fseSource} " +
+            $"excludedCloak={excludedCloak} excludedOtherDesktop={excludedOtherDesktop} " +
+            $"excludedNoTitle={excludedNoTitle} excludedOwner/tool={excludedOwnerOrTool}");
         return new MsWindowsResult { SelfElevated = _ops.IsSelfElevated, Windows = list };
     }
 
@@ -254,8 +273,7 @@ internal sealed class MultiScreenService : IDisposable
         var eligible = new Dictionary<long, Win32WindowEnumerator.RawWindow?>();
         long fg = GetForegroundWindow();
         var handles = new Lazy<IReadOnlyList<long>>(_enumerator.EnumerateTopLevel);
-        string shellProcess = "", shellClass = "";
-        var fse = new Lazy<bool>(() => _enumerator.HasActiveFseShell(fg, handles.Value, cache, out shellProcess, out shellClass));
+        var fse = new Lazy<bool>(() => _enumerator.GetFseSessionSource(handles.Value, cache) != FseSessionSource.None);
         Win32WindowEnumerator.RawWindow? current = null;
         bool IsEligible(long h)
         {
@@ -264,7 +282,7 @@ internal sealed class MultiScreenService : IDisposable
                 var raw = ReadExternalWindow(h, cache);
                 if (h == fg) current = raw;
                 r = raw is not null && WindowFilter.IsEligible(raw.Candidate, _selfPid,
-                    raw.Candidate.Cloak == WindowCloak.Shell && fse.Value) ? raw : null;
+                    WindowFilter.IsShellCloak(raw.Candidate.Cloak) && fse.Value) ? raw : null;
                 eligible[h] = r;
             }
             return r is not null;
@@ -282,7 +300,7 @@ internal sealed class MultiScreenService : IDisposable
         bool fseActive = (fse.IsValueCreated || current?.Candidate.IsFseShell == true) && fse.Value;
         string diagnostic = $"multiscreen foreground: process={current?.Candidate.ProcessName} class={current?.Candidate.ClassName} " +
             $"shell={current?.Candidate.IsFseShell == true} fseChecked={fse.IsValueCreated} fseActive={fseActive} " +
-            $"shellProcess={shellProcess} shellClass={shellClass} foundProgram={pick is not null}";
+            $"foundProgram={pick is not null}";
         if (Interlocked.Exchange(ref _lastForegroundDiagnostic, diagnostic) != diagnostic) _log(diagnostic);
         if (pick is null)
         {
@@ -349,9 +367,10 @@ internal sealed class MultiScreenService : IDisposable
             return new MsMoveResult { Ok = false, ErrorCode = "ForegroundBlocked", Message = "请先收起 Game Bar 再移动此窗口", Hwnd = hText, DisplayId = displayId };
 
         var target = snap.FindById(displayId);
+        bool allowShellCloak = target is not null && IsFseSessionActive();
         var result = target is null || identityMatches is null
-            ? _placement.Move(hwnd, target, mode)
-            : _placement.MoveWhen(hwnd, mode, () => target, identityMatches)
+            ? _placement.Move(hwnd, target, mode, allowShellCloak)
+            : _placement.MoveWhen(hwnd, mode, () => target, identityMatches, allowShellCloak)
                 ?? PlacementResult.Fail(MsErrorCodes.WindowGone, "目标窗口已关闭或已被替换");
 
         RuleView? ruleView = null;
@@ -372,7 +391,7 @@ internal sealed class MultiScreenService : IDisposable
 
         ScheduleForegroundCheck();
         _log($"multiscreen move: process={raw.Candidate.ProcessName} class={raw.Candidate.ClassName} " +
-            $"shellCloakedBefore={raw.Candidate.Cloak == WindowCloak.Shell} ok={result.Ok} " +
+            $"shellCloakedBefore={WindowFilter.IsShellCloak(raw.Candidate.Cloak)} ok={result.Ok} " +
             $"visibilityBlocked={result.ErrorCode is MsErrorCodes.WindowCloaked or MsErrorCodes.WindowOnOtherDesktop}");
         return new MsMoveResult
         {
@@ -566,7 +585,7 @@ internal sealed class MultiScreenService : IDisposable
             var fresh = _runner.EvaluateForRule(ToState(live, snap), decision.Rule, snap);
             return fresh is not null && fresh.Target.Id == decision.Target.Id ? fresh.Target : null;
         }
-        var result = _placement.MoveWhen(h, decision.Mode, SelectTarget, Current);
+        var result = _placement.MoveWhen(h, decision.Mode, SelectTarget, Current, IsFseSessionActive());
         if (result?.Ok == true) ScheduleForegroundCheck();
         if (result is null || _disposed) return;
         _rules.IfCurrent(decision.Rule, () => PublishRuleApplied(decision, raw, trigger, result));

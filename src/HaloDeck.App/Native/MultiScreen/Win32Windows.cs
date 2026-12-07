@@ -38,6 +38,12 @@ internal sealed class Win32WindowOps : IWindowOps
         return 0;
     }
 
+    public void ShowWithoutActivation(long hwnd)
+    {
+        const uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+        SetWindowPos((nint)hwnd, 0, 0, 0, 0, 0, flags);
+    }
+
     public int Maximize(long hwnd)
     {
         if (!ForegroundGuard.TryAllow("Win32WindowOps.Maximize")) return PlacementEngine.ErrorAccessDenied;
@@ -155,6 +161,10 @@ internal sealed class Win32WindowOps : IWindowOps
 /// <summary>枚举顶层窗口、解析进程、取图标。</summary>
 internal sealed class Win32WindowEnumerator
 {
+    private const int FseCacheMs = 1500;
+    private readonly object _fseGate = new();
+    private FseSessionSource _fseSource;
+    private long _fseExpiresAt;
     private readonly object _iconGate = new();
     private readonly Dictionary<string, string?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
     private const int IconCacheMax = 256;
@@ -185,13 +195,14 @@ internal sealed class Win32WindowEnumerator
         uint style = (uint)(long)GetWindowLongPtr(h, GWL_STYLE);
         uint ex = (uint)(long)GetWindowLongPtr(h, GWL_EXSTYLE);
         var cloak = ReadWindowCloak(h);
+        bool hasShellFlag = cloak != WindowCloak.Unknown && (cloak & WindowCloak.Shell) != 0;
 
         int realPid = (int)pid;
         bool uwp = string.Equals(cls, WindowFilter.UwpFrameClass, StringComparison.Ordinal);
         bool hasLiveUwpContent = false;
         if (uwp)
         {
-            int child = FindUwpCorePid(h, (int)pid, requireLiveContent: cloak == WindowCloak.Shell);
+            int child = FindUwpCorePid(h, (int)pid, requireLiveContent: hasShellFlag);
             if (child > 0)
             {
                 realPid = child;
@@ -214,67 +225,62 @@ internal sealed class Win32WindowEnumerator
             ExStyle = ex,
             HasOwner = GetWindow(h, GW_OWNER) != 0,
             Cloak = cloak,
-            IsOnCurrentVirtualDesktop = cloak == WindowCloak.Shell ? IsOnCurrentVirtualDesktop(h) : null,
-            IsFseShell = IsFseShell(h, procName),
+            IsOnCurrentVirtualDesktop = hasShellFlag ? IsOnCurrentVirtualDesktop(h) : null,
+            IsFseShell = GetFseShellSource(h, procName, style) != FseSessionSource.None,
             HasLiveUwpContent = hasLiveUwpContent
         };
         return new RawWindow(cand, pid, exe, uwp);
     }
 
-    public bool HasActiveFseShell(long foreground, IReadOnlyList<long> windows, Dictionary<int, string?> exeCache,
-        out string processName, out string className)
+    public FseSessionSource GetFseSessionSource(IReadOnlyList<long>? windows = null, Dictionary<int, string?>? exeCache = null)
     {
-        bool Check(nint h, bool isForeground, out string name)
+        lock (_fseGate)
         {
-            name = "";
-            if (h == 0 || !IsWindowVisible(h) || IsIconic(h)) return false;
-            bool coversMonitor = CoversMonitor(h);
-            if (!coversMonitor && !isForeground) return false;
-            GetWindowThreadProcessId(h, out uint pid);
-            int realPid = (int)pid;
-            if (ReadClass(h) == WindowFilter.UwpFrameClass)
-            {
-                int child = FindUwpCorePid(h, realPid);
-                if (child > 0) realPid = child;
-            }
-            name = ReadProcessName(realPid, ResolveExe(realPid, exeCache));
-            return WindowFilter.IsFseShell(name, coversMonitor && HasFullscreenStyle(h)) &&
-                ReadWindowCloak(h) == WindowCloak.None;
+            if (Environment.TickCount64 < _fseExpiresAt) return _fseSource;
+            _fseSource = FindFseSessionSource(windows ?? EnumerateTopLevel(), exeCache ?? new Dictionary<int, string?>());
+            _fseExpiresAt = Environment.TickCount64 + FseCacheMs;
+            return _fseSource;
         }
-
-        className = "";
-        if (Check((nint)foreground, true, out processName))
-        {
-            className = ReadClass((nint)foreground);
-            return true;
-        }
-        foreach (long hwnd in windows)
-        {
-            if (hwnd == foreground || !Check((nint)hwnd, false, out processName)) continue;
-            className = ReadClass((nint)hwnd);
-            return true;
-        }
-        processName = "";
-        return false;
     }
 
-    private static bool IsFseShell(nint hwnd, string processName)
-        => WindowFilter.IsFseShell(processName, false)
-           || (WindowFilter.IsFseShell(processName, true) && HasFullscreenStyle(hwnd) && CoversMonitor(hwnd));
+    private static FseSessionSource FindFseSessionSource(IReadOnlyList<long> windows, Dictionary<int, string?> exeCache)
+    {
+        // Shell 的窗口在其他应用占据前台时也能标识整个 FSE 会话。
+        var session = FseSessionSource.None;
+        foreach (long hwnd in windows)
+        {
+            nint h = (nint)hwnd;
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == 0) continue;
+            uint style = (uint)(long)GetWindowLongPtr(h, GWL_STYLE);
+            var source = GetFseShellSource(h, ReadProcessName((int)pid, ResolveExe((int)pid, exeCache)), style);
+            if (source == FseSessionSource.None && ReadClass(h) == WindowFilter.UwpFrameClass)
+            {
+                int child = FindUwpCorePid(h, (int)pid);
+                if (child > 0) source = GetFseShellSource(h, ReadProcessName(child, ResolveExe(child, exeCache)), style);
+            }
+            if (source == FseSessionSource.Ft) return source;
+            if (source == FseSessionSource.FullscreenShell) session = source;
+        }
+        return session;
+    }
 
-    // 普通带标题栏的 Xbox 桌面客户端最大化时仍是应用窗口。
-    private static bool HasFullscreenStyle(nint hwnd)
-        => !IsZoomed(hwnd) || ((uint)(long)GetWindowLongPtr(hwnd, GWL_STYLE) & WindowFilter.WS_CAPTION) != WindowFilter.WS_CAPTION;
+    private static FseSessionSource GetFseShellSource(nint hwnd, string processName, uint style)
+    {
+        var source = WindowFilter.GetFseShellSource(processName, style, coversMonitor: true);
+        return source == FseSessionSource.FullscreenShell && !CoversMonitor(hwnd) ? FseSessionSource.None : source;
+    }
 
     private static bool CoversMonitor(nint hwnd)
     {
         using var dpiScope = PerMonitorDpi();
-        if (DwmGetWindowBounds(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out var rect, Marshal.SizeOf<RECT>()) != 0 &&
-            !GetWindowRect(hwnd, out rect)) return false;
         var monitor = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>(), szDevice = "" };
         if (!GetMonitorInfo(MonitorFromWindow(hwnd, 0), ref monitor)) return false;
         var bounds = monitor.rcMonitor;
-        return rect.Left == bounds.Left && rect.Top == bounds.Top && rect.Right == bounds.Right && rect.Bottom == bounds.Bottom;
+        bool Matches(RECT rect) => rect.Left == bounds.Left && rect.Top == bounds.Top &&
+            rect.Right == bounds.Right && rect.Bottom == bounds.Bottom;
+        return (DwmGetWindowBounds(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out var rect, Marshal.SizeOf<RECT>()) == 0 && Matches(rect)) ||
+            (GetWindowRect(hwnd, out rect) && Matches(rect));
     }
 
     private static string ReadProcessName(int pid, string? exe)

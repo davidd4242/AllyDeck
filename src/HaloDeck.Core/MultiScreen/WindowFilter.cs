@@ -1,5 +1,22 @@
 namespace HaloDeck.Core.MultiScreen;
 
+public enum FseSessionSource
+{
+    None,
+    Ft,
+    FullscreenShell
+}
+
+public enum WindowExclusionReason
+{
+    None,
+    Other,
+    Cloak,
+    OtherDesktop,
+    NoTitle,
+    OwnerOrTool
+}
+
 /// <summary>
 /// “用户可见的顶层窗口”过滤规则（纯逻辑）：可见、非工具窗口、无 owner、标题非空，
 /// 排除 AllyDeck 自己、Game Bar 和 shell 窗口。
@@ -64,26 +81,37 @@ public static class WindowFilter
         "AllyDeckMultiScreenHost",
     };
 
-    public static bool IsFseShell(string processName, bool coversMonitor)
-        => processName.Equals("XboxPcAppFT.exe", StringComparison.OrdinalIgnoreCase)
-           || (coversMonitor && (processName.Equals("XboxPcApp.exe", StringComparison.OrdinalIgnoreCase)
-                                 || processName.Equals("XboxApp.exe", StringComparison.OrdinalIgnoreCase)));
+    public static FseSessionSource GetFseShellSource(string processName, uint style, bool coversMonitor)
+    {
+        if ((style & WS_CHILD) != 0) return FseSessionSource.None;
+        if (processName.Equals("XboxPcAppFT.exe", StringComparison.OrdinalIgnoreCase)) return FseSessionSource.Ft;
+        if (coversMonitor && (style & WS_CAPTION) != WS_CAPTION &&
+            (processName.Equals("XboxPcApp.exe", StringComparison.OrdinalIgnoreCase) ||
+             processName.Equals("XboxApp.exe", StringComparison.OrdinalIgnoreCase))) return FseSessionSource.FullscreenShell;
+        return FseSessionSource.None;
+    }
+
+    public static bool IsShellCloak(WindowCloak cloak)
+        => (cloak & (WindowCloak.Shell | WindowCloak.App)) == WindowCloak.Shell;
 
     public static bool IsEligible(WindowCandidate c, int selfProcessId, bool fseActive = false)
+        => GetExclusionReason(c, selfProcessId, fseActive) == WindowExclusionReason.None;
+
+    public static WindowExclusionReason GetExclusionReason(WindowCandidate c, int selfProcessId, bool fseActive)
     {
-        if (c.Handle == 0) return false;
-        if (!c.IsVisible) return false;
-        if ((c.Style & WS_CHILD) != 0) return false;
-        if ((c.ExStyle & WS_EX_TOOLWINDOW) != 0) return false;
-        if (c.HasOwner) return false;
-        if (c.Cloak != WindowCloak.None &&
-            !(fseActive && c.Cloak == WindowCloak.Shell && c.IsOnCurrentVirtualDesktop == true &&
-              c.ProcessName.Length > 0 && (!IsUwpFrame(c) || c.HasLiveUwpContent))) return false;
-        if (string.IsNullOrWhiteSpace(c.Title)) return false;
-        if (c.ProcessId == selfProcessId && selfProcessId != 0) return false;
-        if (c.IsFseShell || ExcludedClasses.Contains(c.ClassName)) return false;
-        if (!string.IsNullOrEmpty(c.ProcessName) && ExcludedProcesses.Contains(c.ProcessName)) return false;
-        return true;
+        if (c.Handle == 0 || !c.IsVisible || (c.Style & WS_CHILD) != 0) return WindowExclusionReason.Other;
+        if (c.HasOwner || (c.ExStyle & WS_EX_TOOLWINDOW) != 0) return WindowExclusionReason.OwnerOrTool;
+        if (c.Cloak != WindowCloak.None)
+        {
+            if (!fseActive || !IsShellCloak(c.Cloak)) return WindowExclusionReason.Cloak;
+            if (c.IsOnCurrentVirtualDesktop == false) return WindowExclusionReason.OtherDesktop;
+            if (c.ProcessName.Length == 0 || (IsUwpFrame(c) && !c.HasLiveUwpContent)) return WindowExclusionReason.Cloak;
+        }
+        if (string.IsNullOrWhiteSpace(c.Title)) return WindowExclusionReason.NoTitle;
+        if (c.ProcessId == selfProcessId && selfProcessId != 0) return WindowExclusionReason.Other;
+        if (c.IsFseShell || ExcludedClasses.Contains(c.ClassName)) return WindowExclusionReason.Other;
+        if (ExcludedProcesses.Contains(c.ProcessName)) return WindowExclusionReason.Other;
+        return WindowExclusionReason.None;
     }
 
     public static bool IsUwpFrame(WindowCandidate c)
