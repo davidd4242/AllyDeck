@@ -49,9 +49,6 @@ internal static class ForegroundGuard
         return (processId, name);
     }
 
-    public static bool IsGameBarSurfacePresent()
-        => FindGameBarSurface(refresh: true) is not null;
-
     private static GameBarSurface? FindGameBarSurface(bool refresh)
     {
         lock (SurfaceGate)
@@ -72,11 +69,16 @@ internal static class ForegroundGuard
                 long height = (long)rect.Bottom - rect.Top;
                 bool intersectsMonitor = Win32Interop.MonitorFromRect(ref rect, Win32Interop.MONITOR_DEFAULTTONULL) != 0;
                 int exStyle = Win32Interop.GetWindowLong(hwnd, Win32Interop.GWL_EXSTYLE);
+                bool hasZeroLayeredAlpha = (exStyle & Win32Interop.WS_EX_LAYERED) != 0 &&
+                    Win32Interop.GetLayeredWindowAttributes(hwnd, out _, out byte alpha, out uint flags) &&
+                    (flags & Win32Interop.LWA_ALPHA) != 0 && alpha == 0;
                 if (!FrontendFocusArbitrator.IsVisibleGameBarSurface(width, height, intersectsMonitor,
                         MultiScreenNative.ReadWindowCloak(hwnd),
                         isTransparent: (exStyle & Win32Interop.WS_EX_TRANSPARENT) != 0,
-                        isLayered: (exStyle & Win32Interop.WS_EX_LAYERED) != 0,
-                        isIconic: Win32Interop.IsIconic(hwnd))) return true;
+                        hasZeroLayeredAlpha: hasZeroLayeredAlpha,
+                        isIconic: Win32Interop.IsIconic(hwnd),
+                        isNoActivate: (exStyle & Win32Interop.WS_EX_NOACTIVATE) != 0,
+                        isToolWindow: (exStyle & Win32Interop.WS_EX_TOOLWINDOW) != 0)) return true;
 
                 var className = new StringBuilder(256);
                 Win32Interop.GetClassNameW(hwnd, className, className.Capacity);
@@ -107,6 +109,13 @@ internal static class ForegroundGuard
         return FrontendFocusArbitrator.IsGameBarProtected(owner, GetClaims(owner, refreshSurface));
     }
 
+    public static bool IsGameBarOpen(nint hwnd, bool refreshSurface = false)
+    {
+        var owner = Classify(hwnd);
+        return FrontendFocusArbitrator.IsGameBarOpen(owner, CurrentApp?.IsGameBarOverlayOpen == true,
+            GetClaims(owner, refreshSurface));
+    }
+
     public static bool TryAllow(string callSite, bool xboxShellOnly = false, nint? expectedForeground = null)
     {
         nint hwnd = Win32Interop.GetForegroundWindow();
@@ -117,7 +126,7 @@ internal static class ForegroundGuard
         LogDecision(callSite, owner, claims, surface, blocked: !allowed);
         if (!allowed) return false;
 
-        // Recheck after logging. A Game Bar surface can appear without changing the foreground HWND.
+        // A widget claim can become active without changing the foreground HWND.
         nint latest = Win32Interop.GetForegroundWindow();
         var latestOwner = latest == hwnd ? owner : Classify(latest);
         var latestClaims = GetClaims(latestOwner, out var latestSurface, refreshSurface: true);
@@ -139,6 +148,8 @@ internal static class ForegroundGuard
             _ => "other"
         };
         string message = $"foreground callSite={callSite} foreground={category} blocked={(blocked ? "true" : "false")}";
+        if (claims.SurfacePresent && !FrontendFocusArbitrator.IsGameBarProtected(owner, claims))
+            message += " surfaceOnly=true";
         if (blocked)
         {
             message += $" coldStart={claims.ColdStart} connectPending={claims.ConnectPending} connecting={claims.Connecting}" +

@@ -119,7 +119,7 @@ public partial class QamWindow : Window
                 (DateTime.UtcNow - _shownAtUtc).TotalMilliseconds,
                 foreground,
                 Win32Interop.IsWindowOrChildForeground(hwnd),
-                ForegroundGuard.IsProtected(foreground)))
+                gameBarOpen: ForegroundGuard.IsGameBarOpen(foreground)))
         {
             if (Win32Interop.ForceForegroundOverlay(hwnd, "QamWindow.EnsureTopmostAboveGame.Reassert") &&
                 ForegroundGuard.TryAllow("QamWindow.EnsureTopmostAboveGame.Focus")) QamWebView.Focus();
@@ -182,9 +182,11 @@ public partial class QamWindow : Window
         if (!IsVisible || ver != _transitionVersion) return;
 
         nint foreground = Win32Interop.GetForegroundWindow();
-        if (Win32Interop.IsWindowOrChildForeground(qamHwnd) ||
+        bool qamIsForeground = Win32Interop.IsWindowOrChildForeground(qamHwnd);
+        bool gameBarOpen = ForegroundGuard.IsGameBarOpen(foreground);
+        if ((qamIsForeground && !gameBarOpen) ||
             FrontendFocusArbitrator.ShouldReassertQamForeground(IsInteractiveVisible,
-                (DateTime.UtcNow - _shownAtUtc).TotalMilliseconds, foreground, qamIsForeground: false))
+                (DateTime.UtcNow - _shownAtUtc).TotalMilliseconds, foreground, qamIsForeground, gameBarOpen))
         {
             if (ForegroundGuard.TryAllow("QamWindow.ShowOverlayAsync.WebViewReady.Activate")) Activate();
             Win32Interop.ForceForegroundOverlay(qamHwnd, "QamWindow.ShowOverlayAsync.WebViewReady.ForceForeground");

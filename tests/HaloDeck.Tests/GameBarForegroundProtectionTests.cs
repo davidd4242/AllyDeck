@@ -37,23 +37,33 @@ public sealed class GameBarForegroundProtectionTests
     }
 
     [Theory]
-    [InlineData(64L, 64L, true, WindowCloak.None, false, false, false, true)]
-    [InlineData(1L, 1L, true, WindowCloak.None, false, false, false, false)]
-    [InlineData(63L, 64L, true, WindowCloak.None, false, false, false, false)]
-    [InlineData(64L, 63L, true, WindowCloak.None, false, false, false, false)]
-    [InlineData(64L, 64L, false, WindowCloak.None, false, false, false, false)]
-    [InlineData(64L, 64L, true, WindowCloak.Unknown, false, false, false, false)]
-    [InlineData(64L, 64L, true, WindowCloak.App, false, false, false, false)]
-    [InlineData(64L, 64L, true, WindowCloak.None, true, true, true, false)]
-    [InlineData(64L, 64L, true, WindowCloak.None, true, true, false, true)]
-    [InlineData(64L, 64L, true, WindowCloak.None, true, false, true, true)]
-    [InlineData(64L, 64L, true, WindowCloak.None, false, true, true, true)]
+    [InlineData(64L, 64L, true, WindowCloak.None, true)]
+    [InlineData(1L, 1L, true, WindowCloak.None, false)]
+    [InlineData(63L, 64L, true, WindowCloak.None, false)]
+    [InlineData(64L, 63L, true, WindowCloak.None, false)]
+    [InlineData(64L, 64L, false, WindowCloak.None, false)]
+    [InlineData(64L, 64L, true, WindowCloak.Unknown, false)]
+    [InlineData(64L, 64L, true, WindowCloak.App, false)]
     public void RequiresAnOnScreenUncloakedGameBarSurfaceOfAtLeast64PixelsPerSide(
-        long width, long height, bool intersectsMonitor, WindowCloak cloak,
-        bool isTransparent, bool isLayered, bool isIconic, bool expected)
+        long width, long height, bool intersectsMonitor, WindowCloak cloak, bool expected)
     {
         Assert.Equal(expected, FrontendFocusArbitrator.IsVisibleGameBarSurface(
-            width, height, intersectsMonitor, cloak, isTransparent, isLayered, isIconic));
+            width, height, intersectsMonitor, cloak,
+            isTransparent: false, hasZeroLayeredAlpha: false, isIconic: false, isNoActivate: false, isToolWindow: false));
+    }
+
+    [Theory]
+    [InlineData(true, false, false, false, false, false)]
+    [InlineData(false, true, false, false, false, false)]
+    [InlineData(false, false, true, false, false, false)]
+    [InlineData(false, false, false, true, true, false)]
+    [InlineData(false, false, false, true, false, true)]
+    [InlineData(false, false, false, false, true, true)]
+    public void FiltersGameBarSurfacesByWindowStylesAndMinimizedState(
+        bool isTransparent, bool hasZeroLayeredAlpha, bool isIconic, bool isNoActivate, bool isToolWindow, bool expected)
+    {
+        Assert.Equal(expected, FrontendFocusArbitrator.IsVisibleGameBarSurface(
+            64, 64, true, WindowCloak.None, isTransparent, hasZeroLayeredAlpha, isIconic, isNoActivate, isToolWindow));
     }
 
     [Theory]
@@ -74,14 +84,37 @@ public sealed class GameBarForegroundProtectionTests
     }
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, true)]
-    [InlineData(true, true, false)]
-    public void VisibleNativeSurfaceBlocksRegardlessOfTheWidgetClaim(bool widgetVisible, bool stale, bool expectedClaim)
+    [InlineData(ForegroundOwner.Other, false, false, false)]
+    [InlineData(ForegroundOwner.Other, true, false, true)]
+    [InlineData(ForegroundOwner.Other, true, true, false)]
+    [InlineData(ForegroundOwner.GameBar, false, false, true)]
+    public void NativeSurfaceBlocksForegroundChangesWithGameBarOwnerOrFreshWidgetClaim(
+        ForegroundOwner owner, bool widgetVisible, bool stale, bool expectedBlocked)
     {
         var claims = new GameBarForegroundClaims(false, false, false, widgetVisible, SurfacePresent: true, Stale: stale);
-        Assert.Equal(expectedClaim, FrontendFocusArbitrator.HasGameBarForegroundClaim(ForegroundOwner.XboxShell, claims));
-        Assert.False(FrontendFocusArbitrator.CanChangeForegroundOrZOrder(ForegroundOwner.XboxShell, claims));
+        Assert.Equal(!expectedBlocked, FrontendFocusArbitrator.CanChangeForegroundOrZOrder(owner, claims));
+    }
+
+    [Theory]
+    [InlineData(ForegroundOwner.Other, false, false, true, false, "qam")]
+    [InlineData(ForegroundOwner.GameBar, false, false, true, false, null)]
+    [InlineData(ForegroundOwner.GameBar, false, false, false, false, null)]
+    [InlineData(ForegroundOwner.Other, true, false, false, false, null)]
+    [InlineData(ForegroundOwner.Other, false, true, true, false, null)]
+    [InlineData(ForegroundOwner.Other, false, true, true, true, "qam")]
+    [InlineData(ForegroundOwner.Other, false, true, false, false, "qam")]
+    public void QamNavigationAndReassertionFollowGameBarOpenSignals(
+        ForegroundOwner owner, bool inputHubOverlayOpen, bool widgetVisible, bool surfacePresent, bool stale, string? expectedTarget)
+    {
+        var claims = new GameBarForegroundClaims(false, false, false, widgetVisible, surfacePresent, stale);
+        bool gameBarOpen = FrontendFocusArbitrator.IsGameBarOpen(owner, inputHubOverlayOpen, claims);
+
+        Assert.Equal(expectedTarget, FrontendFocusArbitrator.ResolveActiveUiTarget(
+            qamInteractiveVisible: true, qamActiveOrForeground: true, mainVisible: false,
+            mainActiveOrForeground: false, desktopHasNoForeground: false, gameBarOpen: gameBarOpen));
+        Assert.Equal(expectedTarget == "qam", FrontendFocusArbitrator.ShouldReassertQamForeground(
+            qamInteractiveVisible: true, msSinceShown: 100, foregroundHwnd: (nint)1,
+            qamIsForeground: false, gameBarOpen: gameBarOpen));
     }
 
     [Theory]
@@ -118,8 +151,9 @@ public sealed class GameBarForegroundProtectionTests
     [InlineData(ForegroundOwner.XboxShell, true, true, true, false)]
     [InlineData(ForegroundOwner.XboxShell, true, false, true, true)]
     [InlineData(ForegroundOwner.Other, false, false, false, false)]
+    [InlineData(ForegroundOwner.Other, false, true, true, true)]
     [InlineData(ForegroundOwner.Game, false, false, true, true)]
-    public void ExplicitHandoffWaitsForNativeSurfaceAndForegroundToRelease(
+    public void ExplicitHandoffWaitsForGameBarForegroundOrActiveWidgetClaim(
         ForegroundOwner owner, bool widgetVisible, bool surfacePresent, bool hasForeground, bool expected)
     {
         var claims = new GameBarForegroundClaims(false, false, false, widgetVisible, surfacePresent, false);

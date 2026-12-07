@@ -102,6 +102,7 @@ public partial class App : System.Windows.Application
     }
 
     internal int? TrackedGameProcessId => _bridge?.RunningGame is { IsCurrentlyRunning: true } game ? game.RunningPid : null;
+    internal bool IsGameBarOverlayOpen => _inputHub?.IsGameBarOverlayOpen == true;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -746,7 +747,7 @@ public partial class App : System.Windows.Application
         if (IsConsoleInteractive && _mainWindow is { } window &&
             (_inputHub?.ActiveGamepadTarget == "console" ||
              Win32Interop.IsWindowOrChildForeground(new WindowInteropHelper(window).Handle)) &&
-            !ForegroundGuard.IsGameBarSurfacePresent())
+            !ForegroundGuard.IsGameBarOpen(Win32Interop.GetForegroundWindow(), refreshSurface: true))
         {
             HideMainConsoleAndRestoreGame();
             return;
@@ -761,7 +762,7 @@ public partial class App : System.Windows.Application
             EndConsoleSummon();
             bool widgetActive = widget?.NavigationActive ?? (_inputHub?.IsGameBarNavigationActive == true);
             if (!await ForegroundGuard.WaitForGameBarDismissalAsync(widgetActive) &&
-                ForegroundGuard.IsGameBarSurfacePresent()) return false;
+                ForegroundGuard.IsGameBarOpen(Win32Interop.GetForegroundWindow(), refreshSurface: true)) return false;
         }
         return TryShowMainConsole();
     }
@@ -1220,7 +1221,7 @@ public partial class App : System.Windows.Application
         var owner = ForegroundGuard.Classify(fg);
         var claims = ForegroundGuard.GetClaims(owner);
         bool gameBarProtected = FrontendFocusArbitrator.IsGameBarProtected(owner, claims);
-        bool gameBarOpen = claims.SurfacePresent || _inputHub.IsGameBarOverlayOpen;
+        bool gameBarOpen = FrontendFocusArbitrator.IsGameBarOpen(owner, _inputHub.IsGameBarOverlayOpen, claims);
         if (gameBarProtected && _consoleFocusRetryUntil != 0) EndConsoleSummon();
         if (!gameBarProtected && _consoleFocusRetryUntil == 0) LowerConsoleAfterShell();
         bool consoleShellFallback = !gameBarProtected &&
