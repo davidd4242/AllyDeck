@@ -607,7 +607,14 @@
         showToast(data.reason || "该按键暂不可单独绑定，请换用功能键或组合键", "warn");
         return;
       }
+      const silent = state.qamLearnSilentCancel && !data.learned;
+      state.qamLearnSilentCancel = false;
       stopLearnQamCountdown();
+      if (state.recordingTarget === "qam") cancelComboRecord();
+      if (silent) {
+        render();
+        return;
+      }
       if (data.learned && data.displayText) {
         if (state.snapshot?.settings) {
           state.snapshot.settings.qamHotkey = {
@@ -618,7 +625,7 @@
         }
         showToast(`已绑定本机侧栏快捷键：${data.displayText}`, "success");
       } else if (data.timedOut) {
-        showToast("学习快捷键超时（6 秒内未检测到有效按键）", "info");
+        showToast("学习快捷键超时（6 秒内未检测到有效按键或手柄组合）", "info");
       } else {
         showToast("已取消侧栏快捷键学习", "info");
       }
@@ -3735,11 +3742,12 @@ ${powerCtl ? `
             <div class="cw-row" style="min-height:44px;padding:8px 12px;">
               <div class="cw-row-copy">
                 <span class="cw-row-title">自定义侧栏快捷键</span>
-                <span class="cw-row-sub">适配 Win Max 3 / Ally / Legion Go 等任意掌机：点「按一下学习」按下机身快捷键或组合键即可呼出侧栏</span>
+                <span class="cw-row-sub">适配 Win Max 3 / Ally / Legion Go 等任意掌机：点「按一下学习」后按下机身快捷键、键盘组合键或手柄组合键（至少 2 键，如 View + RB）即可呼出侧栏</span>
               </div>
               <div class="qam-learn-controls">
                 <span id="qamHotkeyPill" class="pill-badge blue">${esc(qamHotkeyText)}</span>
-                <button id="btnLearnQamKey" class="btn btn-sm ${state.learningQamKey ? "btn-primary" : ""}" data-focusable="true">${state.learningQamKey ? `请按快捷键 (${state.learnQamSecLeft || 6}s)...` : "按一下学习"}</button>
+                ${qamButtons.length ? `<span id="qamGamepadPill" class="pill-badge blue">手柄 ${esc(qamButtons.join(" + "))}</span>` : ""}
+                <button id="btnLearnQamKey" class="btn btn-sm ${state.learningQamKey ? "btn-primary" : ""}" data-focusable="true">${state.learningQamKey ? `请按键盘或手柄 (${state.learnQamSecLeft || 6}s)...` : "按一下学习"}</button>
                 <button id="btnResetQamKey" class="btn btn-sm" data-focusable="true" title="恢复默认 Ctrl + Alt + O">重置</button>
               </div>
             </div>
@@ -6960,7 +6968,8 @@ ${powerCtl ? `
     if (IS_GAMEBAR) bindGamebarEvents();
     bindPluginViewEvents();
     if (keepMsFocus) msRestoreFocus(msKey, !!ms.sheet);
-    if (state.recordingId && !document.getElementById(comboRecordButton(state.recordingTarget))) cancelComboRecord();
+    const qamLearnHost = state.recordingTarget === "qam" && state.learningQamKey && document.getElementById("btnLearnQamKey");
+    if (state.recordingId && !qamLearnHost && !document.getElementById(comboRecordButton(state.recordingTarget))) cancelComboRecord();
     syncGyroLivePolling();
     applySpatialFocus(false);
   }
@@ -9477,16 +9486,19 @@ ${powerCtl ? `
     document.getElementById("btnLearnQamKey")?.addEventListener("click", async () => {
       if (state.learningQamKey) {
         stopLearnQamCountdown();
+        state.qamLearnSilentCancel = true;
         await rpc("cancelLearnQamKey").catch(() => {});
+        if (state.recordingTarget === "qam") await cancelComboRecord();
         render();
         showToast("已取消侧栏快捷键学习", "info");
         return;
       }
       stopLearnQamCountdown();
+      state.qamLearnSilentCancel = false;
       state.learningQamKey = true;
       state.learnQamSecLeft = 6;
       render();
-      showToast("请在 6 秒内按下机身快捷键或键盘组合键（按 Esc 取消）", "info");
+      showToast("请在 6 秒内按下机身快捷键、键盘组合键，或同时按下手柄组合键后松开", "info");
       state.learnQamTimer = setInterval(() => {
         if (!state.learningQamKey) {
           stopLearnQamCountdown();
@@ -9494,21 +9506,28 @@ ${powerCtl ? `
         }
         state.learnQamSecLeft = Math.max(1, (state.learnQamSecLeft || 1) - 1);
         const btn = document.getElementById("btnLearnQamKey");
-        if (btn) btn.textContent = tr(`请按快捷键 (${state.learnQamSecLeft}s)...`);
+        if (btn) btn.textContent = tr(`请按键盘或手柄 (${state.learnQamSecLeft}s)...`);
       }, 1000);
+      // 键盘/机身键与手柄组合同时监听，先到者生效。
+      if (state.recordingTarget !== "qam") startRecordCombo("qam", { quiet: true });
       try {
         await rpc("beginLearnQamKey");
       } catch (err) {
-        stopLearnQamCountdown();
-        render();
-        showToast(err.message || "无法启动快捷键学习", "error");
+        // 键盘学习不可用时仍保留手柄录制。
+        if (state.recordingTarget !== "qam") {
+          stopLearnQamCountdown();
+          render();
+          showToast(err.message || "无法启动快捷键学习", "error");
+        }
       }
     });
 
     document.getElementById("btnResetQamKey")?.addEventListener("click", async () => {
       if (state.learningQamKey) {
         stopLearnQamCountdown();
+        state.qamLearnSilentCancel = true;
         await rpc("cancelLearnQamKey").catch(() => {});
+        if (state.recordingTarget === "qam") await cancelComboRecord();
       }
       const s = state.snapshot?.settings;
       if (!s) return;
@@ -10641,7 +10660,7 @@ ${powerCtl ? `
     return rpc("cancelRecordGamepadCombo", { recordingId }, 2500).catch(() => {});
   }
 
-  async function startRecordCombo(target) {
+  async function startRecordCombo(target, { quiet = false } = {}) {
     if (state.recordingTarget === target) {
       await cancelComboRecord();
       render();
@@ -10655,7 +10674,7 @@ ${powerCtl ? `
     render();
     try {
       await rpc("beginRecordGamepadCombo", { recordingId }, 2500);
-      if (state.recordingId === recordingId) showToast("请在手柄上同时按下目标组合键后松开", "info");
+      if (state.recordingId === recordingId && !quiet) showToast("请在手柄上同时按下目标组合键后松开", "info");
     } catch (err) {
       if (state.recordingId !== recordingId) return;
       await cancelComboRecord();
@@ -10705,6 +10724,18 @@ ${powerCtl ? `
     const target = state.recordingTarget;
     state.recordingTarget = null;
     state.recordingId = null;
+    if (target === "qam" && state.learningQamKey) {
+      if (buttons?.length === 1) {
+        // 单键不合格：键盘学习和倒计时继续，手柄重新开始录制。
+        showToast("手柄请至少同时按下 2 个按键（如 View + RB）", "warn");
+        startRecordCombo("qam", { quiet: true });
+        return;
+      }
+      // 手柄组合先到（或手柄录制结束）：结束同时进行的键盘学习，不再提示“已取消”。
+      stopLearnQamCountdown();
+      state.qamLearnSilentCancel = true;
+      rpc("cancelLearnQamKey").catch(() => {});
+    }
     if (target && !buttons) {
       render();
       showToast("手柄组合键录制超时", "warn");
